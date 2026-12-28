@@ -1,0 +1,190 @@
+namespace bquilt
+
+test "mail subjects from folded fields, DESC and a short paragraph" {
+    let one = mail_extract("one", "sUbJeCT: [v3] Re: helper\n detail\n\nNotes\n\n--- a\n+++ b\n")?
+    assert std.bytes.eq(one.subject, "helper\n detail")
+    assert std.bytes.eq(one.body, "Notes\n\n--- a\n+++ b\n\n")
+    let two = mail_extract("two", "Before\nDESC\nFwd: [v1] a  small\n change\nEDESC\nAfter\n")?
+    assert std.bytes.eq(two.subject, "a small change")
+    assert std.bytes.eq(two.body, "Before\nAfter\n\n")
+    let three = mail_extract("three", b"AW: Fw: Tr: See * ? [xy]\n here\n\nFrom \xff\nIndex: a\nCc: not@added\n")?
+    assert std.bytes.eq(three.subject, "See * ? [xy] here")
+    assert three.cc.is_empty()
+    assert std.bytes.eq(three.body, b"From \xff\nIndex: a\nCc: not@added\n\n")
+    assert mail_extract("no", "--- a\n+++ b\n@@ -0,0 +1 @@\n+extra\n")?.subject.is_empty()
+    assert mail_extract("no", Vec.filled(150, 65u8))?.subject.is_empty()
+}
+
+test "mail duplicates normalize whitespace and group all conflicting names" {
+    let patches = [mail_extract("z", "Subject: V\n  W\n\n")?, mail_extract("b", "V W\n\n")?,
+        mail_extract("x", "No issue\n\n")?, mail_extract("t", "DESC\nV W\nEDESC\n")?]
+    assert std.bytes.eq(mail_duplicates(Q { prefix: true }, patches), "patches/b, patches/t, patches/z")
+}
+
+test "mail options isolate delivery modes and preserve raw bytes" {
+    let opt = mail_options([b"-mhello", b"--to=one@local", b"--to", b"two@local",
+        b"--mbox", b"\xff", b"--", b"-", b"-name"])?
+    assert std.bytes.eq(opt.message, "hello") && std.bytes.eq(opt.to, "one@local,two@local")
+    assert opt.mbox == [255] && opt.range.len() == 2
+    assert (try mail_options([b"--send", b"--mbox=file"])).is_err()
+    assert (try mail_options([b"--send", b"--mbox="])).is_err()
+    assert (try mail_options([b"--send", b"-Mfile", b"-mmsg"])).is_err()
+    assert (try mail_options([b"--send", b"--subject=hi\nBcc: other@local"])).is_err()
+}
+
+test "mail recipients are quoted, encoded, deduplicated and excluded from blind headers" {
+    let opt = MailOptions { send: true, charset: b"UTF-8" }
+    let fields = [mail_field("To", "A. Person <a@test.org>"), mail_field("Cc", "a@test.org"),
+        mail_field("Bcc", "hidden@test.org"), mail_field("Subject", "intro"),
+        mail_field("Subject-Prefix", "[v2 @num@/@total@]"), mail_field("X-Extra", "custom")]
+    let patch = mail_extract("demo", b"sample\n\nTo: a@test.org\nReported-by: Last, First <rep@org>\nTested-by: me@org\nCC: \xc3\xa9 un <other@org>\nRequested-by: invalid address@org\nSuggested-by: -flag@org\nReviewed-by: rep@org\n")?
+    let stamp = MailStamp { seconds: 123, date: b"today", id: b"<now@org>", when: b"" }
+    provide { std.sys.Stdio.Capture } {
+        let msg = mail_render(opt, fields, patch, stamp, 2, 10, "me")?
+        assert msg.recipients.len() == 4 && std.bytes.eq(msg.recipients[3], "hidden@test.org")
+        let data = msg.data.view_of()
+        assert data.starts_with("Message-ID: <now@org>\nTo: \"A. Person\" <a@test.org>\nCc: \"Last, First\" <rep@org>,\n =?UTF-8?q?=C3=A9=20un?= <other@org>\nSubject: [v2 02/10] sample\nX-Extra: custom\n")
+        assert std.bytes.rfind(data, "hidden@test.org").is_none()
+        assert std.bytes.rfind(data, "Bcc:").is_none()
+        assert std.bytes.rfind(std.sys.Stdio.CaptureControl.stderr_bytes(), "demo: Delivery address `-flag@org' is invalid; skipping\n").is_some()
+    }
+}
+
+test "mail mbox contains a threaded cover and dated byte-preserving patch messages" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-mail-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { names: [b"one", b"two\xff.patch.gz", b"skip"], subdir: b"sub/" }
+        qput(root, "sub/intro", b"Hello\nFrom us\n\n")?
+        qput(root, "sub/sig", b"team\n")?
+        qput(root, "sub/thread", b"From parent Wed Jan  1 11:22:33 2025\nMessage-Id: <mid@domain>\r\nReferences: <old@domain>\r\n <past@domain>\r\nSubject: Re: RE: change\r\n\r\nMessage-Id: <body@domain>\n")?
+        qput(root, "patches/one", "First\n\nSigned-off-by: Author <author@example.org>\n\nIndex: f\n")?
+        qwrite(root, b"patches/two\xff.patch.gz", b"Subject: Two \xff\n\nFrom here\n>From there\nraw: \x00\xff\n")?
+        let args: Vec<Vec<u8>> = [b"--sender", b"me@test.org", b"--from=Me <me@test.org>", b"--charset=ISO-8859-15",
+            b"--mbox=out\xfe", b"--signature=sig", b"--bcc=private@example.org", b"--reply-to", b"thread", b"-Mintro", b"-", b"two\xff.patch.gz"]
+        assert q_mail(root, q, "mail", args)? == 0
+        let data = read_image(root, b"sub/out\xfe", false)?.data
+        let src = data.view_of()
+        let at: u64 = 0
+        assert mail_line(src, mut at).starts_with("From me@test.org ")
+        let cover = mail_fields(src, mut at, false)?
+        let cover_id = mail_value(cover, "Message-ID")
+        assert cover_id.view_of().ends_with("@test.org>")
+        assert std.bytes.eq(mail_value(cover, "From"), "Me <me@test.org>")
+        assert std.bytes.eq(mail_value(cover, "Bcc"), "private@example.org")
+        assert std.bytes.eq(mail_value(cover, "In-Reply-To"), "<mid@domain>")
+        assert std.bytes.eq(mail_value(cover, "Subject"), "[patch 0/2] Re: change")
+        assert std.bytes.eq(mail_value(cover, "References"), "<old@domain>\n <past@domain>\n <mid@domain>")
+        assert src[at..].starts_with("Hello\n>From us\n\n-- \nteam\n\nFrom me@test.org ")
+        let date = mail_stamp("me@test.org", mail_value(cover, "Date"))?
+        for n in 1..=2u64 {
+            at = src.find(at, src.len(), "\nFrom me@test.org ") + 1
+            assert at < src.len()
+            at = line_end(src, at)
+            let patch = mail_fields(src, mut at, false)?
+            assert mail_value(patch, "Message-ID") != cover_id
+            assert mail_value(patch, "In-Reply-To").is_empty()
+            assert mail_value(patch, "References") == mail_references(cover)
+            assert mail_stamp("me@test.org", mail_value(patch, "Date"))?.seconds == date.seconds + n
+            assert std.bytes.eq(mail_value(patch, "Content-Type"), "text/plain; charset=ISO-8859-15")
+            if n == 1 {
+                assert std.bytes.eq(mail_value(patch, "Subject"), "[patch 1/2] First")
+                assert std.bytes.eq(mail_value(patch, "Cc"), "Author <author@example.org>")
+            } else {
+                assert std.bytes.eq(mail_value(patch, "Subject"), b"[patch 2/2] Two \xff")
+                assert std.bytes.eq(src[at..], b">From here\n>From there\nraw: \x00\xff\n\n\n")
+            }
+        }
+    }
+}
+
+test "mail rejects missing subjects, duplicate subjects and unsafe mailbox paths before writing" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-mail-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { names: [b"a", b"b"], prefix: true }
+        let args: Vec<Vec<u8>> = [b"--sender=s@domain.tld", b"--signature=-", b"-mhello", b"--mbox=out"]
+        qput(root, "out", "original")?
+        qput(root, "patches/a", "diff --git a/x b/x\n")?
+        provide { std.sys.Stdio.Capture } {
+            assert q_mail(root, q, "mail", args)? == 1
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stderr_bytes(), "Unable to extract a subject header from patches/a\n")
+            qput(root, "patches/a", "sample\n\n")?
+            qput(root, "patches/b", "sample\n\n")?
+            assert q_mail(root, q, "mail", args)? == 1
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stdout_bytes(), "Patches patches/a, patches/b have duplicate subject headers.\n")
+            std.sys.Stdio.CaptureControl.clear_stdout()
+            qput(root, "patches/b", "second\n\n")?
+            assert q_mail(root, q, "mail", args)? == 1
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stdout_bytes(), "Introduction has no subject header\n")
+            args.push(b"--subject=title")
+            save(root, "link", Image { exists: true, mode: 0o120000, data: b"out" }, true, 4096, 0)?
+            args.push(b"--mbox=link")
+            let linked: Option<u8> = try q_mail(root, q, "mail", args)
+            assert linked.is_none()
+            args.push(b"--mbox=../escape")
+            let outside: Option<u8> = try q_mail(root, q, "mail", args)
+            assert outside.is_none()
+        }
+        assert std.bytes.eq(read_image(root, "out", false)?.data, "original")
+        assert (read_image(root, "link", false)?.mode & 0o170000) == 0o120000
+    }
+}
+
+test "mail send passes the envelope recipient to a local grep stub on raw stdin" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.TestControl.set("QUILT_SENDMAIL", "/usr/bin/grep")
+            std.sys.Env.TestControl.set("QUILT_SENDMAIL_ARGS", "-F -q -e")
+            let command = mail_transport("me@example.org")
+            assert command.len() == 4 && std.bytes.eq(command[0], "/usr/bin/grep")
+            let mail = MailMessage { recipients: [b"recipient@test.invalid"], data: b"To: recipient@test.invalid\n\n\xfe\n" }
+            assert mail_send(command, mail)? == 0
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stdout_bytes(), "/usr/bin/grep -F -q -e recipient@test.invalid\n")
+            mail.recipients = [b"absent@test.invalid"]
+            assert mail_send(command, mail)? == 1
+        }
+    }
+}
+
+test "mail derives reply ancestry only from a single parent" {
+    let id = mail_field("Message-ID", "<child@example.org>")
+    let one = mail_field("In-Reply-To", "<parent@example.org>")
+    let many = mail_field("In-Reply-To", "<x@org> <y@org>")
+    assert std.bytes.eq(mail_references([one, id.clone()]), "<parent@example.org>\n <child@example.org>")
+    assert std.bytes.eq(mail_references([many, id]), "<child@example.org>")
+}
+
+test "mail editor template loads the default signature and preserves an unfinished introduction" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-mail-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, ".signature", "Regards\n\n")?
+        qput(root, "patches/test", "Change\n\n")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.TestControl.set("HOME", tmp.path())
+            std.sys.Env.TestControl.set("EDITOR", "/usr/bin/true")
+            std.sys.Env.TestControl.set("LOGNAME", "author")
+            assert std.bytes.eq(qenv("EDITOR"), "/usr/bin/true")
+            let q = Q { names: [b"test"] }
+            let args: Vec<Vec<u8>> = [b"--sender=author@example.org", b"--mbox=box"]
+            assert q_mail(root, q, "mail", args)? == 1
+            let warning = std.sys.Stdio.CaptureControl.stderr_bytes()
+            let tag: [u8] = "Introduction has no subject header (saved as "
+            assert warning.view_of().starts_with(tag) && warning.view_of().ends_with(")\n")
+            let path = warning[tag.len()..warning.len() - 2]
+            let saved = read_image(root, path, false)?
+            assert (saved.mode & 0o777) == 0o600
+            assert saved.data.view_of().ends_with("Subject: \n\n-- \nRegards\n")
+            args.push(b"--subject=Cover")
+            assert q_mail(root, q, "mail", args)? == 0
+            assert std.bytes.rfind(read_image(root, "box", false)?.data, "Subject: [patch 0/1] Cover\n\n-- \nRegards\n").is_some()
+        }
+    }
+}

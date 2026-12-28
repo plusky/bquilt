@@ -1,0 +1,212 @@
+namespace bquilt
+
+priv struct Problem {
+    message: str,
+    path: Vec<u8> = [],
+}
+
+@derive(Copy, Eq)
+priv enum Backups { Always, OnFail, Never }
+
+priv struct Options {
+    directory: Vec<u8> = b".",
+    patches: Vec<u8> = b"patches",
+    goal: Vec<u8> = [],
+    all: bool = false,
+    backup: Backups = .OnFail,
+    backup_count: u64 = 100,
+    fuzz: u64 = 0,
+    threads: u64 = 1,
+    buffer_size: u64 = 65536,
+    analyze: u64 = 0,
+    quiet: bool = false,
+    verbose: u64 = 0,
+    color: bool = false,
+    dry_run: bool = false,
+    stats: bool = false,
+    mmap: bool = false,
+    version: bool = false,
+    help: bool = false,
+}
+
+priv struct Entry {
+    name: Vec<u8>,
+    reverse: bool = false,
+    strip: u64 = 1,
+}
+
+priv fn next_word(d: [u8], mut at: u64) -> [u8] from { d } {
+    while at < d.len() && space(d[at]) { at += 1 }
+    let start = at
+    while at < d.len() && !space(d[at]) { at += 1 }
+    d[start..at]
+}
+
+priv fn series(data: [u8]) -> Vec<Entry> fails { Problem } {
+    let entries: Vec<Entry> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let start = at
+        at = line_end(data, at)
+        let line = data[start..at]
+        let p: u64 = 0
+        let name = next_word(line, mut p)
+        if name.len() == 0 || name[0] == '#' { continue }
+        if !safe_path(name) { fail Problem { message: "Invalid patch name", path: bytes(name) } }
+        let entry = Entry { name: bytes(name) }
+        while p < line.len() {
+            let opt = next_word(line, mut p)
+            if opt.len() == 0 || opt[0] == '#' { break }
+            if std.bytes.eq(opt, "-R") || std.bytes.eq(opt, "--reverse") {
+                entry.reverse = true
+                continue
+            }
+            let value = if std.bytes.eq(opt, "-p") || std.bytes.eq(opt, "--strip") {
+                next_word(line, mut p)
+            } else if opt.starts_with("-p") {
+                opt[2..]
+            } else if opt.starts_with("--strip=") {
+                opt[8..]
+            } else { fail Problem { message: "Unknown series option", path: bytes(opt) } }
+            let .Some(strip) = number(value) else { fail Problem { message: "Invalid strip count", path: bytes(name) } }
+            entry.strip = strip
+        }
+        entries.push(move entry)
+    }
+    entries
+}
+
+priv fn selection(entries: [Entry], applied: [Entry], opt: Options) -> u64 fails { Problem } {
+    if applied.len() > entries.len() { fail Problem { message: "More applied patches than entries in series" } }
+    for i in 0..applied.len() {
+        if entries[i].name != applied[i].name {
+            fail Problem { message: "Mismatch between series and .pc/applied-patches", path: applied[i].name.clone() }
+        }
+    }
+    if entries.len() == applied.len() { return entries.len() }
+    if opt.goal.is_empty() {
+        if opt.all { return entries.len() }
+        return applied.len() + 1
+    }
+    if number(opt.goal) is .Some(n) {
+        return applied.len() + std.num.min(n, entries.len() - applied.len())
+    }
+    for i in 0..entries.len() {
+        if entries[i].name == opt.goal {
+            if i < applied.len() { fail Problem { message: "Patch already applied", path: opt.goal.clone() } }
+            return i + 1
+        }
+    }
+    fail Problem { message: "Patch not in series", path: opt.goal.clone() }
+}
+
+priv fn option_name(key: u8) -> str {
+    match key {
+        'a' => "all", 'd' => "directory", 'p' => "patch-directory", 'b' => "backup",
+        'F' => "fuzz", 'A' => "analyze", 'q' => "quiet", 'v' => "verbose", 'h' => "help",
+        1 => "backup-count", 2 => "color", 3 => "dry-run", 4 => "threads",
+        5 => "stats", 6 => "mmap", 7 => "version", _ => "",
+    }
+}
+
+priv fn long_option(key: [u8]) -> u8 fails { Problem } {
+    for k in b"adpbFAqvh\x01\x02\x03\x04\x05\x06\x07" {
+        if std.bytes.eq(key, option_name(k)) { return k }
+    }
+    fail Problem { message: "Unknown option", path: bytes(key) }
+}
+
+priv fn unsigned(v: [u8]) -> u64 fails { Problem } {
+    let .Some(n) = number(v) else { fail Problem { message: "Invalid number", path: bytes(v) } }
+    n
+}
+
+priv fn set_option(mut opt: Options, key: u8, value: [u8]) fails { Problem } {
+    match key {
+        'd' => opt.directory = bytes(value),
+        'p' => opt.patches = bytes(value),
+        'F' => opt.fuzz = unsigned(value)?,
+        'b' => {
+            if std.bytes.eq(value, "always") { opt.backup = .Always }
+            else if std.bytes.eq(value, "never") { opt.backup = .Never }
+            else if std.bytes.eq(value, "onfail") { opt.backup = .OnFail }
+            else { fail Problem { message: "Bad value given to \"backup\" parameter!" } }
+        },
+        'A' => {
+            if !std.bytes.eq_ignore_ascii_case(value, 0, value.len(), "multiapply") {
+                fail Problem { message: "Unknown analysis", path: bytes(value) }
+            }
+            opt.analyze += 1
+        },
+        1 => opt.backup_count = if std.bytes.eq(value, "all") { std.u64.MAX } else { unsigned(value)? },
+        2 => {
+            if std.bytes.eq(value, "always") { opt.color = true }
+            else if std.bytes.eq(value, "never") { opt.color = false }
+            else if !std.bytes.eq(value, "auto") { fail Problem { message: "Bad value given to \"color\" parameter!" } }
+        },
+        4 => opt.threads = std.num.max(1, unsigned(value)?),
+        _ => fail Problem { message: "Unknown option", path: [key] },
+    }
+}
+
+priv fn options(args: [std.bytes.Bytes], defaults: Options) -> Options fails { Problem } {
+    let opt = defaults.clone()
+    let command = false
+    let positional = false
+    let seen: Vec<bool> = Vec.filled(256, false)
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].view_of()
+        i += 1
+        if positional || arg.len() < 2 || arg[0] != '-' {
+            if !command {
+                if !std.bytes.eq(arg, "push") { opt.help = true }
+                command = true
+            } else if opt.goal.is_empty() { opt.goal = bytes(arg) }
+            else { fail Problem { message: "Unexpected argument", path: bytes(arg) } }
+            continue
+        }
+        if std.bytes.eq(arg, "--") { positional = true; continue }
+        let long = arg[1] == '-'
+        let p: u64 = 1
+        while p < arg.len() {
+            let key = arg[p]
+            p += 1
+            if long {
+                p = arg.find_byte(2, arg.len(), '=')
+                key = long_option(arg[2..p])?
+            } else if key < 32 { fail Problem { message: "Invalid option" } }
+            if seen[key.to_u64()] && key != 'A' && key != 'v' {
+                fail Problem { message: "Option '${option_name(key)}' given more than once" }
+            }
+            seen[key.to_u64()] = true
+            let takes_value = key is 'd' | 'p' | 'b' | 'A' | 'F' | 1 | 2 | 4
+            if takes_value {
+                if p < arg.len() {
+                    if long { p += 1 }
+                    set_option(mut opt, key, arg[p..])?
+                } else {
+                    if i == args.len() { fail Problem { message: "Missing argument", path: bytes(arg) } }
+                    set_option(mut opt, key, args[i])?
+                    i += 1
+                }
+                break
+            }
+            if long && p < arg.len() { fail Problem { message: "Unexpected value", path: bytes(arg) } }
+            match key {
+                'a' => opt.all = true,
+                'q' => opt.quiet = true,
+                'v' => opt.verbose += 1,
+                'h' => opt.help = true,
+                3 => opt.dry_run = true,
+                5 => opt.stats = true,
+                6 => opt.mmap = true,
+                7 => opt.version = true,
+                _ => fail Problem { message: "Unknown option", path: bytes(arg) },
+            }
+        }
+    }
+    if !command { opt.help = true }
+    if opt.verbose > 0 { opt.quiet = false }
+    opt
+}

@@ -1,0 +1,357 @@
+namespace bquilt
+
+priv struct BadPatch {
+    at: u64,
+    reason: str,
+}
+
+@derive(Copy)
+priv struct Line {
+    start: u64,
+    end: u64,
+}
+
+priv struct Hunk {
+    old_line: u64,
+    new_line: u64,
+    text: Vec<u8> = [],
+    before: Vec<Line>,
+    after: Vec<Line>,
+    prefix: u64 = 0,
+    suffix: u64 = 0,
+    function: Vec<u8> = [],
+}
+
+priv fn content(h: Hunk, line: Line) -> [u8] from { h } {
+    h.text[line.start..line.end]
+}
+
+priv struct BinaryHunk {
+    delta: bool,
+    encoded: Vec<u8>,
+    data: Vec<u8>,
+}
+
+priv struct FilePatch {
+    old: Vec<u8> = [],
+    new: Vec<u8> = [],
+    old_mode: u32 = 0,
+    new_mode: u32 = 0,
+    old_hash: Vec<u8> = [],
+    new_hash: Vec<u8> = [],
+    rename: bool = false,
+    new_file: bool = false,
+    deleted_file: bool = false,
+    hunks: Vec<Hunk> = [],
+    binary: Vec<BinaryHunk> = [],
+}
+
+priv struct Patch {
+    header: Vec<u8> = [],
+    files: Vec<FilePatch> = [],
+    warnings: Vec<u8> = [],
+}
+
+priv fn bytes(d: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(d.len())
+    b.push_bytes(d)
+    b.into_vec()
+}
+
+priv fn sub_floor(a: u64, b: u64) -> u64 {
+    if b > a { 0 } else { a - b }
+}
+
+priv fn line_end(src: [u8], at: u64) -> u64 {
+    let end = src.find_byte(at, src.len(), '\n')
+    if end == src.len() { end } else { end + 1 }
+}
+
+priv fn space(c: u8) -> bool {
+    c == ' ' || (c >= 9 && c <= 13)
+}
+
+priv fn decimal(src: [u8], mut at: u64) -> Option<u64> {
+    let start = at
+    let n: u64 = 0
+    while at < src.len() && src[at] >= '0' && src[at] <= '9' {
+        let digit = (src[at] - '0').to_u64()
+        if n > (std.u64.MAX - digit) / 10 { return .None }
+        n = n * 10 + digit
+        at += 1
+    }
+    if start == at { .None } else { .Some(n) }
+}
+
+priv fn number(src: [u8]) -> Option<u64> {
+    let at: u64 = 0
+    let n = decimal(src, mut at)
+    if at == src.len() { n } else { .None }
+}
+
+priv fn quoted(src: [u8], mut at: u64) -> Option<Vec<u8>> {
+    let name: Vec<u8> = []
+    let i = at + 1
+    while i < src.len() {
+        let c = src[i]
+        i += 1
+        if c == '"' {
+            at = i
+            return .Some(move name)
+        }
+        if c != '\\' {
+            name.push(c)
+            continue
+        }
+        if i == src.len() { return .None }
+        let escape = src[i]
+        i += 1
+        let decoded: u8 = match escape {
+            'a' => 7, 'b' => 8, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9, 'v' => 11,
+            '\\' => '\\', '"' => '"',
+            _ => {
+                if escape < '0' || escape > '3' || i + 2 > src.len() { return .None }
+                let high = src[i]
+                let low = src[i + 1]
+                if high < '0' || high > '7' || low < '0' || low > '7' { return .None }
+                i += 2
+                (escape - '0') * 64 + (high - '0') * 8 + (low - '0')
+            },
+        }
+        name.push(decoded)
+    }
+    .None
+}
+
+priv fn filename(src: [u8], mut at: u64) -> Vec<u8> {
+    while at < src.len() && space(src[at]) { at += 1 }
+    if at < src.len() && src[at] == '"' {
+        if quoted(src, mut at) is .Some(name) { return name }
+    }
+    let start = at
+    while at < src.len() && !space(src[at]) { at += 1 }
+    bytes(src[start..at])
+}
+
+priv fn strip_path(path: [u8], strip: u64) -> Vec<u8> {
+    if std.bytes.eq(path, "/dev/null") { return [] }
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < path.len() && n < strip {
+        at = path.find_byte(at, path.len(), '/')
+        while at < path.len() && path[at] == '/' { at += 1 }
+        n += 1
+    }
+    while path[at..].starts_with("./") { at += 2 }
+    bytes(path[at..])
+}
+
+priv fn mode(d: [u8]) -> u32 {
+    if d.len() != 6 { return 0 }
+    let value: u32 = 0
+    for c in d {
+        if c < '0' || c > '7' { return 0 }
+        value = value * 8 + (c - '0').to_u32()
+    }
+    value
+}
+
+priv fn hex_digit(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10 }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    255
+}
+
+priv fn read_index(mut file: FilePatch, d: [u8]) -> bool {
+    let i: u64 = 0
+    while i < d.len() && hex_digit(d[i]) < 16 { i += 1 }
+    if i == 0 || !d[i..].starts_with("..") { return false }
+    let j = i + 2
+    while j < d.len() && hex_digit(d[j]) < 16 { j += 1 }
+    if j == i + 2 { return false }
+    if j < d.len() {
+        if d[j] != ' ' { return false }
+        let m = mode(d[j + 1..])
+        if m != 0 { file.old_mode = m }
+    }
+    file.old_hash = bytes(d[..i])
+    file.new_hash = bytes(d[i + 2..j])
+    true
+}
+
+priv fn hunk_range(line: [u8], mut p: u64) -> Option<(u64, u64)> {
+    let .Some(n) = decimal(line, mut p) else { return .None }
+    let count: u64 = 1
+    if p < line.len() && line[p] == ',' {
+        p += 1
+        let .Some(c) = decimal(line, mut p) else { return .None }
+        count = c
+    }
+    .Some((sub_floor(n, 1), count))
+}
+
+priv fn read_hunk(src: [u8], mut at: u64) -> Hunk fails { BadPatch } {
+    let bad = BadPatch { at, reason: "bad hunk header" }
+    let end = line_end(src, at)
+    if src[end - 1] != '\n' { fail bad }
+    let line = src[at..end - 1]
+    let p: u64 = 4
+    let .Some(old) = hunk_range(line, mut p) else { fail bad }
+    if !line[p..].starts_with(" +") { fail bad }
+    p += 2
+    let .Some(new) = hunk_range(line, mut p) else { fail bad }
+    if !line[p..].starts_with(" @") { fail bad }
+    let h = Hunk {
+        old_line: old.0, new_line: new.0,
+        before: Vec.with_capacity(std.num.min(old.1, 128)),
+        after: Vec.with_capacity(std.num.min(new.1, 128)),
+    }
+    if line[p..].starts_with(" @@ ") { h.function = bytes(line[p + 4..]) }
+    at = end
+    let changed = false
+    while h.before.len() < old.1 || h.after.len() < new.1 {
+        let start = at
+        let stop = line_end(src, at)
+        if stop == at || src[stop - 1] != '\n' {
+            fail BadPatch { at, reason: "truncated hunk" }
+        }
+        let tag = src[at]
+        let skip: u64 = match tag {
+            ' ' | '+' | '-' => 1,
+            '\t' | '\n' => 0,
+            _ => fail BadPatch { at, reason: "bad line in hunk" },
+        }
+        if (tag != '+' && h.before.len() == old.1) || (tag != '-' && h.after.len() == new.1) {
+            fail BadPatch { at, reason: "wrong hunk counts" }
+        }
+        at = stop
+        if at < src.len() && src[at] == '\\' {
+            at = line_end(src, at)
+            if src[at - 1] != '\n' { fail BadPatch { at, reason: "truncated newline marker" } }
+            stop -= 1
+        }
+        let span = Line { start: start + skip - end, end: stop - end }
+        if tag != '+' { h.before.push(span) }
+        if tag != '-' { h.after.push(span) }
+        if tag == '+' || tag == '-' {
+            changed = true
+            h.suffix = 0
+        } else if changed {
+            h.suffix += 1
+        } else {
+            h.prefix += 1
+        }
+    }
+    h.text = bytes(src[end..at])
+    h
+}
+
+priv fn parse(src: [u8], strip: u64) -> Patch fails { BadPatch } {
+    let patch = Patch {}
+    let at: u64 = 0
+    let header_end: u64 = 0
+    while at < src.len() {
+        let file = FilePatch {}
+        let git = false
+        let extended = false
+        let from = false
+        let to = false
+        while at < src.len() {
+            let start = at
+            let end = line_end(src, at)
+            let complete = src[end - 1] == '\n'
+            let line = src[at..if complete { end - 1 } else { end }]
+            if (!file.old.is_empty() || !file.new.is_empty()) && src[at..].starts_with("@@ -") {
+                while src[at..].starts_with("@@ -") { file.hunks.push(read_hunk(src, mut at)?) }
+                break
+            }
+            if line.starts_with("diff --git ") {
+                let p: u64 = 11
+                let a = filename(line, mut p)
+                let b = filename(line, mut p)
+                if !a.is_empty() && !b.is_empty() {
+                    if extended { break }
+                    git = true
+                    file.old = move a
+                    file.new = move b
+                    if patch.files.is_empty() { header_end = start }
+                    at = end
+                    continue
+                }
+            }
+            at = end
+            if line.starts_with("--- ") || line.starts_with("+++ ") {
+                let p: u64 = 4
+                let name = filename(line, mut p)
+                if !name.is_empty() {
+                    if line[0] == '-' { file.old = move name } else { file.new = move name }
+                    continue
+                }
+            }
+            if !git {
+                if patch.files.is_empty() { header_end = end }
+                else if line.starts_with("@@ -") {
+                    patch.warnings.push_str("         Possibly ignored hunk: ")
+                    patch.warnings.push_bytes(line)
+                    patch.warnings.push('\n')
+                }
+                if !complete && !patch.files.is_empty() {
+                    patch.warnings.push_str("         Patch unexpectedly ends in the middle of a line.\n")
+                }
+                continue
+            }
+            if line.starts_with("rename from ") {
+                from = true
+            } else if line.starts_with("rename to ") {
+                to = true
+            } else if line.starts_with("index ") {
+                if !read_index(mut file, line[6..]) { continue }
+            } else if line.starts_with("new mode ") || line.starts_with("new file mode ") {
+                let offset: u64 = if line.starts_with("new mode ") { 9 } else { 14 }
+                file.new_mode = mode(line[offset..])
+                if file.new_mode == 0 { fail BadPatch { at: start, reason: "bad new mode" } }
+                file.new_file = offset == 14
+            } else if line.starts_with("old mode ") || line.starts_with("deleted file mode ") {
+                let offset: u64 = if line.starts_with("old mode ") { 9 } else { 18 }
+                file.old_mode = mode(line[offset..])
+                if file.old_mode == 0 { fail BadPatch { at: start, reason: "bad old mode" } }
+                file.deleted_file = offset == 18
+            } else if std.bytes.eq(line, "GIT binary patch") {
+                file.binary.push(read_binary(src, mut at)?)
+                if src[at..].starts_with("literal ") || src[at..].starts_with("delta ") {
+                    file.binary.push(read_binary(src, mut at)?)
+                }
+                break
+            } else if !line.starts_with("copy from ") && !line.starts_with("copy to ") {
+                continue
+            }
+            extended = true
+        }
+        if !extended && file.hunks.is_empty() && file.binary.is_empty() { break }
+        file.rename = from && to
+        file.old = strip_path(file.old, strip)
+        file.new = strip_path(file.new, strip)
+        if (file.old.is_empty() && file.new.is_empty()) ||
+            (file.rename && (file.old.is_empty() || file.new.is_empty())) {
+            fail BadPatch { at, reason: "missing filename" }
+        }
+        if file.new_file && file.deleted_file {
+            fail BadPatch { at, reason: "inconsistent file modes" }
+        }
+        if file.old_mode != 0 && file.new_mode != 0 && (file.old_mode ^ file.new_mode) & 0o170000 != 0 {
+            fail BadPatch { at, reason: "file type change" }
+        }
+        patch.files.push(move file)
+    }
+    if !patch.files.is_empty() { patch.header = bytes(src[..header_end]) }
+    patch
+}
+
+priv fn creates(file: FilePatch) -> bool {
+    file.hunks.len() == 1 && file.hunks[0].before.is_empty() && !file.hunks[0].after.is_empty()
+}
+
+priv fn deletes(file: FilePatch) -> bool {
+    file.hunks.len() == 1 && file.hunks[0].after.is_empty() && !file.hunks[0].before.is_empty()
+}

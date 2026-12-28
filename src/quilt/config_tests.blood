@@ -1,0 +1,122 @@
+namespace bquilt
+
+test "quiltrc expands local and inherited values without interpreting their contents" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set_bytes("BASE", b"\xff $literal")?
+        std.sys.Env.TestControl.set("QUILT_PC", ".saved")
+        let vars = QConfigVars {}
+        qconfig_parse(b"dir=\"$BASE\"/p\\ atches; export QUILT_PATCHES=${dir}#1 # ignore\n", mut vars)?
+        qconfig_parse(b"QUILT_PC=${QUILT_PC:-.other}\nQUILT_SERIES='$dir/'\"${ALT:-${NAME:-a b}}\"\n", mut vars)?
+        qconfig_parse(b"QUILT_DIFF_ARGS=--sort\\\n' --no-index'\nQUILT_DIFF_ARGS+=\" -p ab\"", mut vars)?
+        assert std.bytes.eq(qconfig_var(vars, "QUILT_PATCHES") ?? [], b"\xff $literal/p atches#1")
+        assert std.bytes.eq(qconfig_var(vars, "QUILT_PC") ?? [], ".saved")
+        assert std.bytes.eq(qconfig_var(vars, "QUILT_SERIES") ?? [], b"$dir/a b")
+        assert std.bytes.eq(qconfig_var(vars, "QUILT_DIFF_ARGS") ?? [], "--sort --no-index -p ab")
+        assert !qconfig_setting("dir") && !qconfig_setting("PATH")
+    }
+}
+
+test "quiltrc distinguishes empty, unset and nonempty defaults" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("LESS", "F")
+        std.sys.Env.TestControl.set("QUILT_PAGER", "")
+        let vars = QConfigVars {}
+        let condition = b"[ -n \"$LESS\" -a -z \"${QUILT_PAGER+x}\" ] && QUILT_PAGER='pager with args'"
+        qconfig_parse(condition, mut vars)?
+        assert (qconfig_var(vars, "QUILT_PAGER") ?? b"bad").is_empty()
+        qconfig_parse(b"unset QUILT_PAGER; : \"${QUILT_PATCHES:=my patches}\"", mut vars)?
+        qconfig_parse(condition, mut vars)?
+        assert std.bytes.eq(qconfig_var(vars, "QUILT_PAGER") ?? [], "pager with args")
+        assert std.bytes.eq(qconfig_var(vars, "QUILT_PATCHES") ?? [], "my patches")
+        qconfig_parse(b"[ -z \"$LESS\" ] && QUILT_SERIES=${SOURCE:=unused}", mut vars)?
+        assert qconfig_var(vars, "SOURCE").is_none()
+    }
+}
+
+test "quiltrc rejects malformed values and command substitution" {
+    provide { std.sys.Env.Test } {
+        let vars = QConfigVars {}
+        assert (try qconfig_parse(b"QUILT_SERIES=abc\x00bad", mut vars)).is_err()
+        assert (try qconfig_parse(b"EDITOR='unterminated", mut vars)).is_err()
+        assert (try qconfig_parse(b"QUILT_PC=${BROKEN:-d", mut vars)).is_err()
+        assert (try qconfig_parse(b"QUILT_PC=$(false)", mut vars)).is_err()
+        assert (try qconfig_parse(b"QUILT_PC=`false`", mut vars)).is_err()
+        let src = b"[ -n \"$P\" -a -z \"${TEST+x}\" ] && QUILT_PAGER=\"${OTHER:-${PAGER:-less}}\""
+        for end in 0..src.len() {
+            let _ = try qconfig_parse(src[..end], mut vars)
+        }
+    }
+}
+
+test "quiltrc defaults trust the home directory and require opt-in for project files" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-config-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let file = tmp.join(".quiltrc")?
+        std.sys.write_text(file, "QUILT_PC=.local")?
+        std.sys.Env.TestControl.set("HOME", tmp.path())
+        let (path, data) = qconfig_source([])?
+        assert std.bytes.eq(path, file) && std.bytes.eq(data, "QUILT_PC=.local")
+        std.sys.Env.TestControl.set("QUILTRC", ".quiltrc")
+        let unsafe_source: Option<(Vec<u8>, Vec<u8>)> = try qconfig_source([])
+        assert unsafe_source.is_none()
+        let (ignored, empty) = qconfig_source("-")?
+        assert ignored.is_empty() && empty.is_empty()
+        std.sys.Env.TestControl.set("QUILTRC", "-")
+        let (explicit, _) = qconfig_source(file)?
+        assert std.bytes.eq(explicit, file)
+    }
+}
+
+test "quiltrc selection and publication reach the live environment and child processes" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-config-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let file = tmp.join("explicit rc")?
+        let other = tmp.join("env rc")?
+        std.sys.write_text(file, "QUILT_ADD_ARGS='-P explicit'\n")?
+        std.sys.write_text(other, "QUILT_ADD_ARGS='-P environment'\n")?
+        let orig_rc = qconfig_var(QConfigVars {}, "QUILTRC")
+        let orig_args = qconfig_var(QConfigVars {}, "QUILT_ADD_ARGS")
+        defer qconfig_publish("QUILTRC", move orig_rc)?
+        defer qconfig_publish("QUILT_ADD_ARGS", move orig_args)?
+        qconfig_publish("QUILTRC", .Some(bytes(other)))?
+        qconfig([])?
+        assert std.bytes.eq(qenv("QUILT_ADD_ARGS"), "-P environment")
+        qconfig(file)?
+        assert std.bytes.eq(qenv("QUILT_ADD_ARGS"), "-P explicit")
+        let cmd = std.sys.command("/usr/bin/printenv")
+        cmd.args.push("QUILT_ADD_ARGS")
+        assert std.sys.Process.run(cmd)?.stdout == "-P explicit\n"
+        qconfig_publish("QUILTRC", .Some(bytes(other)))?
+        qconfig("-")?
+        assert std.bytes.eq(qenv("QUILT_ADD_ARGS"), "-P explicit")
+    }
+}
+
+test "quilt defaults precede literal arguments and preserve escaped, empty and raw words" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set_bytes("QUILT_MAIL_ARGS", b"--subject 'two words' -m \"\" --cc x\\ y -M\xff")?
+        std.sys.Env.TestControl.set("QUILT_ADD_ARGS", "-Pother")
+        let expected: Vec<Vec<u8>> = [b"--subject", b"two words", b"-m", b"", b"--cc", b"x y",
+            b"-M", b"\xff", b"--sender", b"-mxx", b"literal 'quote'"]
+        assert qargs("mail", [b"--sender", b"-mxx", b"literal 'quote'"]) == expected
+    }
+}
+
+test "quilt bundled flags honor required, optional and dash-prefixed parameter values" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("QUILT_PUSH_ARGS", "-qv")
+        let push: Vec<Vec<u8>> = [b"-q", b"-v", b"-a", b"-mdiff3", b"--fuzz", b"-av",
+            b"-Xfoo", b"-vX", b"one", b"--", b"-av"]
+        assert qargs("push", [b"-amdiff3", b"--fuzz", b"-av", b"-Xfoo", b"-vX", b"one", b"--", b"-av"]) == push
+        let refresh: Vec<Vec<u8>> = [b"-f", b"-p", b"ab", b"-u", b"-U", b"2", b"-znew", b"-z", b"-f"]
+        assert qargs("refresh", [b"-fpab", b"-uU2", b"-znew", b"-z", b"-f"]) == refresh
+        let diff: Vec<Vec<u8>> = [b"-R", b"-u", b"-P", b"-Rz", b"--combine", b"-uz", b"-z", b"-c"]
+        assert qargs("diff", [b"-RuP", b"-Rz", b"--combine", b"-uz", b"-zc"]) == diff
+        let imp: Vec<Vec<u8>> = [b"file", b"-f", b"-R", b"-p", b"1", b"-P", b"patch"]
+        assert qargs("import", [b"file", b"-fRp1", b"-Ppatch"]) == imp
+        let grep: Vec<Vec<u8>> = [b"-i", b"-n", b"-e", b"-in", b"--regexp", b"-in", b"--", b"-in"]
+        assert qargs("grep", [b"-ine-in", b"--regexp", b"-in", b"--", b"-in"]) == grep
+    }
+}

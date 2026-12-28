@@ -1,0 +1,447 @@
+namespace bquilt
+
+priv struct PopArgs {
+    all: bool = false,
+    quiet: bool = false,
+    force: bool = false,
+    refresh: bool = false,
+    reverse: bool = false,
+    strip: u64 = 1,
+    goal: Vec<u8> = [],
+}
+
+priv fn pop_args(args: [Vec<u8>], fold: bool) -> Option<PopArgs> {
+    let opt = PopArgs {}
+    let positional = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].view_of()
+        i += 1
+        if positional || arg.len() < 2 || arg[0] != '-' {
+            if fold || !opt.goal.is_empty() || arg.len() == 0 { return .None }
+            opt.goal = bytes(arg)
+        } else if std.bytes.eq(arg, "--") {
+            positional = true
+        } else if !fold && std.bytes.eq(arg, "--refresh") {
+            opt.refresh = true
+        } else {
+            for j in 1..arg.len() {
+                match arg[j] {
+                    'q' => opt.quiet = true,
+                    'f' => opt.force = true,
+                    'R' => {
+                        if fold { opt.reverse = true } else { opt.force = false }
+                    },
+                    'a' if !fold => opt.all = true,
+                    'v' if !fold => {},
+                    'p' if fold => {
+                        let level = if j + 1 < arg.len() { arg[j + 1..] } else {
+                            if i == args.len() { return .None }
+                            i += 1
+                            args[i - 1].view_of()
+                        }
+                        let .Some(n) = number(level) else { return .None }
+                        opt.strip = n
+                        break
+                    },
+                    _ => return .None,
+                }
+            }
+        }
+    }
+    if opt.all && !opt.goal.is_empty() { return .None }
+    .Some(move opt)
+}
+
+priv fn pop_limit(q: Q, opt: PopArgs) -> u64 fails { Problem } {
+    if opt.all { return 0 }
+    if opt.goal.is_empty() { return sub_floor(q.applied.len(), 1) }
+    if number(opt.goal) is .Some(n) { return sub_floor(q.applied.len(), n) }
+    qindex(q.applied, qfind(q, opt.goal, true)?) + 1
+}
+
+priv fn pop_target(q: Q, path: [u8], fold: bool) -> Vec<u8> fails { Problem } {
+    if !safe_path(path) { fail Problem { message: "Unsafe target path", path: bytes(path) } }
+    let file = if fold { qpath(q, path)? } else { bytes(path) }
+    qtarget(q, file)?
+    file
+}
+
+priv struct PopFile {
+    path: Vec<u8>,
+    base: Image,
+    result: Image,
+    touched: bool = false,
+    fresh: bool = false,
+}
+
+priv struct PopPlan {
+    ids: std.SecureMap<Vec<u8>, u64>,
+    files: Vec<PopFile> = [],
+    failed: bool = false,
+}
+
+priv fn pop_pair(plan: PopPlan, f: FilePatch, reverse: bool) -> (u64, u64) fails { Problem } {
+    let old = plan.ids.index_of_slice_opt(f.old) ?? std.u64.MAX
+    let new = plan.ids.index_of_slice_opt(f.new) ?? std.u64.MAX
+    if f.rename {
+        if old == std.u64.MAX { fail Problem { message: "Missing backup", path: f.old.clone() } }
+        if new == std.u64.MAX { fail Problem { message: "Missing backup", path: f.new.clone() } }
+        if reverse { return (new, old) }
+        return (old, new)
+    }
+    let source = if old == std.u64.MAX || (new != std.u64.MAX && (!plan.files[old].result.exists ||
+        (f.new.len() < f.old.len() && plan.files[new].result.exists))) {
+        new
+    } else { old }
+    if source == std.u64.MAX {
+        let path = if f.old.is_empty() { f.new.clone() } else { f.old.clone() }
+        fail Problem { message: "Missing backup", path: move path }
+    }
+    (source, source)
+}
+
+priv fn pop_replay(mut plan: PopPlan, patch: Patch, reverse: bool, opt: QPush) fails { Problem } {
+    for f in patch.files {
+        let (src, dest) = pop_pair(plan, f, reverse)?
+        let adding = if reverse { f.new.is_empty() || f.deleted_file || (deletes(f) && f.new_hash.is_empty()) }
+            else { f.old.is_empty() || f.new_file || (creates(f) && f.old_hash.is_empty()) }
+        // A zero-size backup is also used for a real empty file in a Git diff.
+        if !adding && !plan.files[src].touched && !plan.files[src].base.exists {
+            plan.files[src].base.exists = true
+            plan.files[src].result.exists = true
+        }
+        if opt.force {
+            plan.files[src].touched = true
+            plan.files[dest].touched = true
+            continue
+        }
+        if src != dest && (!plan.files[src].result.exists || plan.files[dest].result.exists) {
+            fail Problem { message: "Cannot rename file", path: plan.files[src].path.clone() }
+        }
+        let old_mode = plan.files[src].result.mode
+        let expected = if reverse && f.new_mode != 0 { f.new_mode } else { f.old_mode }
+        if plan.files[src].result.exists && expected != 0 && ((old_mode ^ expected) & 0o170000) != 0 {
+            fail Problem { message: "Unexpected file type", path: plan.files[src].path.clone() }
+        }
+        let result = qapply_file(f, plan.files[src].result, reverse, opt)
+        if result.failed { plan.failed = true; return }
+        let mode = if reverse { f.old_mode } else { f.new_mode }
+        if mode == 0 && plan.files[src].result.exists { mode = old_mode }
+        if src != dest {
+            plan.files[src].touched = true
+            plan.files[src].result = Image {}
+        }
+        plan.files[dest].touched = true
+        let deleted = result.deleted || (opt.empty && result.data.is_empty())
+        plan.files[dest].result = Image { exists: !deleted, mode, data: move result.data }
+    }
+}
+
+priv fn pop_backups(root: std.os.DirFd, q: Q, name: [u8], force: bool) -> PopPlan
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Random, std.sys.Process, std.tasks.Tasks }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let dir = join_path(q.pc, name)
+    if !stack_source(q, name) { fail Problem { message: "Unsafe patch name", path: bytes(name) } }
+    if !qdir(root, dir) { fail Problem { message: "Missing backup directory", path: move dir } }
+    if qdir(root, join_path(dir, ".timestamp")) || qdir(root, qcat(dir, "~refresh", "")) {
+        fail Problem { message: "Invalid patch metadata", path: move dir }
+    }
+    let plan = PopPlan { ids: std.SecureMap.new()? }
+    let paths = qfiles(root, q, name) catch {
+        std.os.Errno { code } if code == std.os.EACCES => {
+            fail Problem { message: "Permission denied reading backups", path: move dir }
+        },
+        _ => ?,
+    }
+    let originals = std.tasks.for_n_bounded(paths.len(), 8) { i =>
+        try read_image(root, qbackup(q, name, paths[i]), false)
+    }
+    for original in move originals {
+        let file = pop_target(q, paths[plan.files.len()], false)?
+        let backup = original?
+        backup.exists = !backup.data.is_empty()
+        plan.ids.insert(file.clone(), plan.files.len())
+        let result = if force { Image { exists: backup.exists } } else { backup.clone() }
+        plan.files.push(PopFile { path: move file, base: move backup, result: move result })
+    }
+    let entry = qentry(q, name)
+    let options = QPush { force }
+    qseries_options(q, qindex(q.names, name), mut options, mut entry)?
+    let raw = qread_patch(root, q, qpatch(q, name))?
+    let patch = qparse(raw, entry.strip) catch {
+        BadPatch { .. } => { plan.failed = true; return plan },
+    }
+    for file in patch.files {
+        qtarget(q, file.old)?
+        qtarget(q, file.new)?
+    }
+    pop_replay(mut plan, patch, entry.reverse, options)?
+    plan
+}
+
+priv fn pop_matches(root: std.os.DirFd, path: [u8], expected: Image, actual: Image, stamp: [u8])
+    -> bool needs { std.os.Libc } fails { std.os.Errno }
+{
+    let kind = if expected.mode == 0 { 0o100000u32 } else { expected.mode & 0o170000 }
+    // Revert removes a regular file when the patch leaves it empty.
+    if !actual.exists { return !expected.exists || (kind == 0o100000 && expected.data.is_empty()) }
+    if !expected.exists { return false }
+    if kind != (actual.mode & 0o170000) || expected.data != actual.data { return false }
+    if expected.mode == 0 || ((expected.mode ^ actual.mode) & 0o777) == 0 { return true }
+    // A plain refreshed diff cannot record an earlier chmod.
+    let recorded = root.fstatat_bytes(stamp, std.os.AT_SYMLINK_NOFOLLOW) ?? { return false }
+    let then = std.sys.stat_mtime(recorded)
+    let now = std.sys.stat_ctime(root.fstatat_bytes(path, std.os.AT_SYMLINK_NOFOLLOW)?)
+    now.sec < then.sec || (now.sec == then.sec && now.nsec < then.nsec)
+}
+
+priv fn pop_prepare(root: std.os.DirFd, mut plan: PopPlan, force: bool, stamp: [u8]) -> bool
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    if plan.failed { return false }
+    for item in mut plan.files {
+        let current = load(root, item.path, false)?
+        if !item.touched && !item.base.exists && current.exists && current.data.is_empty() {
+            item.base.exists = true
+            item.result.exists = true
+        }
+        if !force && !pop_matches(root, item.path, item.result, current, stamp)? { return false }
+        item.result = std.mem.replace(mut item.base, move current)
+    }
+    true
+}
+
+priv fn pop_store(root: std.os.DirFd, path: [u8], image: Image)
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    if image.exists { save(root, path, image, true, 65536, 0)? }
+    else { qunlink(root, path)? }
+}
+
+// Linking the backup first preserves the original inode even across a failed restore.
+priv fn pop_restore(root: std.os.DirFd, backup: [u8], item: PopFile)
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    if !item.result.exists { qunlink(root, item.path)?; return }
+    let src = parent_dir(root, backup, false)?
+    defer std.os.DirFd.close_quiet(move src)
+    let dest = parent_dir(root, item.path, true)?
+    defer std.os.DirFd.close_quiet(move dest)
+    let name = item.path[leaf_start(item.path)..]
+    for n in 0..128u64 {
+        let tmp = bytes(".bquilt.pop.${std.os.current_pid()}.$n")
+        if std.bytes.eq(name, tmp) { continue }
+        src.link_at_bytes(backup[leaf_start(backup)..], dest, tmp, 0) catch {
+            std.os.Errno { code } if code == std.os.EEXIST => { continue },
+            std.os.Errno { code } if code == std.os.EXDEV || code == std.os.EPERM => {
+                pop_store(root, item.path, item.result)?
+                return
+            },
+            _ => ?,
+        }
+        defer discard_temp(dest, tmp)
+        dest.rename_at_bytes(tmp, dest, name)?
+        return
+    }
+    fail std.os.Errno { code: std.os.EEXIST }
+}
+
+priv fn pop_commit(root: std.os.DirFd, q: Q, name: [u8], files: [PopFile], fold: bool, left: u64)
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    let prepared: u64 = 0
+    let written: u64 = 0
+    errdefer {
+        let restored = true
+        for i in 0..written {
+            let item = files[written - 1 - i]
+            if (try pop_store(root, item.path, item.base)).is_err() { restored = false }
+        }
+        for i in 0..prepared {
+            if restored && files[i].fresh { qunlink(root, qbackup(q, name, files[i].path)) ?? {} }
+        }
+    }
+    if fold {
+        for item in files {
+            if item.fresh {
+                let path = qbackup(q, name, item.path)
+                if item.base.exists { pop_store(root, path, item.base)? }
+                else { qput(root, path, "")? }
+            }
+            prepared += 1
+        }
+    }
+    for item in files {
+        if fold { pop_store(root, item.path, item.result)? }
+        else { pop_restore(root, qbackup(q, name, item.path), item)? }
+        written += 1
+    }
+    if !fold { qlog(root, q, q.applied[..left])? }
+}
+
+priv fn pop_fold(root: std.os.DirFd, q: Q, opt: PopArgs) -> u8
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Process, std.tasks.Tasks }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let name = qfind(q, "", true)?
+    let existing = pop_backups(root, q, name, true)?
+    if existing.failed { fail Problem { message: "Invalid patch", path: name.clone() } }
+    let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    let patch = qparse(input, opt.strip) catch {
+        BadPatch { at, reason } => fail Problem { message: "$reason at byte $at" },
+    }
+    if patch.files.is_empty() && !input.is_empty() { fail Problem { message: "Invalid patch input" } }
+    for file in patch.files {
+        if !file.old.is_empty() { let _ = pop_target(q, file.old, true)? }
+        if !file.new.is_empty() { let _ = pop_target(q, file.new, true)? }
+        for h in file.hunks {
+            if h.old_line >= std.i64.MAX.to_u64() || h.new_line >= std.i64.MAX.to_u64() {
+                fail Problem { message: "Hunk line number out of range" }
+            }
+        }
+    }
+    let dir = parent_dir(root, qcat(q.subdir, "x", ""), false)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let options = QPush { quiet: opt.quiet, force: opt.force, rejects: true }
+    let entry = Entry { name: name.clone(), reverse: opt.reverse }
+    qpatch_options(mut options, mut entry, qenv("QUILT_PATCH_OPTS"))?
+    let staged = qpush_stage(dir, q, patch, input, entry.reverse, options)?
+    qout(staged.messages)?
+    for reject in staged.rejects {
+        let path = pop_target(q, reject.path, true)?
+        if load(root, path, false)?.exists || staged.files.any({ f => f.path == reject.path }) {
+            fail Problem { message: "Refusing to overwrite", path: move path }
+        }
+    }
+    for reject in staged.rejects { qput(dir, reject.path, reject.data)? }
+    if staged.failed == 0 && !opt.force { return 1 }
+    let files: Vec<PopFile> = []
+    for backup in move staged.backups {
+        let id = backup.file
+        let path = qpath(q, staged.files[id].path)?
+        let fresh = existing.ids.index_of_slice_opt(path).is_none()
+        backup.original.exists = staged.files[id].existed
+        let result = std.mem.replace(mut staged.files[id].image, Image {})
+        files.push(PopFile { path: move path, base: move backup.original, result: move result, fresh })
+    }
+    pop_commit(root, q, name, files, true, 0)?
+    0
+}
+
+priv fn pop_cleanup(root: std.os.DirFd, q: Q, name: [u8], files: [PopFile])
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let path = join_path(q.pc, name)
+    let dir = parent_dir(root, path, false)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let leaf = path[leaf_start(path)..]
+    let backups = dir.open_dir_at_nofollow_bytes(leaf)?
+    defer std.os.DirFd.close_quiet(move backups)
+    for item in files {
+        qunlink(backups, item.path)?
+        clean_dirs(backups, item.path)?
+    }
+    qunlink(dir, qcat(leaf, "~refresh", ""))?
+    qunlink(backups, ".timestamp")?
+    dir.unlink_at_bytes(leaf, std.os.AT_REMOVEDIR)?
+}
+
+priv fn pop_refresh(root: std.os.DirFd, mut q: Q)
+    -> u8 needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let name = qfind(q, "", true)?
+    let check = pop_backups(root, q, name, true)?
+    if check.failed { fail Problem { message: "Invalid patch", path: move name } }
+    let args = qargs("refresh", [])
+    for arg in args {
+        if std.bytes.starts_with(arg, "-z") { fail Problem { message: "Cannot fork during pop --refresh" } }
+    }
+    let status = q_refresh(root, q, "refresh", args)?
+    if status != 0 { return status }
+    // Refresh can change this entry's -p or -R.
+    let series = read_image(root, q.series, false)?
+    if series.data != q.raw {
+        q.positions.clear()
+        q.names = qnames(series.data, mut q.positions)?
+        q.raw = move series.data
+    }
+    0
+}
+
+priv fn pop_detach(root: std.os.DirFd, q: Q, name: [u8])
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
+    for path in move qfiles(root, q, name)? {
+        let file = pop_target(q, path, false)?
+        let st = root.fstatat_bytes(file, std.os.AT_SYMLINK_NOFOLLOW) ?? { continue }
+        if std.sys.stat_nlink(st) > 1 && (std.sys.stat_mode(st) & 0o170000) == 0o100000 {
+            let image = read_image(root, file, false)?
+            pop_store(root, file, image)?
+        }
+    }
+}
+
+priv fn q_pop(root: std.os.DirFd, q: Q, cmd: [u8], args: [Vec<u8>]) -> u8
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let fold = std.bytes.eq(cmd, "fold")
+    let .Some(opt) = pop_args(args, fold) else {
+        if fold { qout("Usage: bquilt fold [-Rqf] [-p N] < PATCH\n")? }
+        else { qout("Usage: bquilt pop [-afRqv] [--refresh] [N|PATCH]\n")? }
+        return 1
+    }
+    if fold { return pop_fold(root, q, opt)? }
+    if opt.refresh && opt.force {
+        qout("Options -f and --refresh are mutually exclusive\n")?
+        return 1
+    }
+    let left = pop_limit(q, opt)?
+    if left >= q.applied.len() { qerr("No patch removed\n")?; return 2 }
+    let current = if opt.refresh { q.clone() } else { Q {} }
+    let i = q.applied.len()
+    while i > left {
+        i -= 1
+        let name = q.applied[i]
+        let display = qdisplay(q, name)
+        if !opt.force && qexists(root, qcat(join_path(q.pc, name), "~refresh", "")) {
+            qerr(qcat("Patch ", display, " needs to be refreshed first.\n"))?
+            return 1
+        }
+        let plan = if opt.refresh {
+            current.applied.truncate(i + 1)
+            if pop_refresh(root, mut current)? != 0 { return 1 }
+            pop_backups(root, current, name, false)?
+        } else { pop_backups(root, q, name, opt.force)? }
+        if !pop_prepare(root, mut plan, opt.force, qbackup(q, name, ".timestamp"))? {
+            qerr(qcat("Patch ", display, " does not remove cleanly (refresh it or enforce with -f)\n"))?
+            qerr("Hint: `quilt diff -z' will show the pending changes.\n")?
+            return 1
+        }
+        if plan.files.is_empty() {
+            qout(qcat("Patch ", display, " appears to be empty, removing\n"))?
+        } else {
+            qout(qcat("Removing patch ", display, "\n"))?
+            if !opt.quiet {
+                for item in plan.files {
+                    if !item.result.exists { qout(qcat("Removing ", item.path, "\n"))? }
+                }
+                for item in plan.files {
+                    if item.result.exists { qout(qcat("Restoring ", item.path, "\n"))? }
+                }
+            }
+        }
+        pop_commit(root, q, name, plan.files, false, i)?
+        pop_cleanup(root, q, name, plan.files)?
+        if !opt.quiet { qout("\n")? }
+    }
+    if left == 0 { qout("No patches applied\n")? }
+    else {
+        pop_detach(root, q, q.applied[left - 1])?
+        qout(qcat("Now at patch ", qdisplay(q, q.applied[left - 1]), "\n"))?
+    }
+    0
+}

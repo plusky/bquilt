@@ -1,0 +1,41 @@
+namespace bquilt
+
+test "canonical form keeps content bytes and unquotes paths" {
+    let patch = parse(b"mail\n--- \"a/x\\377\"\n+++ \"b/x\\377\"\n@@ -1 +1 @@ f\n-\xff\r\n+y\n\\ No newline at end of file\n", 1)?
+    assert std.bytes.eq(canonical(patch), b"mail\ndiff --git x\xff x\xff\n--- x\xff\n+++ x\xff\n@@ -1,1 +1,1 @@ f\n-\xff\r\n+y\n\\ No newline at end of file\n")
+}
+
+test "malformed hunks return errors without trusting counts" {
+    assert (try parse("--- a\n@@ -1 +1 @@\n-hello\n", 0)).is_err()
+    assert (try parse("--- a\n@@ -1,18446744073709551616 +1 @@\n", 0)).is_err()
+    assert (try parse("--- a\n@@ -1,18446744073709551615 +1 @@\n", 0)).is_err()
+    assert (try parse("--- a\n@@ -1,0 +1 @@\n x\n", 0)).is_err()
+    assert (try parse("diff --git a b\nGIT binary patch\nliteral 9000000000\n", 0)).is_err()
+}
+
+test "incomplete patches never expose incomplete line spans" {
+    let src = b"diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@ fn\n a\n-b\n+c\n\\ No newline at end of file\n"
+    for cut in 0..=src.len() {
+        let patch = parse(src[..cut], 1) ?? { continue }
+        if patch.files.is_empty() { continue }
+        let output = canonical(patch)
+        assert !output.is_empty()
+        let result = apply_file(patch.files[0], "a\nb\n", true, false, 0, false)
+        assert !result.failed
+        assert std.bytes.eq(result.data, "a\nc\n") || std.bytes.eq(result.data, "a\nc")
+    }
+}
+
+test "rejects include only failed hunks" {
+    let patch = parse("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n@@ -3 +3 @@\n-z\n+y\n", 1)?
+    let out: Vec<u8> = []
+    write_file(mut out, patch.files[0], [false, true])
+    assert std.bytes.eq(out, "diff --git f f\n--- f\n+++ f\n@@ -3,1 +3,1 @@\n-z\n+y\n")
+}
+
+test "mode and rename metadata need no text hunks" {
+    let patch = parse("diff --git a/old b/new\nrename from old\nrename to new\nold mode 100644\nnew mode 100755\n", 1)?
+    assert patch.files.len() == 1
+    assert patch.files[0].rename && patch.files[0].new_mode == 0o100755
+    assert std.bytes.eq(patch.files[0].new, "new")
+}

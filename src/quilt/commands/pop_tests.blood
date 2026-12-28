@@ -1,0 +1,393 @@
+namespace bquilt
+
+priv layer PopTest = { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess,
+                       std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks }
+
+priv fn pop_test_stack(root: std.os.DirFd, names: [Vec<u8>]) -> Q
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    let q = Q {}
+    for name in names {
+        q.positions.push(q.raw.len())
+        q.names.push(name.clone())
+        q.applied.push(name.clone())
+        q.raw.push_bytes(name)
+        q.raw.push('\n')
+        qput(root, qbackup(q, name, ".timestamp"), "")?
+    }
+    qput(root, q.series, q.raw)?
+    qdb(root, q)?
+    qlog(root, q, q.applied)?
+    q
+}
+
+test "pop replays the full file despite newer timestamps and honors the last of -f and -R" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-pop-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let original = Image { exists: true, mode: 0o100751, data: b"one\n\xff\n" }
+        save(root, ".pc/s/one/x", original, true, 4096, 0)?
+        qput(root, "patches/s/one", "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-one\n+two\n")?
+        qput(root, "x", "two\nextra\n")?
+        let q = pop_test_stack(root, [b"s/one"])?
+        assert q_pop(root, q, "pop", [b"-fR"])? == 1
+        assert std.bytes.starts_with(std.sys.Stdio.CaptureControl.stderr_bytes(), "Patch s/one does not remove cleanly")
+        assert std.bytes.eq(read_image(root, "x", false)?.data, "two\nextra\n")
+        assert std.bytes.eq(read_image(root, ".pc/applied-patches", false)?.data, "s/one\n")
+        assert q_pop(root, q, "pop", [b"-Rf"])? == 0
+        assert std.bytes.eq(std.sys.Stdio.CaptureControl.stdout_bytes(),
+                            "Removing patch s/one\nRestoring x\n\nNo patches applied\n")
+        let restored = read_image(root, "x", false)?
+        assert restored.mode == original.mode
+        assert restored.data == original.data
+        assert !qexists(root, ".pc/s/one")
+        assert !qexists(root, ".pc/applied-patches")
+    }
+}
+
+test "pop and fold refuse an incomplete backup set before changing any target" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-pop-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = pop_test_stack(root, [b"p"])?
+        let change: Vec<u8> = b"--- /dev/null\n+++ b/a\n@@ -0,0 +1 @@\n+A\n--- a/b\n+++ b/b\n@@ -1 +1 @@\n-B\n+C\n"
+        qput(root, "patches/p", change)?
+        qput(root, ".pc/p/a", "")?
+        qput(root, "a", "A\n")?
+        qput(root, "b", "C\n")?
+        assert (q_pop(root, q, "pop", [b"-f"]) ?? 1) == 1
+        assert (q_pop(root, q, "pop", [b"--refresh"]) ?? 1) == 1
+        assert (q_pop(root, q, "fold", [b"-q"]) ?? 1) == 1
+        assert std.bytes.eq(read_image(root, "a", false)?.data, "A\n")
+        assert std.bytes.eq(read_image(root, "b", false)?.data, "C\n")
+        assert read_image(root, "patches/p", false)?.data == change
+        assert qexists(root, ".pc/p/a") && qexists(root, ".pc/p/.timestamp")
+        assert std.bytes.eq(read_image(root, ".pc/applied-patches", false)?.data, "p\n")
+        qunlink(root, ".pc/p/.timestamp")?
+        qunlink(root, ".pc/p/a")?
+        clean_dirs(root, ".pc/p/a")?
+        assert (q_pop(root, q, "pop", [b"-af"]) ?? 1) == 1
+        assert qexists(root, "a") && qexists(root, ".pc/applied-patches")
+    }
+}
+
+test "pop stops at the named applied patch and replays reverse series entries" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-pop-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = pop_test_stack(root, [b"base.patch", b"empty", b"last"])?
+        q.raw = b"base.patch\nempty\nlast -R -p0\n"
+        qput(root, q.series, q.raw)?
+        qput(root, "patches/last", "--- x\n+++ x\n@@ -1 +1 @@\n-new\n+old\n")?
+        qput(root, ".pc/last/x", "old\n")?
+        qput(root, "x", "new\n")?
+        assert q_pop(root, q, "pop", [b"0"])? == 2
+        assert q_pop(root, q, "pop", [b"last"])? == 2
+        assert q_pop(root, q, "pop", [b"patches/base", b"-qv"])? == 0
+        assert std.bytes.eq(std.sys.Stdio.CaptureControl.stdout_bytes(),
+                            "Removing patch last\nPatch empty appears to be empty, removing\nNow at patch base.patch\n")
+        assert std.bytes.eq(read_image(root, "x", false)?.data, "old\n")
+        assert std.bytes.eq(read_image(root, ".pc/applied-patches", false)?.data, "base.patch\n")
+        assert qdir(root, ".pc/base.patch") && !qdir(root, ".pc/last") && !qdir(root, ".pc/empty")
+        q.applied.truncate(1)
+        qput(root, ".pc/base.patch~refresh", "")?
+        assert q_pop(root, q, "pop", [b"-aq"])? == 1
+        assert q_pop(root, q, "pop", [b"-f", b"--refresh"])? == 1
+        assert q_pop(root, q, "pop", [b"-fq", b"100"])? == 0
+        assert !qexists(root, ".pc/base.patch~refresh")
+    }
+}
+
+test "pop replays the same whitespace and empty-file options as push" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-pop-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "patches/series", "loose -l\nremove -E\n")?
+        qput(root, "patches/loose", "--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old value\n+new\n")?
+        qput(root, "patches/remove", "--- a/file\n+++ b/file\n@@ -1 +0,0 @@\n-new\n")?
+        qput(root, "file", "old\tvalue\n")?
+        let q = Q {}
+        qload(root, mut q, "push")?
+        assert q_push(root, q, "push", [b"-aq"])? == 0
+        assert !qexists(root, "file")
+        qload(root, mut q, "pop")?
+        assert q_pop(root, q, "pop", [b"-aqR"])? == 0
+        assert std.bytes.eq(read_image(root, "file", false)?.data, "old\tvalue\n")
+        assert !qexists(root, ".pc/applied-patches")
+    }
+}
+
+test "pop restores the original after revert removes an empty result" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-pop-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = pop_test_stack(root, [b"one"])?
+        qput(root, "patches/one", "--- a/f\n+++ b/f\n@@ -1 +0,0 @@\n-old\n")?
+        qput(root, ".pc/one/f", "old\n")?
+        qput(root, "f", "user edit\n")?
+        assert q_pop(root, q, "pop", [])? == 1
+        assert q_edit(root, q, "revert", [b"f"])? == 0
+        assert !qexists(root, "f")
+        assert q_pop(root, q, "pop", [])? == 0
+        assert read_image(root, "f", false)?.data == b"old\n"
+    }
+}
+
+test "pop restores deleted bytes and symlink targets and removes only backed creations" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-pop-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = pop_test_stack(root, [b"p"])?
+        let patch: Vec<u8> = b"--- /dev/null\n+++ b/sub/\xfe\n@@ -0,0 +1 @@\n+made\n--- a/gone\n+++ /dev/null\n@@ -1 +0,0 @@\n-lost\n"
+        patch.push_str("diff --git a/link b/link\nindex 01..02 120000\n--- a/link\n+++ b/link\n@@ -1 +1 @@\n-old\n\\ No newline at end of file\n+dest\n\\ No newline at end of file\n")
+        qput(root, "patches/p", patch)?
+        qput(root, b".pc/p/sub/\xfe", "")?
+        qput(root, ".pc/p/gone", "lost\n")?
+        qput(root, b"sub/\xfe", "made\n")?
+        qput(root, "dest", "unrelated")?
+        save(root, ".pc/p/link", Image { exists: true, mode: 0o120777, data: b"old" }, true, 4096, 0)?
+        save(root, "link", Image { exists: true, mode: 0o120777, data: b"dest" }, true, 4096, 0)?
+        assert q_pop(root, q, "pop", [b"-qR"])? == 0
+        assert !qexists(root, b"sub/\xfe")
+        assert std.bytes.eq(read_image(root, "gone", false)?.data, "lost\n")
+        let link = read_image(root, "link", false)?
+        assert (link.mode & 0o170000) == 0o120000
+        assert std.bytes.eq(link.data, "old")
+        assert std.bytes.eq(read_image(root, "dest", false)?.data, "unrelated")
+    }
+}
+
+test "pop restores earlier writes if the applied list cannot be updated" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-pop-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = pop_test_stack(root, [b"p"])?
+        qunlink(root, ".pc/applied-patches")?
+        qmkdir(root, ".pc/applied-patches")?
+        qput(root, ".pc/p/a", "")?
+        qput(root, ".pc/p/b", "original")?
+        qput(root, "a", "local")?
+        qput(root, "b", "changes")?
+        assert (q_pop(root, q, "pop", [b"-f"]) ?? 1) == 1
+        assert std.bytes.eq(read_image(root, "a", false)?.data, "local")
+        assert std.bytes.eq(read_image(root, "b", false)?.data, "changes")
+        assert std.bytes.eq(read_image(root, ".pc/p/b", false)?.data, "original")
+        assert qexists(root, ".pc/p/a")
+    }
+}
+
+test "pop reads a compressed patch and stops before a dirty lower entry" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-pop-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = pop_test_stack(root, [b"first", b"second.patch.gz"])?
+        q.prefix = true
+        q.down = b"../"
+        qput(root, ".pc/first/x", "base\n")?
+        qput(root, ".pc/second.patch.gz/x", "local\n")?
+        qput(root, "x", "top\n")?
+        qput(root, "patches/first", "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-base\n+middle\n")?
+        qwrite(root, "patches/second.patch.gz", "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-local\n+top\n")?
+        assert q_pop(root, q, "pop", [b"-aq"])? == 1
+        assert std.bytes.eq(std.sys.Stdio.CaptureControl.stdout_bytes(), "Removing patch ../patches/second.patch.gz\n")
+        assert std.bytes.eq(read_image(root, "x", false)?.data, "local\n")
+        assert std.bytes.eq(read_image(root, ".pc/applied-patches", false)?.data, "first\n")
+        assert std.bytes.eq(read_image(root, ".pc/first/x", false)?.data, "base\n")
+        assert !qexists(root, ".pc/second.patch.gz")
+    }
+}
+
+test "pop --refresh records each new top before restoring the previous layer" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let base = qd_temp(root)?
+        defer root.remove_tree_at_bytes(base)?
+        let q = Q {
+            pc: join_path(base, ".pc"), patches: join_path(base, "stack"), series: join_path(base, "stack/series"),
+            names: [b"one", b"two"], applied: [b"one", b"two"], positions: [0, 4], raw: b"one\ntwo\n",
+        }
+        qput(root, q.series, q.raw)?
+        qlog(root, q, q.applied)?
+        let path = join_path(base, "x")
+        qput(root, qbackup(q, "one", path), "base\n")?
+        qput(root, qbackup(q, "two", path), "middle\n")?
+        qput(root, path, "top\n")?
+        assert q_pop(root, q, "pop", [b"-aq", b"--refresh"])? == 0
+        let lower = qparse(qread(root, qpatch(q, "one"))?, 1)?
+        let upper = qparse(qread(root, qpatch(q, "two"))?, 1)?
+        assert lower.files.len() == 1 && upper.files.len() == 1
+        assert std.bytes.eq(apply_file(lower.files[0], "base\n", true, false, 0, false).data, "middle\n")
+        assert std.bytes.eq(apply_file(upper.files[0], "middle\n", true, false, 0, false).data, "top\n")
+        assert std.bytes.eq(read_image(root, path, false)?.data, "base\n")
+        assert !qexists(root, join_path(q.pc, "applied-patches"))
+    }
+}
+
+test "pop preserves an unrecorded mode change and detaches the new top from hard links" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-pop-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = pop_test_stack(root, [b"first", b"next"])?
+        qput(root, ".pc/first/x", "start\n")?
+        qput(root, ".pc/next/x", "middle\n")?
+        root.link_at_bytes(".pc/next/x", root, "other", 0)?
+        qput(root, "patches/next", "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-middle\n+last\n")?
+        qunlink(root, ".pc/next/.timestamp")?
+        save(root, "x", Image { exists: true, mode: 0o100751, data: b"last\n" }, true, 4096, 0)?
+        assert q_pop(root, q, "pop", [])? == 1
+        assert read_image(root, "x", false)?.mode == 0o100751
+        assert q_pop(root, q, "pop", [b"-f"])? == 0
+        assert std.bytes.eq(read_image(root, "x", false)?.data, "middle\n")
+        assert std.sys.stat_nlink(root.fstatat_bytes("x", std.os.AT_SYMLINK_NOFOLLOW)?) == 1
+    }
+}
+
+test "fold and pop reverse a rename with mode changes and a zero-length original" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-fold-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = pop_test_stack(root, [b"p"])?
+        save(root, "old", Image { exists: true, mode: 0o100644 }, true, 4096, 0)?
+        let patch = b"diff --git a/old b/new\nold mode 100644\nnew mode 100755\nrename from old\nrename to new\n"
+        std.sys.Stdio.CaptureControl.feed(patch)
+        assert q_pop(root, q, "fold", [b"-q"])? == 0
+        assert !qexists(root, "old") && read_image(root, "new", false)?.mode == 0o100755
+        assert qexists(root, ".pc/p/old") && qexists(root, ".pc/p/new")
+        qput(root, "patches/p", patch)?
+        assert q_pop(root, q, "pop", [b"-qR"])? == 0
+        let original = read_image(root, "old", false)?
+        assert original.mode == 0o100644 && original.data.is_empty()
+        assert !qexists(root, "new")
+    }
+}
+
+test "fold applies relative to the original subdirectory and keeps the first backup" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-fold-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = pop_test_stack(root, [b"p"])?
+        q.subdir = b"src/"
+        let image = Image { exists: true, mode: 0o100710, data: b"\xfd\n" }
+        save(root, b"src/\xff", image, true, 4096, 0)?
+        let patch = b"--- \xff\n+++ \xff\n@@ -1 +1 @@\n-\xfd\n+new\n--- /dev/null\n+++ nested/b\n@@ -0,0 +1 @@\n+added\n"
+        std.sys.Stdio.CaptureControl.feed(patch)
+        assert q_pop(root, q, "fold", [b"-p", b"0"])? == 0
+        assert std.bytes.eq(std.sys.Stdio.CaptureControl.stdout_bytes(), b"patching file \xff\npatching file nested/b\n")
+        let backup = read_image(root, b".pc/p/src/\xff", false)?
+        assert backup.mode == image.mode && backup.data == image.data
+        assert read_image(root, ".pc/p/src/nested/b", false)?.data.is_empty()
+        assert std.bytes.eq(read_image(root, b"src/\xff", false)?.data, "new\n")
+        assert std.bytes.eq(read_image(root, "src/nested/b", false)?.data, "added\n")
+        std.sys.Stdio.CaptureControl.feed(patch)
+        assert q_pop(root, q, "fold", [b"-qRp0"])? == 0
+        assert read_image(root, b".pc/p/src/\xff", false)?.data == image.data
+        assert read_image(root, b"src/\xff", false)?.data == image.data
+        assert !qexists(root, "src/nested/b")
+        assert !qexists(root, "patches/p")
+    }
+}
+
+test "fold stages complete patches and forced folds keep good hunks plus rejects" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-fold-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = pop_test_stack(root, [b"p"])?
+        qput(root, "x", "first\nmiddle\nlast\n")?
+        let patch = b"--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\n+made\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-first\n+A\n@@ -3 +3 @@\n-wrong\n+B\n"
+        std.sys.Stdio.CaptureControl.feed(patch)
+        assert q_pop(root, q, "fold", [b"-q"])? == 1
+        assert !qexists(root, "new") && !qexists(root, ".pc/p/new") && !qexists(root, ".pc/p/x")
+        assert std.bytes.eq(read_image(root, "x", false)?.data, "first\nmiddle\nlast\n")
+        assert std.bytes.ends_with(read_image(root, "x.rej", false)?.data, "-wrong\n+B\n")
+        qunlink(root, "x.rej")?
+        std.sys.Stdio.CaptureControl.feed(patch)
+        assert q_pop(root, q, "fold", [b"-qf"])? == 0
+        assert std.bytes.eq(read_image(root, "x", false)?.data, "A\nmiddle\nlast\n")
+        assert std.bytes.eq(read_image(root, ".pc/p/x", false)?.data, "first\nmiddle\nlast\n")
+        assert std.bytes.eq(read_image(root, "new", false)?.data, "made\n")
+        assert read_image(root, ".pc/p/new", false)?.data.is_empty()
+        assert std.bytes.ends_with(read_image(root, "x.rej", false)?.data, "-wrong\n+B\n")
+    }
+}
+
+test "fold honors epoch deletion markers and does not follow symlink parents or traversal" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-fold-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = pop_test_stack(root, [b"p"])?
+        qput(root, "a file", "gone\n")?
+        qput(root, "empty", "emptied\n")?
+        let patch = b"--- a/a file\t2026-10-10 10:00:00 +0000\n+++ b/a file\t1969-12-31 16:00:00.000000000 -0800\n@@ -1 +0,0 @@\n-gone\n--- a/empty\n+++ b/empty\n@@ -1 +0,0 @@\n-emptied\n"
+        std.sys.Stdio.CaptureControl.feed(patch)
+        assert q_pop(root, q, "fold", [b"-q"])? == 0
+        assert !qexists(root, "a file") && read_image(root, "empty", false)?.data.is_empty()
+        assert std.bytes.eq(read_image(root, ".pc/p/a file", false)?.data, "gone\n")
+        save(root, "link", Image { exists: true, mode: 0o120777, data: b"victim" }, true, 4096, 0)?
+        qput(root, "victim/file", "safe\n")?
+        let paths: Vec<Vec<u8>> = [b"link/file", b"../file", b".pc/applied-patches"]
+        for path in paths {
+            std.sys.Stdio.CaptureControl.feed(qcat("--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\n+ok\n--- /dev/null\n+++ b/", path, "\n@@ -0,0 +1 @@\n+bad\n"))
+            assert (q_pop(root, q, "fold", [b"-fq"]) ?? 1) == 1
+            assert !qexists(root, "new") && !qexists(root, ".pc/p/new")
+        }
+        assert std.bytes.eq(read_image(root, "victim/file", false)?.data, "safe\n")
+        assert std.bytes.eq(read_image(root, ".pc/applied-patches", false)?.data, "p\n")
+    }
+}
+
+test "fold rolls back fresh backups on a blocked destination and never follows a backup link" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-fold-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = pop_test_stack(root, [b"p"])?
+        qput(root, "x", "old\n")?
+        qput(root, "victim/file", "safe\n")?
+        save(root, ".pc/p/dir", Image { exists: true, mode: 0o120777, data: b"../../victim" }, true, 4096, 0)?
+        std.sys.Stdio.CaptureControl.feed(b"--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n--- /dev/null\n+++ b/dir/file\n@@ -0,0 +1 @@\n+extra\n")
+        assert (q_pop(root, q, "fold", [b"-fq"]) ?? 1) == 1
+        assert std.bytes.eq(read_image(root, "x", false)?.data, "old\n")
+        assert std.bytes.eq(read_image(root, "victim/file", false)?.data, "safe\n")
+        assert !qexists(root, ".pc/p/x") && !qexists(root, "dir/file")
+    }
+}
+
+test "pop and fold reject incompatible arguments" {
+    assert pop_args([b"-a", b"2"], false).is_none()
+    assert pop_args([b"-q", b"x", b"y"], false).is_none()
+    assert pop_args([b"-p", b"2"], false).is_none()
+    assert pop_args([b"-p-1"], true).is_none()
+    assert pop_args([b"-p"], true).is_none()
+    assert pop_args([b"--refresh"], true).is_none()
+    assert pop_args([b"-a"], true).is_none()
+    assert pop_args([b"-q", b"file"], true).is_none()
+    assert pop_args([b"--", b"-q"], false).is_some()
+}

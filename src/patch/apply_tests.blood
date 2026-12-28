@@ -1,0 +1,111 @@
+namespace bquilt
+
+test "line offsets across block boundaries and unterminated tails" {
+    let data: Vec<u8> = Vec.filled(130, 'x')
+    data[0] = '\n'
+    data[63] = '\n'
+    data[64] = '\n'
+    data[127] = '\n'
+    assert line_offsets(data) == [0, 1, 64, 65, 128, 130]
+    assert line_offsets(data[..128]) == [0, 1, 64, 65, 128]
+    assert line_offsets("") == [0]
+}
+
+test "line offsets preserve arbitrary bytes and empty lines" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let data = std.rand.stream_bytes(seed, rng.below(2049))
+    let expected: Vec<u64> = [0]
+    for i in 0..data.len() {
+        if rng.below(8) == 0 { data[i] = '\n' }
+        if data[i] == '\n' || i + 1 == data.len() { expected.push(i + 1) }
+    }
+    assert line_offsets(data) == expected
+}
+
+test "disjoint edits cross block boundaries without building a line index" {
+    let data: Vec<u8> = Vec.filled(8191, 'x')
+    data.push_bytes("\nold\n")
+    for _ in 0..4096 { data.push_bytes("z\n") }
+    data.push_bytes("end")
+    let patch = parse("--- f\n@@ -2 +2,2 @@\n-old\n+new\n+more\n@@ -4099 +4100 @@\n-end\n\\ no newline\n+tail\n", 0)?
+    let lines: Vec<u64> = []
+    let f = patch.files[0]
+    let changed = apply_indexed(f, data, true, false, Options {}, mut lines)
+    assert !changed.failed && lines.is_empty()
+    assert std.bytes.eq(changed.data[8192..8201], "new\nmore\n")
+    assert std.bytes.ends_with(changed.data, "z\ntail\n")
+    let back = apply_indexed(f, changed.data, true, true, Options {}, mut lines)
+    assert !back.failed && lines.is_empty() && back.data == data
+}
+
+test "offsets and end anchors use the original large file after an exact match" {
+    let data: Vec<u8> = Vec.filled(16384, 'x')
+    data.push_bytes("\na\nb\nc\nd\n")
+    let shifted = parse("--- f\n@@ -2 +2 @@\n-a\n+changed\n@@ -3 +3 @@\n-c\n+C\n", 0)?
+    let result = apply_file(shifted.files[0], data, true, false, 0, false)
+    assert !result.failed && result.places[1].offset == 1
+    assert std.bytes.ends_with(result.data, "\nchanged\nb\nC\nd\n")
+    let anchored = parse("--- f\n@@ -2,2 +2,2 @@\n a\n-b\n+B\n", 0)?
+    assert apply_file(anchored.files[0], data, true, false, 0, false).failed
+}
+
+test "forward and reverse with offsets and missing final newline" {
+    let patch = parse("--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n\\ no newline\n+new\n", 1)?
+    let f = patch.files[0]
+    let forward = apply_file(f, "prefix\nold", true, false, 0, false)
+    assert std.bytes.eq(forward.data, "prefix\nnew\n")
+    let back = apply_file(f, forward.data, true, true, 0, false)
+    assert std.bytes.eq(back.data, "prefix\nold")
+}
+
+test "multiapply omits places already used by another hunk" {
+    let patch = parse("--- a\n@@ -1 +1 @@\n-x\n+y\n@@ -2 +2 @@\n-x\n+z\n", 0)?
+    let result = apply_file(patch.files[0], "x\nx\nx\n", true, false, 0, true)
+    assert std.bytes.eq(result.data, "y\nz\nx\n")
+    assert result.notes.len() == 2
+    for note in result.notes {
+        assert std.bytes.find(note, 0, note.len(), "also apply on line 3") < note.len()
+    }
+}
+
+test "Git delta bounds" {
+    assert git_delta("x", [1, 1, 0]).is_none()
+    assert git_delta("x", [1, 1, 145, 1, 1]).is_none()
+    assert git_delta("x", [1, 1, 144, 1]).is_some()
+}
+
+test "fuzz preserves unmatched context and cannot overlap earlier edits" {
+    let patch = parse("--- f\n@@ -1,3 +1,3 @@\n x\n-a\n+b\n y\n", 0)?
+    let f = patch.files[0]
+    assert apply_file(f, "p\na\nq\n", true, false, 0, false).failed
+    let applied = apply_file(f, "p\na\nq\n", true, false, 1, false)
+    assert std.bytes.eq(applied.data, "p\nb\nq\n")
+    let overlap = parse("--- f\n@@ -1 +1 @@\n-a\n+b\n@@ -1 +1 @@\n-a\n+c\n", 0)?
+    assert apply_file(overlap.files[0], "a\n", true, false, 1, false).failed
+}
+
+test "truncation differs from deletion" {
+    let patch = parse("--- a\n+++ b\n@@ -1 +0,0 @@\n-x\n--- a\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n", 0)?
+    assert !apply_file(patch.files[0], "x\n", true, false, 0, false).deleted
+    assert apply_file(patch.files[1], "x\n", true, false, 0, false).deleted
+    assert apply_file(patch.files[1], "x\ny\n", true, false, 0, false).failed
+}
+
+test "fuzz at the start of a file replaces only the matched bytes" {
+    let patch = parse("--- f\n@@ -1,3 +1,3 @@\n x\n-a\n+b\n y\n", 0)?
+    let f = patch.files[0]
+    let lines: Vec<u64> = []
+    let applied = apply_indexed(f, "a\nlong tail\n", true, false, Options { fuzz: 1 }, mut lines)
+    assert std.bytes.eq(applied.data, "b\nlong tail\n")
+    let reversed = apply_indexed(f, applied.data, true, true, Options { fuzz: 1 }, mut lines)
+    assert std.bytes.eq(reversed.data, "a\nlong tail\n")
+    assert std.bytes.eq(apply_file(f, "a\n", true, false, 1, false).data, "b\n")
+}
+
+test "line offsets are invalidated when an edit shifts a following line" {
+    let patch = parse("--- f\n@@ -1 +1 @@\n-a\n+longer\n--- f\n@@ -2 +2 @@\n-b\n+c\n", 0)?
+    let lines: Vec<u64> = []
+    let first = apply_indexed(patch.files[0], "a\nb\n", true, false, Options {}, mut lines)
+    let last = apply_indexed(patch.files[1], first.data, true, false, Options {}, mut lines)
+    assert std.bytes.eq(last.data, "longer\nc\n")
+}

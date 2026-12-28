@@ -1,0 +1,33 @@
+namespace bquilt
+
+test "each listed command has a synopsis and a manual page" {
+    let index = man_page([])?
+    let names = std.text.lines(man_page([b"--list"])?)
+    assert names.len() == 33
+    for name in names {
+        let syntax = qsyntax(name)
+        assert syntax != ""
+        let page = man_page([bytes(name)])?
+        assert index.contains("bquilt\\-$name(1)")
+        assert page.starts_with(".TH BQUILT-${std.text.upper(name)} 1 ")
+        assert page.contains("${roff(syntax)}\n")
+        assert page.contains(".SH EXAMPLE\n")
+    }
+    let push = man_page([b"push"])?
+    assert push.contains("\\-\\-merge") && push.contains("\\-\\-dry\\-run")
+    assert (try man_page([b"bad\n.SH INPUT"])).is_err()
+    assert (try man_page([b"push", b"pop"])).is_err()
+}
+
+test "completions cover quilt and parallel push options" {
+    for shell in [bytes("bash"), bytes("zsh"), bytes("fish")] {
+        let script = completions([shell.clone()])?
+        for name in std.text.split_whitespace(COMMANDS) { assert script.contains(name) }
+        for key in b"adpbFAqvh\x01\x02\x03\x04\x05\x06\x07" { assert script.contains(option_name(key)) }
+        assert script.contains("strip-trailing-whitespace")
+        assert script.contains("multiapply") && script.contains("onfail")
+    }
+    assert (try completions([])).is_err()
+    assert (try completions([b"sh"])).is_err()
+    assert (try completions([b"fish", b"bash"])).is_err()
+}

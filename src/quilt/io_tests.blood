@@ -1,0 +1,223 @@
+namespace bquilt
+
+test "qexec preserves byte arguments and separates the two output streams" {
+    provide { std.sys.Host, std.os.Libc } {
+        let word: Vec<u8> = b"\xff ' * ; |"
+        let result = qexec([b"printf", b"[%s]", word.clone(), b""], "")?
+        assert result.code == 0 && result.err.is_empty()
+        assert result.out == qcat("[", word, "][]")
+        let input = Vec.filled<u8>(1024 * 1024, 0xff)
+        input[0] = 0
+        let copy = qexec([b"tee", b"/dev/stderr"], input)?
+        assert copy.code == 0 && copy.out == input && copy.err == input
+        let failed = qexec([b"grep", b"--invalid-bquilt-option"], input)?
+        assert failed.code == 2 && !failed.err.is_empty() && failed.out.is_empty()
+        assert qexec([b"cat"], "")?.out.is_empty()
+    }
+}
+
+test "qspawn preserves status and both process helpers reject malformed commands" {
+    provide { std.sys.Host, std.os.Libc } {
+        assert qspawn([b"test", b"\xff", b"=", b"\xff"])? == 0
+        assert qspawn([b"false"])? == 1
+        assert (try qspawn([b"true", b"bad\x00name"])).is_err()
+        assert (try qexec([], "")).is_err()
+        assert (try qexec([b""], "")).is_err()
+        assert (try qexec([b"cat\x00bad"], "")).is_err()
+        assert (try qexec([b"/no-such-bquilt-command"], "")).is_err()
+    }
+}
+
+test "patch filters round trip byte paths, contents and empty files" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let data: Vec<u8> = b"\x00\xff\n--- before\n+++ after\n"
+        let suffixes: Vec<Vec<u8>> = [b".gz", b".tgz", b".bz2", b".xz", b".lzma", b".lz", b".zst"]
+        let magic: Vec<Vec<u8>> = [b"\x1f\x8b", b"\x1f\x8b", b"BZh", b"\xfd7zXZ\x00", b"\x5d", b"LZIP", b"\x28\xb5\x2f\xfd"]
+        for i in 0..suffixes.len() {
+            let path = qcat("patches/", b"-- \xff", suffixes[i])
+            assert qread(root, path)?.is_empty()
+            qwrite(root, path, data)?
+            assert std.bytes.starts_with(read_image(root, path, false)?.data, magic[i])
+            assert qread(root, path)? == data
+            qwrite(root, path, "")?
+            assert qread(root, path)?.is_empty()
+            qunlink(root, path)?
+        }
+        qwrite(root, "p.gz.bak", data)?
+        assert read_image(root, "p.gz.bak", false)?.data == data
+        assert qread(root, "p.gz.bak")? == data
+    }
+}
+
+test "failed compression preserves the original and partial decompression fails" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qwrite(root, "p.gz", "original")?
+        let damaged = read_image(root, "p.gz", false)?.data
+        provide { std.sys.Process.Test } {
+            let denied = try { qwrite(root, "p.gz", "changed")?; false } catch {
+                std.sys.IoError { kind: .Denied, .. } => true,
+                _ => ?,
+            }
+            assert denied && read_image(root, "p.gz", false)?.data == damaged
+        }
+        let _ = damaged.pop()?
+        qput(root, "p.gz", damaged)?
+        let failed = try { let _ = qread(root, "p.gz")?; false } catch {
+            Problem { path, .. } => std.bytes.eq(path, "p.gz"),
+            _ => ?,
+        }
+        assert failed && read_image(root, "p.gz", false)?.data == damaged
+    }
+}
+
+test "refresh and header writes preserve writable patch links and isolate hard links" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let path: Vec<u8> = b"patches/test.diff"
+        let backup: Vec<u8> = b"patches/test.diff~"
+        qio_backup(root, path)?
+        assert !qexists(root, backup)
+        save(root, "test.diff", Image { exists: true, mode: 0o600, data: b"old" }, true, 4096, 0)?
+        root.link_at_bytes("test.diff", root, "other", 0)?
+        save(root, path, Image { exists: true, mode: 0o120000, data: b"../test.diff" }, true, 4096, 0)?
+        assert std.bytes.eq(qread(root, path)?, "old")
+        qwrite(root, path, "refreshed")?
+        assert std.bytes.eq(qread(root, "other")?, "old")
+        assert std.bytes.eq(qread(root, "test.diff")?, "refreshed")
+        assert (read_image(root, "test.diff", false)?.mode & 0o777) == 0o600
+        root.link_at_bytes("test.diff", root, backup, 0)?
+        qio_backup(root, path)?
+        let saved = root.fstatat_bytes(backup, std.os.AT_SYMLINK_NOFOLLOW)?
+        assert std.sys.stat_ino(saved) != std.sys.stat_ino(root.fstatat_bytes("test.diff", 0)?)
+        qwrite(root, path, "header\nrefreshed")?
+        assert std.bytes.eq(qread(root, backup)?, "refreshed")
+        qio_backup(root, path)?
+        qwrite(root, path, "replaced\nrefreshed")?
+        assert std.bytes.eq(qread(root, backup)?, "header\nrefreshed")
+        assert std.bytes.eq(qread(root, "test.diff")?, "replaced\nrefreshed")
+        assert std.bytes.eq(read_image(root, path, false)?.data, "../test.diff")
+    }
+}
+
+test "a read-only patch target survives replacement of the link" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        save(root, "orig", Image { exists: true, mode: 0o444, data: b"old" }, true, 4096, 0)?
+        save(root, "patches/p", Image { exists: true, mode: 0o120000, data: b"../orig" }, true, 4096, 0)?
+        assert std.bytes.eq(qread(root, "patches/p")?, "old")
+        qio_backup(root, "patches/p")?
+        qwrite(root, "patches/p", "new")?
+        let file = read_image(root, "patches/p", false)?
+        assert (file.mode & 0o170000) == 0o100000 && std.bytes.eq(file.data, "new")
+        assert std.bytes.eq(qread(root, "orig")?, "old")
+        assert std.bytes.eq(qread(root, "patches/p~")?, "old")
+        assert (read_image(root, "patches/p~", false)?.mode & 0o777) == 0o444
+    }
+}
+
+test "compressed patch links use the patch suffix and back up raw bytes and target mtime" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let path: Vec<u8> = b"patches/\xff.gz"
+        let backup = qcat(path, "~", "")
+        qput(root, "store/file", "")?
+        qput(root, "other", "untouched")?
+        save(root, "store/next", Image { exists: true, mode: 0o120000, data: b"./file" }, true, 4096, 0)?
+        save(root, path, Image { exists: true, mode: 0o120000, data: b"../store/../store/next" }, true, 4096, 0)?
+        save(root, backup, Image { exists: true, mode: 0o120000, data: b"../other" }, true, 4096, 0)?
+        qwrite(root, path, b"\x00\xff\n")?
+        assert std.bytes.eq(qread(root, path)?, b"\x00\xff\n")
+        let raw = read_image(root, "store/file", false)?
+        assert std.bytes.starts_with(raw.data, b"\x1f\x8b")
+        let fd = root.open_at_bytes("store/file", std.os.O_RDONLY, 0)?
+        defer std.os.close_quiet(move fd)
+        let stamp = std.os.Timespec { sec: 1234567890, nsec: 123456789 }
+        std.os.futimens(fd.borrow().raw_fd(), std.os.FileTimes { access: stamp, modified: stamp })?
+        let expected = std.sys.stat_mtime(fd.fstat()?)
+        qio_backup(root, path)?
+        qwrite(root, path, "next")?
+        let copy = read_image(root, backup, false)?
+        assert (copy.mode & 0o170000) == 0o100000 && copy.data == raw.data
+        let modified = std.sys.stat_mtime(root.fstatat_bytes(backup, std.os.AT_SYMLINK_NOFOLLOW)?)
+        assert modified.sec == expected.sec && modified.nsec == expected.nsec
+        assert std.bytes.eq(qread(root, "other")?, "untouched")
+        assert std.bytes.eq(qread(root, path)?, "next")
+        assert std.bytes.eq(read_image(root, "store/next", false)?.data, "./file")
+    }
+}
+
+priv fn qio_rejected(root: std.os.DirFd, path: [u8]) -> bool
+    needs { std.os.Libc, Posix, std.sys.Process } fails { std.sys.IoError }
+{
+    let unreadable = try { let _ = qread(root, path)?; false } catch {
+        Problem { .. } | std.os.Errno { .. } => true,
+        _ => ?,
+    }
+    let no_backup = try { qio_backup(root, path)?; false } catch {
+        Problem { .. } | std.os.Errno { .. } => true,
+    }
+    let denied = try { qwrite(root, path, "replaced")?; false } catch {
+        Problem { .. } | std.os.Errno { .. } => true,
+        _ => ?,
+    }
+    unreadable && no_backup && denied
+}
+
+test "patch I/O rejects escapes, symlink parents, metadata, dangling links and cycles" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let outer = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move outer)
+        qput(outer, "protected", "outside")?
+        qmkdir(outer, "tree")?
+        let root = outer.open_dir_at_nofollow_bytes("tree")?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, ".pc/log", "metadata")?
+        save(root, ".pc/ref", Image { exists: true, mode: 0o120000, data: b"log" }, true, 4096, 0)?
+        qwrite(root, "safe/file", "new")?
+        save(root, "dirlink", Image { exists: true, mode: 0o120000, data: b"safe" }, true, 4096, 0)?
+        save(root, "cycle", Image { exists: true, mode: 0o120000, data: b"patches/link" }, true, 4096, 0)?
+        let links: Vec<Vec<u8>> = [
+            b"../../protected", qcat(tmp.path(), "/", "protected"), b"../.pc/log", b"../.pc/../safe/file",
+            b"../dirlink/file", b"../dirlink/../safe/file", b"../missing", b"../safe", b"link", b"../cycle",
+        ]
+        for link in links {
+            save(root, "patches/link", Image { exists: true, mode: 0o120000, data: link.clone() }, true, 4096, 0)?
+            assert qio_rejected(root, "patches/link")?
+            assert read_image(root, "patches/link", false)?.data == link
+            assert !qexists(root, "patches/link~")
+        }
+        assert qio_rejected(root, ".pc/ref")?
+        assert qio_rejected(root, "dirlink/file")?
+        assert qio_rejected(root, "safe/../safe/file")?
+        assert qio_rejected(root, b"safe/file\x00extra")?
+        qput(root, "patches/link~", "source")?
+        save(root, "patches/link", Image { exists: true, mode: 0o120000, data: b"link~" }, true, 4096, 0)?
+        let conflict = try { qio_backup(root, "patches/link")?; false } catch {
+            Problem { .. } => true,
+            _ => ?,
+        }
+        assert conflict && std.bytes.eq(qread(root, "patches/link")?, "source")
+        assert std.bytes.eq(qread(outer, "protected")?, "outside")
+        assert std.bytes.eq(read_image(root, ".pc/log", false)?.data, "metadata")
+        assert std.bytes.eq(qread(root, "safe/file")?, "new")
+    }
+}

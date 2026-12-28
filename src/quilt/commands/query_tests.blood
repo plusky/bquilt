@@ -1,0 +1,161 @@
+namespace bquilt
+
+priv fn query_expect(root: std.os.DirFd, q: Q, cmd: [u8], args: [Vec<u8>], code: u8, out: [u8], err: [u8]) -> bool
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Process }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    provide { std.sys.Stdio.Capture } {
+        let status = q_query(root, q, cmd, args)?
+        status == code && std.bytes.eq(std.sys.Stdio.CaptureControl.stdout_bytes(), out)
+            && std.bytes.eq(std.sys.Stdio.CaptureControl.stderr_bytes(), err)
+    }
+}
+
+test "query stack boundaries and explicit navigation" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { names: [b"red.patch", b"green", b"blue", b"ink.diff"], applied: [b"red.patch", b"green"] }
+        assert query_expect(root, q, "series", [b"-v"], 0, "+ red.patch\n= green\n  blue\n  ink.diff\n", "")?
+        assert query_expect(root, q, "applied", [], 0, "red.patch\ngreen\n", "")?
+        assert query_expect(root, q, "applied", [b"red"], 0, "red.patch\n", "")?
+        assert query_expect(root, q, "applied", [b"blue"], 1, "", "Patch blue is not applied\n")?
+        assert query_expect(root, q, "top", [], 0, "green\n", "")?
+        assert query_expect(root, q, "previous", [], 0, "red.patch\n", "")?
+        assert query_expect(root, q, "previous", [b"ink"], 0, "green\n", "")?
+        assert query_expect(root, q, "previous", [b"red"], 2, "", "")?
+        assert query_expect(root, q, "next", [], 0, "blue\n", "")?
+        assert query_expect(root, q, "next", [b"ink"], 0, "ink.diff\n", "")?
+        assert query_expect(root, q, "next", [b"green"], 2, "", "Patch green is currently applied\n")?
+        assert query_expect(root, q, "next", [b"gray"], 1, "", "Patch gray is not in series\n")?
+        assert query_expect(root, q, "unapplied", [], 0, "blue\nink.diff\n", "")?
+        assert query_expect(root, q, "unapplied", [b"red"], 0, "green\nblue\nink.diff\n", "")?
+        assert query_expect(root, q, "unapplied", [b"ink"], 0, "", "")?
+    }
+}
+
+test "query distinguishes missing top, empty series and fully applied series" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q {}
+        assert query_expect(root, q, "series", [], 0, "", "")?
+        assert query_expect(root, q, "patches", [b"a"], 0, "", "")?
+        assert query_expect(root, q, "top", [], 2, "", "No patches in series\n")?
+        assert query_expect(root, q, "applied", [], 1, "", "No patches in series\n")?
+        assert query_expect(root, q, "next", [], 2, "", "No patches in series\n")?
+        assert query_expect(root, q, "next", [b"p"], 1, "", "No patches in series\n")?
+        assert query_expect(root, q, "unapplied", [], 1, "", "No patches in series\n")?
+        q.names.push(b"p")
+        assert query_expect(root, q, "top", [], 2, "", "No patches applied\n")?
+        assert query_expect(root, q, "previous", [], 1, "", "No patches applied\n")?
+        assert query_expect(root, q, "files", [], 1, "", "No patches applied\n")?
+        assert query_expect(root, q, "files", [b"-a", b"p"], 1, "", "Patch  not applied before patch p\n")?
+        assert query_expect(root, q, "next", [], 0, "p\n", "")?
+        assert query_expect(root, q, "unapplied", [], 0, "p\n", "")?
+        q.applied.push(b"p")
+        let full = "File series fully applied, ends at patch p\n"
+        assert query_expect(root, q, "next", [], 2, "", full)?
+        assert query_expect(root, q, "unapplied", [], 1, "", full)?
+        assert query_expect(root, q, "unapplied", [b"p"], 0, "", "")?
+    }
+}
+
+test "query switches accept grouped options, terminal colors and literal operands" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.CaptureControl.set_tty(false)
+        let .Some(off) = query_args("series", [b"--color", b"--color=auto"])? else { assert false; return }
+        assert !off.color
+        std.sys.Stdio.CaptureControl.set_tty(true)
+        let .Some(on) = query_args("patches", [b"src", b"-v", b"--col=tty", b"--", b"-x"])? else { assert false; return }
+        assert on.color && on.verbose && on.operands.len() == 2 && std.bytes.eq(on.operands[1], "-x")
+        let style = query_style(on, "series_app=31;1:series_una=:series_top=36:series_top=37:clear=0")
+        assert std.bytes.eq(style.applied, "\x1b[31;1m+ ")
+        assert std.bytes.eq(style.top, "\x1b[37m= ")
+        assert std.bytes.eq(style.pending, "\x1b[m  ")
+        assert std.bytes.eq(style.clear, "\x1b[0m")
+        assert query_args("series", [b"--color=maybe"])?.is_none()
+        assert query_args("top", [b"p"])?.is_none()
+        assert query_args("patches", [])?.is_none()
+        assert query_args("applied", [b"p", b"q"])?.is_none()
+        assert query_args("files", [b"--combine"])?.is_none()
+        assert query_args("previous", [b"-l", b"--all"])?.is_none()
+        assert std.bytes.eq(std.sys.Stdio.CaptureControl.stderr_bytes(),
+            "getopt: option '--combine' requires an argument\ngetopt: invalid option -- 'l'\ngetopt: unrecognized option '--all'\n")
+    }
+}
+
+test "query files compares backup sizes, sorts per patch and keeps labels unprefixed" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { names: [b"r", b"s", b"t"], applied: [b"r", b"s"], raw: b"r\ns\nt -p0\n",
+                    prefix: true, subdir: b"lib/", down: b"../" }
+        qput(root, ".pc/r/.timestamp", "")?
+        qput(root, ".pc/r/lib/was", "a")?
+        qput(root, ".pc/s/lib/b", "b")?
+        qput(root, ".pc/s/lib/a", "")?
+        qput(root, "lib/b", "changed")?
+        qput(root, "lib/a", "created")?
+        qput(root, "patches/t", "--- lib/b\n+++ lib/b\n--- /dev/null\n+++ lib/c\n")?
+        assert query_expect(root, q, "files", [], 0, "lib/a\nlib/b\n", "")?
+        assert query_expect(root, q, "files", [b"-av"], 0, "r\n- lib/was\ns\n+ lib/a\n  lib/b\n", "")?
+        assert query_expect(root, q, "files", [b"-l", b"--combine=-"], 0, "r lib/was\ns lib/a\ns lib/b\n", "")?
+        assert query_expect(root, q, "files", [b"t", b"-vl", b"--combine", b"s"], 0,
+            "[s] lib/a\n[s] lib/b\n[t] lib/b\n[t] lib/c\n", "")?
+        assert query_expect(root, q, "files", [b"--combine=t", b"r"], 1, "",
+            "Patch ../patches/t not applied before patch ../patches/r\n")?
+        assert query_expect(root, q, "patches", [b"-v", b"was", b"a", b"b"], 0,
+            "+ ../patches/r\n= ../patches/s\n  ../patches/t\n", "")?
+        assert query_expect(root, q, "patches", [b"y", b"b", b"z", b"w", b"x", b"b"], 0,
+            "../patches/s\n../patches/t\n", "")?
+        assert query_expect(root, q, "patches", [b"./b"], 0, "../patches/s\n", "")?
+        assert query_expect(root, q, "patches", [b"../lib/was"], 0, "../patches/r\n", "")?
+        assert query_expect(root, q, "patches", [b"/dev/null", b"no"], 0, "", "")?
+        assert query_expect(root, q, "patches", [b"x", b"y", b"z", b"w", b"../.timestamp"], 0, "../patches/r\n", "")?
+        qput(root, "patches/t", "--- ./lib/b\n+++ ./lib/b\n")?
+        assert query_expect(root, q, "files", [b"-v", b"t"], 0, "+ ./lib/b\n", "")?
+    }
+}
+
+test "query compressed and context headers preserve raw bytes and strip per patch" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { names: [b"alpha.patch.gz", b"beta", b"missing"], raw: b"# comment\nalpha.patch.gz -p2 -R\n\nbeta -pab\nmissing" }
+        let data = std.compress.gzip.compress(b"--- \"old/s/foo [2]\"\t2025\n+++ \"new/s/foo [2]\"\t2026\n--- /dev/null\n+++ new/s/z\xff")
+        qput(root, "patches/alpha.patch.gz", data)?
+        qput(root, "patches/beta", "*** a/foo [2]\t2025\n--- b/foo [2]\t2026\n***************\n*** 3,4 ****\n--- 3 ----\n")?
+        assert query_expect(root, q, "files", [b"alpha"], 0, b"foo [2]\nz\xff\n", "")?
+        assert query_expect(root, q, "files", [b"missing"], 0, "", "")?
+        assert query_expect(root, q, "files", [b"beta"], 0, "foo [2]\n", "")?
+        assert query_expect(root, q, "patches", [b"foo [2]"], 0, "alpha.patch.gz\nbeta\n", "")?
+        assert query_expect(root, q, "patches", [b"3", b"3 ----", b"3,4 ****", b"null"], 0, "", "")?
+        assert query_expect(root, q, "patches", [b"z\xff"], 0, "alpha.patch.gz\n", "")?
+    }
+}
+
+test "query large listings flush complete lines and handle hostile strip counts" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { prefix: true, down: b"../../" }
+        let out: Vec<u8> = []
+        for i in 0..9000 {
+            let name = bytes("p$i")
+            out.push_bytes("  ../../patches/")
+            out.push_bytes(name)
+            out.push('\n')
+            q.names.push(move name)
+        }
+        assert query_expect(root, q, "series", [b"-v", b"--color=never"], 0, out, "")?
+        let at: u64 = 0
+        assert std.bytes.eq(query_header("--- \n+++ \"\n+++ a/b/c", mut at, std.u64.MAX), "c")
+        at = 0
+        assert std.bytes.eq(query_header("--- \"src/x\ty\"\tdate", mut at, 1), "x\ty")
+    }
+}

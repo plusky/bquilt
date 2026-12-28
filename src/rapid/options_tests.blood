@@ -1,0 +1,51 @@
+namespace bquilt
+
+test "series comments, raw names, strip and reverse" {
+    let entries = series(b" # skip\none -p0\n\xff -R --strip=3 # comment\ntwo -p 2\n")?
+    assert entries.len() == 3 && entries[0].strip == 0
+    assert entries[1].name[0] == 255 && entries[1].reverse && entries[1].strip == 3
+    assert entries[2].strip == 2
+    assert selection(entries, entries[..1], Options { goal: b"two" })? == 3
+    assert (try selection(entries, entries[1..], Options {})).is_err()
+}
+
+test "unsafe path components" {
+    assert !safe_path("/tmp/other") && !safe_path("sub/../outside")
+    assert !safe_path(b"file\x00name") && !safe_path("d//f")
+    assert safe_path(b"dir/\xff")
+    assert (try series("../escape\n")).is_err()
+}
+
+test "short flags, long values, and raw directory arguments" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.push_arg("push")
+        std.sys.Env.TestControl.push_arg("-avvF2")
+        std.sys.Env.TestControl.push_arg("--backup=always")
+        std.sys.Env.TestControl.push_arg("--backup-count")
+        std.sys.Env.TestControl.push_arg("all")
+        std.sys.Env.TestControl.push_arg_bytes(b"-d\xff")
+        std.sys.Env.TestControl.push_arg("--threads=4")
+        std.sys.Env.TestControl.push_arg("-Amultiapply")
+        let opt = options(std.os.args_bytes(), Options {})?
+        assert opt.all && opt.verbose == 2 && opt.fuzz == 2
+        assert opt.backup == .Always && opt.backup_count == std.u64.MAX
+        assert opt.directory == [255] && opt.threads == 4 && opt.analyze == 1
+    }
+}
+
+test "only analysis and verbosity can be repeated" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.push_arg("push")
+        std.sys.Env.TestControl.push_arg("-Amessage")
+        assert (try options(std.os.args_bytes(), Options {})).is_err()
+        std.sys.Env.TestControl.clear_args()
+        std.sys.Env.TestControl.push_arg("push")
+        std.sys.Env.TestControl.push_arg("-Amultiapply")
+        std.sys.Env.TestControl.push_arg("--analyze=MULTIAPPLY")
+        std.sys.Env.TestControl.push_arg("-vvq")
+        let opt = options(std.os.args_bytes(), Options {})?
+        assert opt.analyze == 2 && opt.verbose == 2 && !opt.quiet
+        std.sys.Env.TestControl.push_arg("--quiet")
+        assert (try options(std.os.args_bytes(), Options {})).is_err()
+    }
+}

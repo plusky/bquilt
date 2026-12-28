@@ -1,0 +1,557 @@
+namespace bquilt
+
+priv struct Parsed {
+    patch: Patch,
+    size: u64,
+}
+
+@derive(Copy)
+priv struct Action {
+    index: u64,
+    file: u64,
+}
+
+priv struct Tracked {
+    path: Vec<u8>,
+    image: Image,
+    existed: bool,
+    last: u64 = std.u64.MAX,
+}
+
+priv struct Backup {
+    index: u64,
+    file: u64,
+    original: Image,
+}
+
+priv struct Reject {
+    file: u64,
+    path: Vec<u8>,
+    data: Vec<u8>,
+}
+
+priv struct State {
+    files: Vec<Tracked> = [],
+    backups: Vec<Backup> = [],
+    rejects: Vec<Reject> = [],
+    errors: Vec<u8> = [],
+    messages: Vec<u8> = [],
+    notes: Vec<u8> = [],
+    failed: u64 = std.u64.MAX,
+    loaded: u64 = 0,
+    size: u64 = 0,
+}
+
+priv fn read_patch(dir: std.os.DirFd, entry: Entry, mmap: bool) -> Parsed
+    needs { std.os.Libc, Posix } fails { Problem }
+{
+    let image = read_image(dir, entry.name, mmap) catch {
+        std.os.Errno { code } => fail Problem { message: "Cannot read patch (errno $code)", path: entry.name.clone() },
+    }
+    if (image.mode & 0o170000) != 0o100000 {
+        fail Problem { message: "Expected a regular patch file", path: entry.name.clone() }
+    }
+    let patch = parse(image.data, entry.strip) catch {
+        BadPatch { at, reason } => fail Problem { message: "$reason at byte $at", path: entry.name.clone() },
+    }
+    Parsed { patch: move patch, size: image.data.len() }
+}
+
+priv fn path_id(mut ids: std.SecureMap<Vec<u8>, u64>, path: Vec<u8>) -> u64 fails { Problem } {
+    if !safe_path(path) || std.bytes.eq(path, ".pc") || std.bytes.starts_with(path, ".pc/") {
+        fail Problem { message: "Unsafe target path", path: path.clone() }
+    }
+    if ids.index_of_slice_opt(path) is .Some(i) { return i }
+    let i = ids.len()
+    ids.insert(path.clone(), i)
+    i
+}
+
+priv fn source_id(mut ids: std.SecureMap<Vec<u8>, u64>, file: FilePatch) -> u64 fails { Problem } {
+    if file.old.is_empty() { path_id(mut ids, file.new)? } else { path_id(mut ids, file.old)? }
+}
+
+priv fn leader(mut parents: Vec<u64>, id: u64) -> u64 {
+    let i = id
+    while parents[i] != i {
+        parents[i] = parents[parents[i]]
+        i = parents[i]
+    }
+    i
+}
+
+// Both names participate, including when a missing old path selects the new one.
+priv fn schedule(patches: [Parsed]) -> Vec<Vec<Action>>
+    needs { std.sys.Random } fails { Problem, std.sys.IoError }
+{
+    let ids: std.SecureMap<Vec<u8>, u64> = std.SecureMap.new()?
+    let parents: Vec<u64> = []
+    let targets: Vec<u64> = []
+    for parsed in patches {
+        for file in parsed.patch.files {
+            let a = source_id(mut ids, file)?
+            if a == parents.len() { parents.push(a) }
+            if !file.new.is_empty() && file.old != file.new && !file.old.is_empty() {
+                let b = path_id(mut ids, file.new)?
+                if b == parents.len() { parents.push(b) }
+                let left = leader(mut parents, a)
+                let right = leader(mut parents, b)
+                parents[right] = left
+            }
+            targets.push(a)
+        }
+    }
+    let groups: Vec<Vec<Action>> = []
+    let slots: Vec<u64> = Vec.filled(parents.len(), std.u64.MAX)
+    let pos: u64 = 0
+    for index in 0..patches.len() {
+        for file in 0..patches[index].patch.files.len() {
+            let root = leader(mut parents, targets[pos])
+            if slots[root] == std.u64.MAX {
+                slots[root] = groups.len()
+                groups.push([])
+            }
+            groups[slots[root]].push(Action { index, file })
+            pos += 1
+        }
+    }
+    groups
+}
+
+priv fn track(root: std.os.DirFd, mut state: State, path: Vec<u8>, mmap: bool) -> u64
+    needs { std.os.Libc, Posix } fails { Problem }
+{
+    for i in 0..state.files.len() {
+        if state.files[i].path == path { return i }
+    }
+    let image = load(root, path, mmap) catch {
+        std.os.Errno { code } => fail Problem { message: "Cannot read target (errno $code)", path: path.clone() },
+    }
+    let existed = image.exists
+    if existed {
+        state.loaded += 1
+        state.size += image.data.len()
+    }
+    state.files.push(Tracked { path: path.clone(), image: move image, existed })
+    state.files.len() - 1
+}
+
+priv fn change(mut state: State, id: u64, index: u64, move image: Image, keep: bool) {
+    let previous = std.mem.replace(mut state.files[id].image, move image)
+    if keep && state.files[id].last != index {
+        previous.exists = true
+        state.backups.push(Backup { index, file: id, original: move previous })
+    }
+    state.files[id].last = index
+}
+
+priv fn fail_file(mut state: State, id: u64, index: u64, message: str, color: bool) {
+    state.failed = index
+    state.errors.push_str(if color { "  \x1b[33mFile\x1b[0m " } else { "  File " })
+    state.errors.push_bytes(state.files[id].path)
+    state.errors.push_str(if color { " \x1b[1;91mFAILED\x1b[0m" } else { " FAILED" })
+    state.errors.push_str("$message\n")
+}
+
+priv fn apply_one(root: std.os.DirFd, mut state: State, file: FilePatch, entry: Entry,
+                  index: u64, keep: bool, opt: Options, mut lines: Vec<u64>)
+    needs { std.os.Libc, Posix } fails { Problem }
+{
+    let backwards = file.rename && entry.reverse
+    let old = if backwards { file.new.view_of() } else { file.old.view_of() }
+    let new = if backwards { file.old.view_of() } else { file.new.view_of() }
+    let source = if old.len() == 0 { track(root, mut state, file.new, opt.mmap)? }
+        else if backwards { track(root, mut state, file.new, opt.mmap)? }
+        else { track(root, mut state, file.old, opt.mmap)? }
+    if !file.rename && !state.files[source].image.exists && new.len() != 0 && !std.bytes.eq(old, new) {
+        source = track(root, mut state, file.new, opt.mmap)?
+    }
+    let dest = source
+    if file.rename {
+        dest = if backwards { track(root, mut state, file.old, opt.mmap)? }
+            else { track(root, mut state, file.new, opt.mmap)? }
+        if !state.files[source].image.exists && state.files[dest].image.exists { source = dest }
+        if !state.files[source].image.exists {
+            fail_file(mut state, source, index, ": missing rename source", opt.color)
+            return
+        }
+        if state.files[dest].image.exists {
+            state.messages.push_str("Patch ")
+            state.messages.push_bytes(entry.name)
+            state.messages.push_str(if dest == source { " would rename file " } else { " is renaming file " })
+            state.messages.push_bytes(state.files[source].path)
+            state.messages.push_str(" to ")
+            state.messages.push_bytes(state.files[dest].path)
+            if dest != source {
+                state.messages.push_str(", which overwrites existing file!\n")
+                state.failed = index
+                return
+            }
+            state.messages.push_str(", but it already has the name.\n")
+        }
+    }
+    let old_mode = state.files[source].image.mode
+    let expected = if entry.reverse && file.new_mode != 0 { file.new_mode } else { file.old_mode }
+    if expected == 0 { expected = 0o100000 }
+    if old_mode != 0 && ((old_mode ^ expected) & 0o170000) != 0 {
+        state.failed = index
+        state.messages.push_str("Patch ")
+        state.messages.push_bytes(entry.name)
+        state.messages.push_str(" expects ")
+        state.messages.push_bytes(state.files[source].path)
+        state.messages.push_str(" to have file type 0")
+        write_octal(mut state.messages, expected & 0o170000)
+        state.messages.push_str(", but it has 0")
+        write_octal(mut state.messages, old_mode & 0o170000)
+        state.messages.push_str(".\n")
+        return
+    }
+    // A group with multiple paths can switch inputs after a rename.
+    if state.files.len() > 1 { lines.clear() }
+    let result = apply_indexed(file, state.files[source].image.data, state.files[source].image.exists,
+                               entry.reverse, opt, mut lines)
+    if !result.notes.is_empty() {
+        for _ in 0..opt.analyze {
+            for note in result.notes {
+                state.notes.push_str(if opt.color { "\x1b[33mPatch\x1b[0m " } else { "Patch " })
+                state.notes.push_bytes(entry.name)
+                state.notes.push_str(if opt.color { "\n  \x1b[33mFile\x1b[0m " } else { "\n  File " })
+                state.notes.push_bytes(state.files[source].path)
+                state.notes.push('\n')
+                state.notes.push_bytes(note)
+            }
+        }
+    }
+    if result.failed {
+        fail_file(mut state, source, index, "", opt.color)
+        describe_failure(mut state.errors, file, result, state.files[source].image, entry, opt)
+        let path = state.files[source].path.clone()
+        path.push_str(".rej")
+        let data: Vec<u8> = []
+        write_file(mut data, file, result.rejected)
+        state.rejects.push(Reject { file: source, path: move path, data: move data })
+        return
+    }
+    let m = if entry.reverse { file.old_mode } else { file.new_mode }
+    if m == 0 { m = old_mode }
+    if result.deleted && (m & 0o170000) == 0o120000 { m = 0 }
+    let next = Image { exists: !result.deleted, mode: m, data: move result.data }
+    if dest != source { change(mut state, source, index, Image {}, keep) }
+    change(mut state, dest, index, move next, keep)
+}
+
+priv fn apply_group(root: std.os.DirFd, actions: [Action], patches: [Parsed], entries: [Entry],
+                    opt: Options, limit: u64, backup_from: u64) -> State
+    needs { std.os.Libc, Posix } fails { Problem }
+{
+    let state = State {}
+    let lines: Vec<u64> = []
+    for a in actions {
+        if a.index >= limit || a.index > state.failed { break }
+        let count = state.rejects.len()
+        apply_one(root, mut state, patches[a.index].patch.files[a.file], entries[a.index],
+                  a.index, a.index >= backup_from, opt, mut lines)?
+        if !opt.quiet && state.rejects.len() > count {
+            let id = state.rejects[count].file
+            previous_changes(mut state.errors, state.files[id], a, actions, patches, entries, opt)
+        }
+    }
+    state
+}
+
+priv fn evaluate(root: std.os.DirFd, groups: [Vec<Action>], patches: [Parsed], entries: [Entry],
+                 opt: Options, limit: u64) -> Vec<State>
+    needs { std.os.Libc, Posix, std.tasks.Tasks } fails { Problem }
+{
+    let backups = opt.backup == .Always || (opt.backup == .OnFail && limit < entries.len())
+    let first = if backups && !opt.dry_run { sub_floor(limit, opt.backup_count) } else { limit }
+    let results = std.tasks.for_n_bounded(groups.len(), opt.threads) { i =>
+        try apply_group(root, groups[i], patches, entries, opt, limit, first)
+    }
+    let states: Vec<State> = Vec.with_capacity(results.len())
+    for result in move results { states.push(result?) }
+    states
+}
+
+priv fn save_group(root: std.os.DirFd, state: State, opt: Options, slot: u64)
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    for file in state.files {
+        if file.last == std.u64.MAX || (!file.existed && !file.image.exists) { continue }
+        save(root, file.path, file.image, file.image.exists, opt.buffer_size, slot)?
+    }
+}
+
+priv fn save_states(root: std.os.DirFd, states: [State], entries: [Entry], opt: Options, failed: bool)
+    needs { std.os.Libc, Posix, std.sys.Stdio, std.tasks.Tasks } fails { std.os.Errno, std.sys.IoError }
+{
+    if !opt.quiet { std.sys.Stdio.write_out("Saving modified files...\n")? }
+    if opt.verbose >= 2 {
+        for state in states {
+            for file in state.files {
+                if file.last == std.u64.MAX { continue }
+                let data = file.image.data.view_of()
+                let n = std.bytes.count_byte(data, '\n') + (if data.len() > 0 && !data.ends_with("\n") { 1u64 } else { 0u64 })
+                std.sys.Stdio.write_out("Saving modified file: \"")?
+                std.sys.Stdio.write_out(file.path)?
+                std.sys.Stdio.write_out("\": existed: ${file.existed} deleted: ${!file.image.exists} len: $n\n")?
+            }
+        }
+    }
+    // More concurrent renames stall directory lookups on Btrfs.
+    let writers = if on_btrfs(root) { std.num.min(opt.threads, 4) } else { opt.threads }
+    let writes = std.tasks.for_n_bounded(states.len(), writers) { i =>
+        try save_group(root, states[i], opt, i)
+    }
+    for status in move writes { status? }
+    if !opt.quiet && (opt.backup == .Always || (opt.backup == .OnFail && failed)) {
+        let count = if opt.backup_count == std.u64.MAX { "all" } else { "last ${opt.backup_count}" }
+        std.sys.Stdio.write_out("Saving quilt backup files ($count)...\n")?
+    }
+    for state in states {
+        for file in state.files {
+            if file.existed && !file.image.exists { clean_dirs(root, file.path)? }
+        }
+        for backup in state.backups {
+            let dir = join_path(".pc", entries[backup.index].name)
+            let path = join_path(dir, state.files[backup.file].path)
+            if opt.verbose >= 2 {
+                std.sys.Stdio.write_out("Saving backup file \"")?
+                std.sys.Stdio.write_out(path)?
+                std.sys.Stdio.write_out("\"\n")?
+            }
+            save(root, path, backup.original, true, opt.buffer_size, 0)?
+        }
+    }
+}
+
+priv struct BatchFile {
+    state: State = State {},
+    lines: Vec<u64> = [],
+    actions: Vec<Action> = [],
+}
+
+priv fn release_patches(mut patches: Vec<Parsed>, threads: u64) needs { std.tasks.Tasks } {
+    if threads <= 1 || patches.len() <= 1 { return }
+    let chunk = 1 + (patches.len() - 1) / threads
+    std.tasks.par_for_chunks_mut(mut patches.view_of_mut(), chunk) { _, mut part =>
+        for item in mut part { item.patch = Patch {} }
+    }
+}
+
+priv fn stream_id(mut ids: std.SecureMap<Vec<u8>, u64>, mut slots: Vec<u64>, file: FilePatch,
+                  next: u64) -> Option<u64> {
+    let path = source_id(mut ids, file) ?? { return .None }
+    if path == slots.len() { slots.push(next) }
+    let id = slots[path]
+    if !file.old.is_empty() && !file.new.is_empty() && !std.bytes.eq(file.old, file.new) {
+        let dest = path_id(mut ids, file.new) ?? { return .None }
+        if dest == slots.len() { slots.push(id) }
+        else if slots[dest] != id { return .None }
+    }
+    .Some(id)
+}
+
+priv fn apply_batch(root: std.os.DirFd, mut item: BatchFile, batch: [Parsed], entries: [Entry],
+                    offset: u64, first: u64, opt: Options)
+    needs { std.os.Libc, Posix }
+{
+    let lines = std.mem.take(mut item.lines)
+    for a in item.actions {
+        let i = offset + a.index
+        let file = batch[a.index].patch.files[a.file]
+        apply_one(root, mut item.state, file, entries[i], i, i >= first, opt, mut lines) ?? {
+            item.state.failed = i
+        }
+        if item.state.failed != std.u64.MAX { break }
+    }
+    item.lines = move lines
+    item.actions.clear()
+}
+
+// Fall back before writing if two active groups join or diagnostics need the full series.
+priv fn stream_series(root: std.os.DirFd, dir: std.os.DirFd, entries: [Entry], opt: Options)
+    -> Option<(Vec<State>, u64)> needs { std.os.Libc, Posix, std.sys.Random, std.tasks.Tasks }
+    fails { Problem, std.sys.IoError }
+{
+    let ids: std.SecureMap<Vec<u8>, u64> = std.SecureMap.new()?
+    let slots: Vec<u64> = []
+    let files: Vec<BatchFile> = []
+    let size: u64 = 0
+    let first = if !opt.dry_run && opt.backup == .Always { sub_floor(entries.len(), opt.backup_count) }
+        else { entries.len() }
+    let offset: u64 = 0
+    let window: u64 = if opt.threads == 1 { 16 } else { 256 }
+    while offset < entries.len() {
+        let count = std.num.min(entries.len() - offset, window)
+        let workers = std.num.min(opt.threads, 1 + (count - 1) / 8)
+        let raw = std.tasks.for_n_bounded(count, workers) { i =>
+            try read_patch(dir, entries[offset + i], opt.mmap)
+        }
+        let batch: Vec<Parsed> = Vec.with_capacity(count)
+        let active: Vec<u64> = []
+        let edits: u64 = 0
+        for r in move raw {
+            let parsed = r?
+            if !opt.quiet && !parsed.patch.warnings.is_empty() { return .None }
+            size += parsed.size
+            edits += parsed.patch.files.len()
+            for f in 0..parsed.patch.files.len() {
+                let file = parsed.patch.files[f]
+                let .Some(id) = stream_id(mut ids, mut slots, file, files.len()) else { return .None }
+                if id == files.len() { files.push(BatchFile {}) }
+                if files[id].actions.is_empty() { active.push(id) }
+                files[id].actions.push(Action { index: batch.len(), file: f })
+            }
+            batch.push(move parsed)
+        }
+        if workers == 1 {
+            for id in active { apply_batch(root, mut files[id], batch, entries, offset, first, opt) }
+        } else {
+            let jobs: Vec<BatchFile> = Vec.with_capacity(active.len())
+            for id in active { jobs.push(std.mem.replace(mut files[id], BatchFile {})) }
+            // Let idle workers claim individual files unless the user limited the pool.
+            let chunk = if workers >= std.tasks.Tasks.width() { 1u64 }
+                else { 1 + sub_floor(jobs.len(), 1) / workers }
+            std.tasks.par_for_chunks_mut(mut jobs.view_of_mut(), chunk) { _, mut part =>
+                for item in mut part { apply_batch(root, mut item, batch, entries, offset, first, opt) }
+            }
+            let j: u64 = 0
+            for job in move jobs {
+                files[active[j]] = move job
+                j += 1
+            }
+            release_patches(mut batch, workers)
+            // Size the next batch by file edits: patch sizes vary widely across series.
+            window = std.num.clamp(count * 4096 / std.num.max(1, edits), 64, 8192)
+        }
+        for id in active {
+            if files[id].state.failed != std.u64.MAX || !files[id].state.messages.is_empty() { return .None }
+        }
+        offset += count
+    }
+    let states: Vec<State> = Vec.with_capacity(files.len())
+    for item in move files { states.push(move item.state) }
+    .Some((move states, size))
+}
+
+priv fn totals(states: [State], count: u64, bytes_read: u64) -> (u64, u64) {
+    let loaded = count
+    let size = bytes_read
+    for state in states {
+        loaded += state.loaded
+        size += state.size
+    }
+    (loaded, size)
+}
+
+priv fn push(root: std.os.DirFd, entries: [Entry], mut applied: Image, opt: Options) -> bool
+    needs { std.os.Libc, Posix, std.tasks.Tasks, std.sys.Stdio, std.sys.Random }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    if !opt.quiet {
+        if opt.threads == 1 { std.sys.Stdio.write_out("Applying ${entries.len()} patches single-threaded...\n")? }
+        else {
+            std.sys.Stdio.write_out("Applying ${entries.len()} patches using ${opt.threads} threads...\n")?
+            if opt.verbose > 0 { std.sys.Stdio.write_out("Parsing patches...\n")? }
+        }
+    }
+    let dir = root.open_dir_at_bytes(opt.patches)?
+    defer std.os.DirFd.close_quiet(move dir)
+    if opt.verbose == 0 {
+        if stream_series(root, dir, entries, opt)? is .Some(pair) {
+            let stats = totals(pair.0, entries.len(), pair.1)
+            return finish_push(root, entries, mut applied, opt, pair.0, entries.len(), stats)?
+        }
+    }
+    let raw = std.tasks.for_n_bounded(entries.len(), opt.threads) { i =>
+        try read_patch(dir, entries[i], opt.mmap)
+    }
+    let patches: Vec<Parsed> = Vec.with_capacity(raw.len())
+    let size: u64 = 0
+    for r in move raw {
+        if opt.verbose >= 2 || (opt.threads == 1 && opt.verbose == 1) {
+            std.sys.Stdio.write_out(if opt.threads == 1 { "Patch: \"" } else { "Parsing patch: \"" })?
+            std.sys.Stdio.write_out(entries[patches.len()].name)?
+            std.sys.Stdio.write_out("\"\n")?
+        }
+        let parsed = r?
+        if !opt.quiet && !parsed.patch.warnings.is_empty() {
+            std.sys.Stdio.write_err_bytes("warning: ")?
+            std.sys.Stdio.write_err_bytes(entries[patches.len()].name)?
+            std.sys.Stdio.write_err_bytes(":\n")?
+            std.sys.Stdio.write_err_bytes(parsed.patch.warnings)?
+        }
+        size += parsed.size
+        patches.push(move parsed)
+    }
+    if opt.verbose > 0 && opt.threads > 1 { std.sys.Stdio.write_out("Scheduling files to threads...\n")? }
+    let groups = schedule(patches)?
+    if opt.verbose > 0 && opt.threads > 1 { std.sys.Stdio.write_out("Applying patches...\n")? }
+    let states = evaluate(root, groups, patches, entries, opt, entries.len())?
+    let limit = entries.len()
+    let stats = totals(states, entries.len(), size)
+    for s in states {
+        limit = std.num.min(limit, s.failed)
+    }
+    for s in states {
+        if !s.messages.is_empty() && (s.failed == limit || s.failed == std.u64.MAX) {
+            std.sys.Stdio.write_out(s.messages)?
+        }
+    }
+    if limit < entries.len() {
+        std.sys.Stdio.write_err_bytes(if opt.color { "\x1b[33mPatch\x1b[0m " } else { "Patch " })?
+        std.sys.Stdio.write_err_bytes(entries[limit].name)?
+        std.sys.Stdio.write_err_bytes(if opt.color { " \x1b[1;91mFAILED\x1b[0m\n" } else { " FAILED\n" })?
+        for i in 0..states.len() {
+            let s = states[states.len() - 1 - i]
+            for file in s.files {
+                if file.last != limit { continue }
+                std.sys.Stdio.write_err_bytes(if opt.color { "  \x1b[33mFile\x1b[0m " } else { "  File " })?
+                std.sys.Stdio.write_err_bytes(file.path)?
+                std.sys.Stdio.write_err_bytes(if opt.color { " \x1b[1;92mOK\x1b[0m\n" } else { " OK\n" })?
+            }
+            if s.failed != limit { continue }
+            std.sys.Stdio.write_err_bytes(s.errors)?
+            if opt.dry_run { continue }
+            for reject in s.rejects {
+                let image = Image { exists: true, data: reject.data.clone() }
+                if !opt.quiet {
+                    std.sys.Stdio.write_out("Saving rejects to \"")?
+                    std.sys.Stdio.write_out(reject.path)?
+                    std.sys.Stdio.write_out("\"\n")?
+                }
+                save(root, reject.path, image, false, opt.buffer_size, 0) catch {
+                    std.os.Errno { code } if code == std.os.ENOENT => { continue },
+                    _ => ?,
+                }
+            }
+        }
+        // Replay only the successful prefix, so speculative changes never reach disk.
+        if !opt.dry_run { states = evaluate(root, groups, patches, entries, opt, limit)? }
+    }
+    release_patches(mut patches, opt.threads)
+    finish_push(root, entries, mut applied, opt, states, limit, stats)?
+}
+
+priv fn finish_push(root: std.os.DirFd, entries: [Entry], mut applied: Image, opt: Options,
+                    states: [State], limit: u64, stats: (u64, u64)) -> bool
+    needs { std.os.Libc, Posix, std.tasks.Tasks, std.sys.Stdio }
+    fails { std.os.Errno, std.sys.IoError }
+{
+    for state in states {
+        if !state.notes.is_empty() { std.sys.Stdio.write_err_bytes(state.notes)? }
+    }
+    if !opt.dry_run {
+        save_states(root, states, entries, opt, limit < entries.len())?
+        applied.exists = true
+        if limit > 0 && !applied.data.is_empty() && !std.bytes.ends_with(applied.data, "\n") { applied.data.push('\n') }
+        for i in 0..limit {
+            applied.data.push_bytes(entries[i].name)
+            applied.data.push('\n')
+        }
+        save(root, ".pc/applied-patches", applied, true, opt.buffer_size, 0)?
+    }
+    if opt.stats { std.sys.Stdio.write_out("Arena Statistics (loaded files: ${stats.0}, total size: ${stats.1} B)\n")? }
+    limit == entries.len()
+}

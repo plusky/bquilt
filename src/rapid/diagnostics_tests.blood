@@ -1,0 +1,27 @@
+namespace bquilt
+
+test "failed hunks are compared against the successful edits" {
+    let patch = parse("--- f\n@@ -1 +1,2 @@\n-a\n+b\n+c\n@@ -2,2 +3,2 @@\n d\n-x\n+y\n", 0)?
+    let file = patch.files[0]
+    let image = Image { exists: true, data: b"a\nd\ne\n" }
+    let result = apply_file(file, image.data, true, false, 0, false)
+    assert result.failed
+    let text: Vec<u8> = []
+    describe_failure(mut text, file, result, image, Entry { name: b"one" }, Options {})
+    assert std.bytes.find(text, 0, text.len(), "3: d\n") < text.len()
+    assert std.bytes.find(text, 0, text.len(), "4< e\n") < text.len()
+}
+
+test "diagnostics handle distant targets and shifted matching lines" {
+    let patch = parse("--- f\n@@ -18446744073709551615,3 +1,3 @@\n a\n-x\n+b\n c\n", 0)?
+    let text: Vec<u8> = []
+    comparison(mut text, patch.files[0].hunks[0], false, "a\nz\nc\n", false)
+    assert std.bytes.find(text, 0, text.len(), "2< z\n") < text.len()
+}
+
+test "blank context can extend the comparison before a changed line" {
+    let patch = parse("--- f\n@@ -1,5 +1,5 @@\n-old\n-wrong\n+new\n+right\n \n note\n ok\n", 0)?
+    let text: Vec<u8> = []
+    comparison(mut text, patch.files[0].hunks[0], false, "start\none\ntwo\n\nextra\nnote\nok\n", false)
+    assert std.bytes.find(text, 0, text.len(), "2< one\n") < text.len()
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "bquilt"
+    version: "0.1.0"
+    entry: "bquilt.main"
+    toolchain: "0.0.25"
+    ffi: Ffi { symbols: ["readlinkat", "symlinkat", "isatty", "renameat2", "fchdir", "setenv", "unsetenv"] }
+}

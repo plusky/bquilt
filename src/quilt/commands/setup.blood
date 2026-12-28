@@ -1,0 +1,913 @@
+namespace bquilt
+
+priv struct SetupOptions {
+    file: Vec<u8> = [],
+    prefix: Vec<u8> = [],
+    source: Vec<u8> = [],
+    filter: Vec<u8> = [],
+    fuzz: Vec<u8> = [],
+    verbose: bool = false,
+    slow: bool = false,
+}
+
+priv fn setup_options(args: [Vec<u8>]) -> SetupOptions fails { Problem } {
+    let opt = SetupOptions {}
+    let positional = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].view_of()
+        i += 1
+        if positional || arg.len() < 2 || arg[0] != '-' {
+            if !opt.file.is_empty() || arg.len() == 0 { fail Problem { message: "Expected one spec or series file" } }
+            opt.file = bytes(arg)
+            continue
+        }
+        if std.bytes.eq(arg, "--") { positional = true; continue }
+        if std.bytes.eq(arg, "--fast") { opt.slow = false; continue }
+        if std.bytes.eq(arg, "--slow") { opt.slow = true; continue }
+        let p: u64 = 1
+        if arg[1] == '-' {
+            p = arg.find_byte(2, arg.len(), '=')
+        } else {
+            while p < arg.len() && arg[p] == 'v' { opt.verbose = true; p += 1 }
+            if p == arg.len() { continue }
+            if arg[p] != 'd' { fail Problem { message: "Unknown option", path: bytes(arg) } }
+            p += 1
+        }
+        let key = arg[..p]
+        if arg[1] == '-' && !std.bytes.eq(key, "--sourcedir") && !std.bytes.eq(key, "--fuzz") &&
+            !std.bytes.eq(key, "--spec-filter") {
+            fail Problem { message: "Unknown option", path: bytes(key) }
+        }
+        let value = if p < arg.len() {
+            if arg[1] == '-' { p += 1 }
+            bytes(arg[p..])
+        } else {
+            if i == args.len() { fail Problem { message: "Missing argument", path: bytes(key) } }
+            i += 1
+            args[i - 1].clone()
+        }
+        if value.is_empty() { fail Problem { message: "Missing argument", path: bytes(key) } }
+        if arg[1] != '-' { opt.prefix = move value }
+        else if std.bytes.eq(key, "--sourcedir") { opt.source = move value }
+        else if std.bytes.eq(key, "--spec-filter") { opt.filter = move value }
+        else {
+            if number(value).is_none() { fail Problem { message: "Invalid fuzz factor", path: move value } }
+            opt.fuzz = move value
+        }
+    }
+    if opt.file.is_empty() { fail Problem { message: "Expected one spec or series file" } }
+    opt
+}
+
+// Empty paths denote the supplied root. Only CLI paths can back up within it.
+priv fn setup_join(base: [u8], name: [u8]) -> Vec<u8> {
+    if base.len() == 0 { return bytes(name) }
+    if name.len() == 0 { return bytes(base) }
+    join_path(base, name)
+}
+
+priv fn setup_resolve(base: [u8], path: [u8], cli: bool) -> Vec<u8> fails { Problem } {
+    let bad = Problem { message: "Unsafe setup path", path: bytes(path) }
+    if path.starts_with("/") || path.find_byte(0, path.len(), 0) != path.len() { fail bad }
+    let result = bytes(base)
+    let at: u64 = 0
+    while at < path.len() {
+        let end = path.find_byte(at, path.len(), '/')
+        let part = path[at..end]
+        at = end + 1
+        if part.len() == 0 || std.bytes.eq(part, ".") { continue }
+        if std.bytes.eq(part, "..") {
+            if !cli || result.is_empty() { fail bad }
+            result = bytes(result[..sub_floor(leaf_start(result), 1)])
+        } else {
+            if !result.is_empty() { result.push('/') }
+            result.push_bytes(part)
+        }
+    }
+    result
+}
+
+priv fn setup_cli(root: std.os.DirFd, base: [u8], path: [u8]) -> Vec<u8>
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
+    if !path.starts_with("/") { return setup_resolve(base, path, true)? }
+    let name = bytes("/proc/self/fd/${root.raw_fd()}\0")
+    let buf = std.bytes.Bytes.zeroed(4096)
+    let n = Posix.readlink(root.raw_fd(), name, mut buf.slice_mut(0, 4096))?.to_u64()
+    if n == 4096 || !path.starts_with(buf.view_range(0, n)) || (n < path.len() && path[n] != '/') {
+        fail Problem { message: "Path outside setup tree", path: bytes(path) }
+    }
+    if n == path.len() { return [] }
+    setup_resolve("", path[n + 1..], false)?
+}
+
+priv fn setup_relative(from_dir: [u8], target: [u8]) -> Vec<u8> {
+    let left: u64 = 0
+    let right: u64 = 0
+    while left < from_dir.len() && right < target.len() {
+        let a = from_dir.find_byte(left, from_dir.len(), '/')
+        let b = target.find_byte(right, target.len(), '/')
+        if !std.bytes.eq(from_dir[left..a], target[right..b]) { break }
+        left = std.num.min(a + 1, from_dir.len())
+        right = std.num.min(b + 1, target.len())
+    }
+    let up: Vec<u8> = []
+    while left < from_dir.len() {
+        if !up.is_empty() { up.push('/') }
+        up.push_bytes("..")
+        left = from_dir.find_byte(left, from_dir.len(), '/') + 1
+    }
+    if up.is_empty() && right == target.len() { return b"." }
+    setup_join(up, target[right..])
+}
+
+priv struct SetupArchive {
+    dir: Vec<u8>,
+    name: Vec<u8>,
+}
+
+priv struct SetupArea {
+    dir: Vec<u8>,
+    lines: Vec<u8> = [],
+}
+
+priv struct SetupPlan {
+    archives: Vec<SetupArchive> = [],
+    areas: Vec<SetupArea> = [],
+    directories: Vec<Vec<u8>> = [],
+    generated: bool = false,
+}
+
+priv fn setup_dirname(dir: [u8]) -> Vec<u8> {
+    if dir.len() == 0 { b"." } else { bytes(dir) }
+}
+
+priv fn setup_archive(mut plan: SetupPlan, dir: [u8], name: [u8]) fails { Problem } {
+    let file = setup_resolve("", name, false)?
+    if !safe_path(file) { fail Problem { message: "Invalid archive name", path: bytes(name) } }
+    plan.archives.push(SetupArchive { dir: bytes(dir), name: move file })
+}
+
+priv fn setup_patch(mut plan: SetupPlan, dir: [u8], line: [u8], slow: bool) {
+    for area in mut plan.areas {
+        if std.bytes.eq(area.dir, dir) {
+            if plan.generated { area.lines.push_bytes(line); area.lines.push('\n') }
+            return
+        }
+    }
+    let lines: Vec<u8> = []
+    if plan.generated {
+        lines.push_bytes("# Patch series file for quilt, created by quilt\n")
+        if slow && !plan.archives.is_empty() {
+            let last = plan.archives[plan.archives.len() - 1]
+            if !last.dir.is_empty() { lines.push_bytes(qcat("# Sourcedir: ", last.dir, "\n")) }
+            lines.push_bytes(qcat("# Source: ", last.name, "\n"))
+        }
+        lines.push_bytes(qcat("# Patchdir: ", setup_dirname(dir), "\n#\n"))
+        lines.push_bytes(line)
+        lines.push('\n')
+    }
+    plan.areas.push(SetupArea { dir: bytes(dir), lines: move lines })
+}
+
+priv fn setup_series(data: [u8]) -> SetupPlan fails { Problem } {
+    let plan = SetupPlan {}
+    let dest: Vec<u8> = []
+    let area: Vec<u8> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let start = at
+        at = line_end(data, at)
+        let line = std.bytes.trim_ascii(data[start..at])
+        let p: u64 = 0
+        let first = next_word(line, mut p)
+        if first.len() == 0 { continue }
+        if first[0] != '#' {
+            if !safe_path(first) { fail Problem { message: "Invalid patch name", path: bytes(first) } }
+            setup_patch(mut plan, area, line, false)
+            continue
+        }
+        if !std.bytes.eq(first, "#") { continue }
+        let key = next_word(line, mut p)
+        let value = std.bytes.trim_ascii(line[p..])
+        if value.len() == 0 { continue }
+        if std.bytes.eq(key, "Source:") { setup_archive(mut plan, dest, value)? }
+        else if std.bytes.eq(key, "Sourcedir:") { dest = setup_resolve("", value, false)? }
+        else if std.bytes.eq(key, "Patchdir:") { area = setup_resolve("", value, false)? }
+    }
+    plan
+}
+
+priv struct SetupVar {
+    key: Vec<u8>,
+    value: Vec<u8>,
+}
+
+priv struct SetupSpec {
+    vars: Vec<SetupVar> = [],
+    sources: Map<u64, Vec<u8>> = Map.new(),
+    patches: Map<u64, Vec<u8>> = Map.new(),
+    dir: Vec<u8> = [],
+}
+
+priv fn setup_num(value: [u8]) -> u64 fails { Problem } {
+    let .Some(n) = number(value) else { fail Problem { message: "Invalid setup number", path: bytes(value) } }
+    n
+}
+
+priv fn setup_get(table: Map<u64, Vec<u8>>, id: u64) -> Vec<u8> fails { Problem } {
+    let .Some(path) = table.lookup(id) else { fail Problem { message: "Undefined RPM input $id" } }
+    path
+}
+
+priv fn setup_var(spec: SetupSpec, key: [u8]) -> Option<Vec<u8>> fails { Problem } {
+    if std.bytes.eq(key, "_sourcedir") { return .Some(b".") }
+    if std.bytes.eq(key, "__patch") { return .Some(b"patch") }
+    if std.bytes.eq(key, "__tar") { return .Some(b"tar") }
+    if key.starts_with("SOURCE") || key.starts_with("S:") {
+        let off: u64 = if key.starts_with("S:") { 2 } else { 6 }
+        let id = if key.len() == off { 0 } else { setup_num(key[off..])? }
+        return spec.sources.lookup(id)
+    }
+    if key.starts_with("PATCH") || key.starts_with("P:") {
+        let off: u64 = if key.starts_with("P:") { 2 } else { 5 }
+        let id = if key.len() == off { 0 } else { setup_num(key[off..])? }
+        return spec.patches.lookup(id)
+    }
+    let i = spec.vars.len()
+    while i != 0 {
+        i -= 1
+        if std.bytes.eq(spec.vars[i].key, key) { return .Some(spec.vars[i].value.clone()) }
+    }
+    .None
+}
+
+// Only data substitutions are allowed. RPM's own parser can execute code even before %prep.
+priv fn setup_expand(spec: SetupSpec, text: [u8]) -> Vec<u8> fails { Problem } {
+    let result = bytes(text)
+    for pass in 0..16u64 {
+        let out: Vec<u8> = []
+        let changed = false
+        let at: u64 = 0
+        while at < result.len() {
+            let c = result[at]
+            at += 1
+            if c != '%' || at == result.len() { out.push(c); continue }
+            if result[at] == '(' { fail Problem { message: "Executable RPM macros are unsupported" } }
+            let braced = result[at] == '{'
+            if braced { at += 1 }
+            let start = at
+            if braced {
+                at = result.view_of().find_byte(at, result.len(), '}')
+                if at == result.len() { fail Problem { message: "Unclosed RPM macro" } }
+            } else {
+                while at < result.len() {
+                    let b = result[at]
+                    if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'z') &&
+                        !(b >= 'A' && b <= 'Z') && b != '_' { break }
+                    at += 1
+                }
+            }
+            let key = result[start..at]
+            if braced { at += 1 }
+            if key.starts_with("?") || key.starts_with("!?") {
+                let negative = key[0] == '!'
+                let split = key.find_byte(0, key.len(), ':')
+                let skip: u64 = if negative { 2 } else { 1 }
+                let value = setup_var(spec, key[skip..split])?
+                if value.is_some() != negative {
+                    if split < key.len() { out.push_bytes(key[split + 1..]) }
+                    else if value is .Some(v) { out.push_bytes(v) }
+                }
+            } else if setup_var(spec, key)? is .Some(value) { out.push_bytes(value) }
+            else if braced { fail Problem { message: "Unsupported RPM macro", path: bytes(key) } }
+            else { out.push('%'); out.push_bytes(key); continue }
+            if out.len() > 65536 { fail Problem { message: "RPM expansion too long" } }
+            changed = true
+        }
+        if !changed { return out }
+        result = move out
+    }
+    fail Problem { message: "Recursive RPM macro" }
+}
+
+priv fn setup_field(mut spec: SetupSpec, line: [u8], obs: bool) fails { Problem } {
+    let i: u64 = 0
+    let first = next_word(line, mut i)
+    if std.bytes.eq(first, "%define") || std.bytes.eq(first, "%global") {
+        let key = next_word(line, mut i)
+        let value = bytes(std.bytes.trim_ascii(line[i..]))
+        spec.vars.push(SetupVar { key: bytes(key), value: move value })
+        return
+    }
+    let colon = line.find_byte(0, line.len(), ':')
+    if colon == line.len() { return }
+    let key = std.bytes.trim_ascii(line[..colon])
+    let raw = std.bytes.trim_ascii(line[colon + 1..])
+    let tags: Vec<Vec<u8>> = [b"name", b"version", b"release"]
+    for tag in tags {
+        if key.len() != tag.len() { continue }
+        let same = true
+        for j in 0..key.len() { if (key[j] | 32) != tag[j] { same = false } }
+        if !same { continue }
+        let value: Vec<u8> = []
+        for c in raw {
+            if obs && tag == b"release" && (c == '<' || c == '>') { continue }
+            value.push(c)
+        }
+        spec.vars.push(SetupVar { key: tag.clone(), value: move value })
+        return
+    }
+    let source = key.len() >= 6 && std.bytes.eq_ignore_ascii_case(key, 0, 6, "source")
+    if !source && !(key.len() >= 5 && std.bytes.eq_ignore_ascii_case(key, 0, 5, "patch")) { return }
+    let off: u64 = if source { 6 } else { 5 }
+    let id = if key.len() > off { setup_num(key[off..])? }
+        else if source { spec.sources.len() } else { spec.patches.len() }
+    let value = setup_expand(spec, raw)?
+    let p: u64 = 0
+    let token = next_word(value, mut p)
+    let url = std.bytes.find(token, 0, token.len(), "://") < token.len()
+    let path = if url { bytes(token[leaf_start(token)..]) } else { setup_resolve("", token, false)? }
+    if !safe_path(path) { fail Problem { message: "Invalid RPM input", path: bytes(token) } }
+    if source { spec.sources.insert(id, move path) } else { spec.patches.insert(id, move path) }
+}
+
+priv fn setup_words(line: [u8]) -> Vec<Vec<u8>> fails { Problem } {
+    let words: Vec<Vec<u8>> = []
+    let token: Vec<u8> = []
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line[i]
+        i += 1
+        if c == '\\' && i < line.len() { token.push(line[i]); i += 1; continue }
+        if quote != 0 {
+            if c == quote { quote = 0 } else { token.push(c) }
+            continue
+        }
+        if c == '\'' || c == '"' { quote = c; continue }
+        if c == '#' && token.is_empty() { break }
+        if c is ';' | '&' | '>' | '`' | '(' | ')' { fail Problem { message: "Unsupported setup command" } }
+        if space(c) || c == '<' || c == '|' {
+            if !token.is_empty() { words.push(move token); token = [] }
+            if !space(c) { words.push([c]) }
+        } else { token.push(c) }
+    }
+    if quote != 0 { fail Problem { message: "Unclosed quote in setup command" } }
+    if !token.is_empty() { words.push(move token) }
+    words
+}
+
+priv fn setup_arg(words: [Vec<u8>], mut i: u64, attached: [u8]) -> Vec<u8> fails { Problem } {
+    if attached.len() != 0 { return bytes(attached) }
+    if i == words.len() { fail Problem { message: "Missing setup argument" } }
+    i += 1
+    words[i - 1].clone()
+}
+
+priv fn setup_rpm_patch(mut plan: SetupPlan, dir: [u8], name: [u8], strip: u64, reverse: bool,
+    slow: bool) fails { Problem }
+{
+    let line = setup_resolve("", name, false)?
+    if !safe_path(line) || line[0] == '#' { fail Problem { message: "Invalid patch name", path: bytes(name) } }
+    for c in line { if space(c) { fail Problem { message: "Whitespace in patch name", path: bytes(name) } } }
+    if strip != 1 { line.push_bytes(" -p$strip") }
+    if reverse { line.push_bytes(" -R") }
+    setup_patch(mut plan, dir, line, slow)
+}
+
+priv fn setup_macro(mut plan: SetupPlan, mut spec: SetupSpec, words: [Vec<u8>], slow: bool)
+    fails { Problem }
+{
+    let command = words[0].view_of()
+    let unpack = std.bytes.eq(command, "%setup") || std.bytes.eq(command, "%autosetup")
+    let auto = std.bytes.eq(command, "%autosetup") || std.bytes.eq(command, "%autopatch")
+    let create = false
+    let primary = true
+    let dir = spec.dir.clone()
+    let before: Vec<u64> = []
+    let after: Vec<u64> = []
+    let ids: Vec<u64> = []
+    if command.starts_with("%patch") && command.len() > 6 { ids.push(setup_num(command[6..])?) }
+    let strip: u64 = 0
+    let lo: u64 = 0
+    let hi = std.u64.MAX
+    let reverse = false
+    let i: u64 = 1
+    while i < words.len() {
+        let arg = words[i].view_of()
+        i += 1
+        if !arg.starts_with("-") { ids.push(setup_num(arg)?); continue }
+        let k: u64 = 1
+        while k < arg.len() {
+            let c = arg[k]
+            k += 1
+            match c {
+                'c' => create = true,
+                'T' => primary = false,
+                'N' => auto = false,
+                'R' => reverse = true,
+                'q' | 'D' | 'v' | 'E' => {},
+                _ => {
+                    let value = setup_arg(words, mut i, arg[k..])?
+                    match c {
+                        'n' => dir = setup_resolve("", value, false)?,
+                        'd' => dir = setup_resolve(dir, value, false)?,
+                        'a' => after.push(setup_num(value)?),
+                        'b' => { if unpack { before.push(setup_num(value)?) } },
+                        'P' => ids.push(setup_num(value)?),
+                        'p' => strip = setup_num(value)?,
+                        'm' => lo = setup_num(value)?,
+                        'M' => hi = setup_num(value)?,
+                        'F' | 'S' | 'z' => {},
+                        _ => fail Problem { message: "Unsupported RPM option", path: bytes(arg) },
+                    }
+                    break
+                },
+            }
+        }
+    }
+    if unpack {
+        if dir.is_empty() {
+            dir = setup_resolve("", setup_expand(spec, "%{name}-%{version}")?, false)?
+        }
+        if create { plan.directories.push(dir.clone()) }
+        let dest = if create { dir.clone() } else { b"" }
+        for id in before { setup_archive(mut plan, dest, setup_get(spec.sources, id)?)? }
+        if primary { setup_archive(mut plan, dest, setup_get(spec.sources, 0)?)? }
+        for id in after { setup_archive(mut plan, dir, setup_get(spec.sources, id)?)? }
+        spec.dir = dir.clone()
+        if !auto { return }
+    }
+    if auto && ids.is_empty() {
+        for id in spec.patches.keys_view() { if id >= lo && id <= hi { ids.push(id) } }
+    } else if ids.is_empty() { ids.push(0) }
+    for id in ids {
+        setup_rpm_patch(mut plan, dir, setup_get(spec.patches, id)?, strip, reverse, slow)?
+    }
+}
+
+priv fn setup_command(mut plan: SetupPlan, mut spec: SetupSpec, words: [Vec<u8>], slow: bool)
+    fails { Problem }
+{
+    if words.len() == 0 { return }
+    let pipe = qindex(words, "|")
+    let input: Vec<u8> = []
+    let i: u64 = 0
+    if pipe < words.len() {
+        let filters: Vec<Vec<u8>> = [b"cat", b"gzip", b"zcat", b"xz", b"xzcat", b"bzip2", b"bzcat", b"zstd", b"zstdcat"]
+        if pipe < 2 || pipe + 1 == words.len() || qindex(filters, words[0]) == filters.len() {
+            fail Problem { message: "Unsupported setup pipeline" }
+        }
+        input = words[pipe - 1].clone()
+        i = pipe + 1
+    }
+    let cmd = words[i][leaf_start(words[i])..]
+    i += 1
+    if std.bytes.eq(cmd, "cd") && words.len() == 2 {
+        spec.dir = setup_resolve(spec.dir, words[1], false)?
+        return
+    }
+    if std.bytes.eq(cmd, "mkdir") {
+        if i < words.len() && words[i] == b"-p" { i += 1 }
+        if i == words.len() { fail Problem { message: "Missing setup directory" } }
+        for path in words[i..] { plan.directories.push(setup_resolve(spec.dir, path, false)?) }
+        return
+    }
+    if std.bytes.eq(cmd, "set") && words.len() == 2 && words[1] == b"-e" { return }
+    let patch = std.bytes.eq(cmd, "patch")
+    let tar = std.bytes.eq(cmd, "tar")
+    let zip = std.bytes.eq(cmd, "unzip") || std.bytes.eq(cmd, "7z")
+    if !patch && !tar && !zip { fail Problem { message: "Unsupported setup command", path: bytes(cmd) } }
+    let dir = spec.dir.clone()
+    let reverse = false
+    let strip: u64 = 1
+    let extract = !tar
+    let first = i
+    while i < words.len() {
+        let arg = words[i].view_of()
+        i += 1
+        if std.bytes.eq(arg, "-R") || std.bytes.eq(arg, "--reverse") { reverse = true }
+        else if std.bytes.eq(arg, "--extract") { extract = true }
+        else if std.bytes.eq(arg, "<") || std.bytes.eq(arg, "--input") || std.bytes.eq(arg, "--file") {
+            input = setup_arg(words, mut i, "")?
+        } else if arg.starts_with("--file=") { input = bytes(arg[7..]) }
+        else if arg.starts_with("--input=") { input = bytes(arg[8..]) }
+        else if patch && arg.starts_with("-i") { input = setup_arg(words, mut i, arg[2..])? }
+        else if patch && arg.starts_with("-p") { strip = setup_num(setup_arg(words, mut i, arg[2..])?)? }
+        else if patch && arg.starts_with("--strip=") { strip = setup_num(arg[8..])? }
+        else if arg.starts_with("-C") || arg.starts_with("-d") || (zip && arg.starts_with("-o") && arg.len() > 2) {
+            dir = setup_resolve(spec.dir, setup_arg(words, mut i, arg[2..])?, false)?
+        } else if tar && (i == first + 1 || arg.starts_with("-")) && !arg.starts_with("--") {
+            if arg.find_byte(0, arg.len(), 'x') < arg.len() { extract = true }
+            let f = arg.find_byte(0, arg.len(), 'f')
+            if f == arg.len() { continue }
+            let value = if arg.starts_with("-f") { setup_arg(words, mut i, arg[2..])? }
+                else { setup_arg(words, mut i, "")? }
+            if value != b"-" { input = move value }
+        } else if zip && !arg.starts_with("-") && !std.bytes.eq(arg, "x") && !std.bytes.eq(arg, "e") {
+            input = bytes(arg)
+        }
+    }
+    if input.view_of().starts_with("$$RPM_SOURCE_DIR/") { input = bytes(input[16..]) }
+    if input.view_of().starts_with("$${RPM_SOURCE_DIR}/") { input = bytes(input[18..]) }
+    if !extract || input.is_empty() { fail Problem { message: "Missing input for setup command", path: bytes(cmd) } }
+    if patch { setup_rpm_patch(mut plan, dir, input, strip, reverse, slow)? }
+    else { setup_archive(mut plan, dir, input)? }
+}
+
+priv fn setup_condition(spec: SetupSpec, expr: [u8]) -> bool fails { Problem } {
+    let value = setup_expand(spec, std.bytes.trim_ascii(expr))?
+    if number(value) is .Some(n) { return n != 0 }
+    if value.view_of().starts_with("!") { return setup_num(value[1..])? == 0 }
+    let operators: Vec<Vec<u8>> = [b"==", b"!=", b">=", b"<=", b">", b"<"]
+    for op in operators {
+        let split = std.bytes.find(value, 0, value.len(), op)
+        if split == value.len() { continue }
+        let text = value.view_of()
+        let a = std.bytes.trim_ascii(text[..split])
+        let b = std.bytes.trim_ascii(text[split + op.len()..])
+        if op == b"==" { return std.bytes.eq(a, b) }
+        if op == b"!=" { return !std.bytes.eq(a, b) }
+        let x = setup_num(a)?
+        let y = setup_num(b)?
+        if op == b">=" { return x >= y }
+        if op == b"<=" { return x <= y }
+        if op == b">" { return x > y }
+        return x < y
+    }
+    fail Problem { message: "Unsupported RPM condition", path: bytes(expr) }
+}
+
+priv fn setup_recipe(data: [u8], opt: SetupOptions, rpm: bool) -> SetupPlan fails { Problem } {
+    let plan = SetupPlan { generated: true }
+    let spec = SetupSpec {}
+    if !opt.fuzz.is_empty() {
+        spec.vars.push(SetupVar { key: b"_default_patch_fuzz", value: opt.fuzz.clone() })
+    }
+    let prep = !rpm
+    let active = true
+    let stack: Vec<bool> = []
+    let bad = Problem { message: "Unbalanced RPM conditional" }
+    let at: u64 = 0
+    let continued: Vec<u8> = []
+    while at < data.len() {
+        let start = at
+        at = line_end(data, at)
+        let raw = std.bytes.trim_ascii(data[start..at])
+        if raw.ends_with("\\") { continued.push_bytes(raw[..raw.len() - 1]); continued.push(' '); continue }
+        continued.push_bytes(raw)
+        let line = move continued
+        continued = []
+        if line.is_empty() || line[0] == '#' { continue }
+        if rpm && opt.filter == b"obs" && line[0] == '%' {
+            if line.view_of().starts_with("%lua_provides") { continue }
+            let flavor = "@BUILD_FLAVOR@"
+            let pos = std.bytes.find(line, 0, line.len(), flavor)
+            if pos < line.len() {
+                let src = line.view_of()
+                let clean = qcat(src[..pos], "", src[pos + flavor.len()..])
+                line = move clean
+            }
+        }
+        let pos: u64 = 0
+        let first = next_word(line, mut pos)
+        if rpm {
+            if std.bytes.eq(first, "%if") {
+                stack.push(active)
+                active = active && setup_condition(spec, line[pos..])?
+                continue
+            }
+            if std.bytes.eq(first, "%else") {
+                if stack.is_empty() { fail bad }
+                active = !active && stack[stack.len() - 1]
+                continue
+            }
+            if std.bytes.eq(first, "%endif") { active = stack.pop() ?? { fail bad }; continue }
+            if !active { continue }
+            if first.starts_with("%if") { fail Problem { message: "Unsupported RPM condition", path: bytes(first) } }
+            if std.bytes.eq(first, "%prep") { prep = true; continue }
+            if !prep || std.bytes.eq(first, "%define") || std.bytes.eq(first, "%global") {
+                setup_field(mut spec, line, opt.filter == b"obs")?
+                continue
+            }
+            if std.bytes.eq(first, "%build") || std.bytes.eq(first, "%install") || std.bytes.eq(first, "%check") ||
+                std.bytes.eq(first, "%files") || std.bytes.eq(first, "%clean") || std.bytes.eq(first, "%changelog") ||
+                std.bytes.eq(first, "%generate_buildrequires") { break }
+        }
+        let expanded = if rpm { setup_expand(spec, line)? } else { line.clone() }
+        let words = setup_words(expanded)?
+        if words.is_empty() { continue }
+        if rpm && (words[0] == b"%setup" || words[0] == b"%autosetup" || words[0] == b"%autopatch" ||
+            words[0].view_of().starts_with("%patch")) {
+            setup_macro(mut plan, mut spec, words, opt.slow)?
+        } else { setup_command(mut plan, mut spec, words, !rpm || opt.slow)? }
+    }
+    if !prep { fail Problem { message: "Missing RPM %prep section" } }
+    if !stack.is_empty() { fail bad }
+    if !continued.is_empty() { fail Problem { message: "Unfinished setup command" } }
+    plan
+}
+
+priv fn setup_dir(root: std.os.DirFd, path: [u8], create: bool) -> std.os.DirFd
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    parent_dir(root, setup_join(path, "x"), create)?
+}
+
+priv fn setup_check_dirs(root: std.os.DirFd, opt: SetupOptions, plan: SetupPlan, prefix: [u8]) -> bool
+    needs { std.os.Libc, std.sys.Stdio } fails { std.sys.IoError }
+{
+    let seen: Vec<Vec<u8>> = []
+    let clear = true
+    let offset = plan.archives.len() + plan.areas.len()
+    for i in 0..offset + plan.directories.len() {
+        let dir = if i < plan.archives.len() { plan.archives[i].dir.view_of() }
+            else if i < offset { plan.areas[i - plan.archives.len()].dir.view_of() }
+            else { plan.directories[i - offset].view_of() }
+        if dir.len() == 0 || qindex(seen, dir) < seen.len() { continue }
+        seen.push(bytes(dir))
+        if qexists(root, setup_join(prefix, dir)) {
+            qerr(qcat("Directory ", setup_join(opt.prefix, dir), " exists\n"))?
+            clear = false
+        }
+    }
+    clear
+}
+
+priv fn setup_check_names(output: std.os.DirFd, q: Q, plan: SetupPlan, prefix: [u8]) -> bool
+    needs { std.os.Libc, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError }
+{
+    let clear = true
+    for area in plan.areas {
+        let dir = setup_dir(output, area.dir, true)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let base = setup_join(prefix, setup_dirname(area.dir))
+        if qexists(dir, q.patches) {
+            qerr(qcat("Directory ", join_path(base, q.patches), " exists\n"))?
+            clear = false
+        }
+        if qexists(dir, q.series_name) {
+            qerr(qcat("File ", join_path(base, q.series_name), " exists\n"))?
+            clear = false
+        }
+    }
+    clear
+}
+
+priv fn setup_link(dir: std.os.DirFd, base: [u8], path: [u8], target: [u8])
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    let parent = parent_dir(dir, path, true)?
+    defer std.os.DirFd.close_quiet(move parent)
+    let leaf = leaf_start(path)
+    let dest = setup_relative(setup_join(base, path[..sub_floor(leaf, 1)]), target)
+    let name = bytes(path[leaf..])
+    dest.push(0)
+    name.push(0)
+    let _ = Posix.symlink(dest, parent.raw_fd(), name)?
+}
+
+priv fn setup_metadata(output: std.os.DirFd, move q: Q, opt: SetupOptions, plan: SetupPlan,
+    prefix: [u8], source: [u8], file: [u8]) -> u8
+    needs { std.os.Libc, Posix, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError }
+{
+    if !setup_check_names(output, q, plan, opt.prefix)? {
+        qerr("Trying alternative patches and series names...\n")?
+        q.patches = b"quilt_patches"
+        q.series_name = b"quilt_series"
+        if !setup_check_names(output, q, plan, opt.prefix)? { return 1 }
+    }
+    q.series = q.series_name.clone()
+    for area in plan.areas {
+        let dir = setup_dir(output, area.dir, false)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let base = setup_join(prefix, area.dir)
+        if qexists(dir, q.pc) {
+            let pc = setup_dir(dir, q.pc, false)?
+            std.os.DirFd.close_quiet(move pc)
+        }
+        qdb(dir, q)?
+        setup_link(dir, base, q.patches, source)?
+        if plan.generated { qput(dir, q.series_name, area.lines)? }
+        else { setup_link(dir, base, q.series_name, file)? }
+    }
+    0
+}
+
+priv fn setup_fd(fd: i32) -> Vec<u8> { bytes("/proc/${std.os.current_pid()}/fd/$fd") }
+
+// GNU tar can traverse an archive's own symlinks. Only use it on plain file trees.
+priv fn setup_plain_tar(file: [u8]) -> bool
+    needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError }
+{
+    let listing = qexec([b"/usr/bin/env", b"-i", b"LC_ALL=C", b"PATH=/usr/bin:/bin", b"tar",
+        b"--numeric-owner", b"--quoting-style=escape", b"-tvf", bytes(file)], "")?
+    if listing.code != 0 { qerr(listing.err)?; return false }
+    let i: u64 = 0
+    while i < listing.out.len() {
+        if listing.out[i] != '-' && listing.out[i] != 'd' {
+            fail Problem { message: "Archives with links require bsdtar" }
+        }
+        i = line_end(listing.out, i)
+    }
+    true
+}
+
+// libarchive leaves undecodable pax names as their original bytes and exits with a warning.
+priv fn setup_raw_names(err: [u8]) -> bool {
+    let at: u64 = 0
+    while at < err.len() {
+        let end = line_end(err, at)
+        if !std.bytes.eq(err[at..end], "bsdtar: Pathname can't be converted from UTF-8 to current locale\n") {
+            return at != 0 && std.bytes.eq(err[at..], "bsdtar: Error exit delayed from previous errors\n")
+        }
+        at = end
+    }
+    false
+}
+
+// Pin both endpoints. No archive-supplied bytes reach the extractor's argument list.
+priv fn setup_unpack(root: std.os.DirFd, stage: std.os.DirFd, opt: SetupOptions, source: [u8],
+    archive: SetupArchive, generated: bool) -> bool
+    needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let path = setup_join(source, archive.name)
+    let display = setup_join(opt.source, archive.name)
+    let parent = parent_dir(root, path, false)?
+    defer std.os.DirFd.close_quiet(move parent)
+    let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd = parent.open_at_bytes(path[leaf_start(path)..], flags, 0)?
+    defer std.os.close_quiet(move fd)
+    if (std.sys.stat_mode(fd.fstat()?) & 0o170000) != 0o100000 {
+        fail Problem { message: "Invalid source archive", path: move display }
+    }
+    let target = setup_dir(stage, archive.dir, true)?
+    defer std.os.DirFd.close_quiet(move target)
+    if !generated || opt.slow || opt.verbose { qout(qcat("Unpacking archive ", display, "\n"))? }
+    let bsd = root.access_bytes("/usr/bin/bsdtar", 1)
+    let file = setup_fd(fd.borrow().raw_fd())
+    if !bsd && !setup_plain_tar(file)? { return false }
+    let args: Vec<Vec<u8>> = [b"/usr/bin/env", b"-i", b"LC_ALL=C.UTF-8", b"PATH=/usr/bin:/bin",
+        if bsd { b"bsdtar" } else { b"tar" }, b"-xkf", move file,
+        b"--no-same-owner", b"--no-same-permissions", b"-C", setup_fd(target.raw_fd())]
+    if bsd {
+        args.push(b"--no-acls")
+        args.push(b"--no-xattrs")
+        args.push(b"--no-fflags")
+    } else {
+        args.push(b"--restrict")
+        args.push(b"--delay-directory-restore")
+    }
+    let result = qexec(args, "")?
+    if bsd && result.code == 1 && setup_raw_names(result.err) { return true }
+    if !result.err.is_empty() { qerr(result.err)? }
+    result.code == 0 && std.bytes.find(result.err, 0, result.err.len(), "Removing leading") == result.err.len()
+}
+
+priv fn setup_check_link(path: [u8], target: [u8]) fails { Problem } {
+    // A component before ".." might itself be a link to a shallower directory.
+    let at: u64 = 0
+    while at < target.len() && target[at..].starts_with("../") { at += 3 }
+    if std.bytes.eq(target[at..], "..") { at = target.len() }
+    let _ = setup_resolve(path, target[..at], true)?
+    let _ = setup_resolve("", target[at..], false)?
+}
+
+// Validate the private tree before publishing even its first entry.
+priv fn setup_tree(stage: std.os.DirFd, output: std.os.DirFd) -> Vec<Vec<u8>>
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
+    let dirs: Vec<Vec<u8>> = [[]]
+    let top: Vec<Vec<u8>> = []
+    let buf = std.bytes.Bytes.new()
+    while !dirs.is_empty() {
+        let path = dirs.pop() ?? { break }
+        let dir = setup_dir(stage, path, false)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let cursor = std.os.DirCursor.new()
+        while cursor.next(dir, mut buf, 16384)? is .Some(entry) {
+            let name = buf.view_range(entry.name_off, entry.name_off + entry.name_len)
+            let full = setup_join(path, name)
+            if path.is_empty() {
+                if qexists(output, name) { fail Problem { message: "Archive destination exists", path: move full } }
+                top.push(bytes(name))
+            }
+            let stat = dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)?
+            match std.sys.stat_mode(stat) & 0o170000 {
+                0o100000 => {},
+                0o040000 => dirs.push(move full),
+                0o120000 => {
+                    let link = read_leaf(dir, name, false)?
+                    setup_check_link(path, link.data)?
+                },
+                _ => fail Problem { message: "Unsupported archive member", path: move full },
+            }
+        }
+    }
+    top
+}
+
+priv fn setup_extract(root: std.os.DirFd, output: std.os.DirFd, opt: SetupOptions, plan: SetupPlan,
+    source: [u8], pc: [u8]) -> bool
+    needs { std.os.Libc, Posix, std.sys.Process, std.sys.Stdio, std.sys.Random }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    if plan.archives.is_empty() && plan.directories.is_empty() { return true }
+    let tmp = bytes(".bquilt-setup.${std.rand.below(std.u64.MAX)?}")
+    output.mkdir_at_bytes(tmp, 0o700)?
+    defer output.remove_tree_at_bytes(tmp)?
+    let stage = output.open_dir_at_nofollow_bytes(tmp)?
+    defer std.os.DirFd.close_quiet(move stage)
+    for path in plan.directories {
+        if !path.is_empty() { qmkdir(stage, path)? }
+    }
+    for archive in plan.archives {
+        if !setup_unpack(root, stage, opt, source, archive, plan.generated)? { return false }
+    }
+    let top = setup_tree(stage, output)?
+    for area in plan.areas {
+        let dir = setup_dir(stage, area.dir, false) catch {
+            std.os.Errno { code } if code == std.os.ENOENT => {
+                fail Problem { message: "Missing patch directory", path: area.dir.clone() }
+            },
+            _ => ?,
+        }
+        defer std.os.DirFd.close_quiet(move dir)
+        if qexists(dir, pc) { fail Problem { message: "Archive contains quilt metadata", path: area.dir.clone() } }
+    }
+    for name in top {
+        let leaf = bytes(name)
+        leaf.push(0)
+        let _ = Posix.exchange(stage.raw_fd(), leaf, output.raw_fd(), leaf, std.os.RENAME_NOREPLACE)?
+    }
+    true
+}
+
+// Only explicit CLI operands can select a common ancestor for sibling source and output trees.
+priv fn setup_root(mut q: Q, args: [Vec<u8>]) -> std.os.DirFd
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
+    let opt = setup_options(args)?
+    let cwd = qcwd()?
+    let end = cwd.len()
+    for path in [opt.file.clone(), opt.source.clone(), opt.prefix.clone()] {
+        let p: u64 = 0
+        let pos = cwd.len()
+        while path[p..].starts_with("../") || std.bytes.eq(path[p..], "..") {
+            if pos <= 1 { fail Problem { message: "Invalid setup path", path: path.clone() } }
+            pos = leaf_start(cwd[..pos]) - 1
+            p = std.num.min(p + 3, path.len())
+        }
+        end = std.num.min(end, pos)
+    }
+    if end == cwd.len() { return std.os.DirFd.open_dir_bytes(".")? }
+    q.subdir = qcat(cwd[end + 1..], "/", "")
+    std.os.DirFd.open_dir_bytes(cwd[..std.num.max(end, 1)])?
+}
+
+priv fn q_setup(root: std.os.DirFd, q: Q, cmd: [u8], args: [Vec<u8>]) -> u8
+    needs { std.os.Libc, Posix, std.sys.Stdio, std.sys.Process, std.sys.Random }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let opt = setup_options(args)?
+    let base = setup_resolve("", q.subdir, false)?
+    let file = setup_cli(root, base, opt.file)?
+    let input = load(root, file, false)?
+    if !input.exists { qerr(qcat("File ", opt.file, " not found\n"))?; return 1 }
+    if (input.mode & 0o170000) != 0o100000 || input.data.contains(0) {
+        fail Problem { message: "Invalid setup input", path: opt.file.clone() }
+    }
+    let rpm = opt.file.view_of().ends_with(".spec")
+    if rpm && !opt.filter.is_empty() && opt.filter != b"obs" {
+        qerr(qcat("Warning: can't execute filter ", opt.filter, "\n"))?
+    }
+    let plan = if rpm || opt.file.view_of().ends_with(".sh") || opt.file.view_of().ends_with(".script") ||
+        input.data.view_of().starts_with("#!") {
+        setup_recipe(input.data, opt, rpm)?
+    } else { setup_series(input.data)? }
+    let source = setup_cli(root, base, opt.source)?
+    for archive in plan.archives {
+        if !qexists(root, setup_join(source, archive.name)) {
+            qerr(qcat("File ", setup_join(opt.source, archive.name), " not found\n"))?
+            return 1
+        }
+    }
+    let prefix = setup_cli(root, base, opt.prefix)?
+    if !setup_check_dirs(root, opt, plan, prefix)? { return 1 }
+    let config = if base.is_empty() {
+        Q { pc: q.pc.clone(), patches: q.patches.clone(), series_name: q.series_name.clone() }
+    } else { Q {} }
+    if !safe_path(config.pc) || !safe_path(config.patches) || !safe_path(config.series_name) {
+        fail Problem { message: "Invalid setup metadata paths" }
+    }
+    if plan.archives.is_empty() && !plan.areas.is_empty() {
+        let src = setup_dir(root, source, false)?
+        std.os.DirFd.close_quiet(move src)
+    }
+    let output = setup_dir(root, prefix, true)?
+    defer std.os.DirFd.close_quiet(move output)
+    if !setup_extract(root, output, opt, plan, source, config.pc)? { return 1 }
+    setup_metadata(output, move config, opt, plan, prefix, source, file)?
+}

@@ -1,0 +1,210 @@
+namespace bquilt
+
+priv const PATCH_COMMANDS: str = "applied delete files graph header next pop previous push refresh unapplied"
+
+priv fn completion_flags(cmd: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for pair in doc_options(cmd) {
+        for word in std.text.split_whitespace(pair.0) {
+            if std.text.starts_with(word, "-") { names.push(std.text.split(word, "[")[0].clone()) }
+        }
+    }
+    names
+}
+
+priv fn shell_completion(zsh: bool) -> str {
+    let out = if zsh { r#"#compdef bquilt
+    local cur=$PREFIX
+    local -a args
+    args=("${(@)words[2,CURRENT-1]}")
+"# } else { r#"_bquilt() {
+    local cur=${COMP_WORDS[COMP_CWORD]}
+    local -a args
+    args=("${COMP_WORDS[@]:1:COMP_CWORD-1}")
+    COMPREPLY=()
+"# }
+    out.push(r#"    local mode=auto cmd='' prev='' word skip='' kind='' candidate
+    local -a choices
+    for word in "${args[@]}"; do
+        if [[ -n $skip ]]; then
+            skip=''
+        elif [[ -z $cmd ]]; then
+            case $word in
+                --rapid) mode=rapid ;;
+                --quilt) mode=quilt ;;
+                --quiltrc) skip=yes ;;
+                -*) ;;
+                *) cmd=$word ;;
+            esac
+        elif [[ $word == -- ]]; then
+            kind='file'
+            break
+        fi
+        prev=$word
+    done
+"#)
+    if zsh {
+        out.push(r#"    if [[ $cur == --*=* ]]; then
+        prev=${cur%%=*}
+        compset -P '*='
+        cur=$PREFIX
+    fi
+"#)
+    } else {
+        out.push(r#"    if [[ $prev == = && $COMP_CWORD -ge 2 ]]; then
+        prev=${COMP_WORDS[COMP_CWORD-2]}
+    elif [[ $cur == = ]]; then
+        cur=''
+    fi
+"#)
+    }
+    out.push(r#"    if [[ -z $kind ]]; then
+        case "$cmd:$prev" in
+            :--quiltrc|mail:--mbox|mail:--signature|mail:--reply-to|mail:-M) kind='file' ;;
+            push:-d|push:-p|push:--directory|push:--patch-directory|setup:-d|setup:--sourcedir) kind='dir' ;;
+            push:--threads|push:-F|*:--fuzz|*:-U|*:-C) choices=() ;;
+            push:-b|push:--backup) choices=(always onfail never) ;;
+            push:--backup-count) choices=(all) ;;
+            push:-A|push:--analyze) choices=(multiapply) ;;
+            *:--color) choices=(always auto never) ;;
+            push:--merge) choices=(diff3) ;;
+            graph:-T) choices=(ps) ;;
+            graph:--edge-labels) choices=(files) ;;
+            setup:--spec-filter) choices=(obs) ;;
+            import:-d) choices=(o a n) ;;
+            import:-P) kind='file' ;;
+            *:-P|*:--combine) kind='patch' ;;
+            diff:-p|refresh:-p) choices=(0 1 ab) ;;
+            *:-p) choices=(0 1) ;;
+            *) case "$mode:$cmd" in
+"#)
+    let globals = std.text.join(completion_flags(""), " ")
+    let rapid = completion_flags("rapid")
+    let both = completion_flags("push")
+    for flag in rapid { if !both.contains(flag) { both.push(flag.clone()) } }
+    out.push("                rapid:) choices=(push --help --version) ;;\n")
+    out.push("                *:) choices=($COMMANDS $globals -h --help) ;;\n")
+    out.push("                rapid:push) choices=(${std.text.join(rapid, " ")} -h --help) ;;\n")
+    out.push("                auto:push) choices=(${std.text.join(both, " ")} -h --help) ;;\n")
+    for name in std.text.split_whitespace(COMMANDS) {
+        let flags = std.text.join(completion_flags(name), " ")
+        let args = if name == "man" { COMMANDS } else if name == "completions" { "bash zsh fish" } else { "" }
+        let choices = std.text.trim("$flags -h --help $args")
+        out.push("                *:$name) choices=($choices) ;;\n")
+    }
+    let patches = std.text.replace(PATCH_COMMANDS, " ", "|")
+    out.push("            esac\n            if [[ $$cur != -* ]]; then\n                case $$cmd in\n")
+    out.push("                    $patches) kind='patch' ;;\n")
+    out.push(r#"                    add|remove|revert|edit|vi|diff|annotate|patches|grep|import|setup) kind='file' ;;
+                esac
+            fi ;;
+        esac
+    fi
+"#)
+    if zsh {
+        out.push(r#"    case $kind in
+        dir) _files -/ ;;
+        file) _files ;;
+        patch) compadd -- "${(@f)$(command bquilt --quilt --quiltrc - series 2>/dev/null)}" ;;
+        *) compadd -- "${choices[@]}" ;;
+    esac
+"#)
+    } else {
+        out.push(r#"    case $kind in
+        dir|file)
+            compopt -o filenames
+            local action='file'
+            [[ $kind == dir ]] && action='directory'
+            mapfile -t COMPREPLY < <(compgen -A "$action" -- "$cur") ;;
+        patch)
+            while IFS= read -r candidate; do
+                [[ $candidate == "$cur"* ]] && COMPREPLY+=("$candidate")
+            done < <(command bquilt --quilt --quiltrc - series 2>/dev/null) ;;
+        *)
+            for candidate in "${choices[@]}"; do
+                [[ $candidate == "$cur"* ]] && COMPREPLY+=("$candidate")
+            done ;;
+    esac
+    return 0
+}
+complete -F _bquilt bquilt
+"#)
+    }
+    out
+}
+
+priv fn fish_flags(mut out: str, cmd: str, condition: str) {
+    for pair in doc_options(cmd) {
+        let spec = ""
+        for word in std.text.split_whitespace(pair.0) {
+            let name = std.text.split(word, "[")[0].clone()
+            if name.starts_with("--") { spec.push(" -l ${std.text.strip_prefix(name, "--") ?? ""}") }
+            else if name.starts_with("-") { spec.push(" -s ${std.text.strip_prefix(name, "-") ?? ""}") }
+            else if name == "DIR" { spec.push(" -x -a '(__fish_complete_directories)'") }
+            else if name == "FILE" || name == "MAIL" { spec.push(" -r -F") }
+            else if name == "PATCH" { spec.push(" -x -a '(command bquilt --quilt --quiltrc - series 2>/dev/null)'") }
+            else { spec.push(" -x") }
+        }
+        if pair.0 == "-b --backup POLICY" { spec.push(" -a 'always onfail never'") }
+        if pair.0 == "--backup-count COUNT" { spec.push(" -a all") }
+        if pair.0 == "-A --analyze ANALYSIS" { spec.push(" -a multiapply") }
+        if pair.0 == "--color WHEN" { spec.push(" -a 'always auto never'") }
+        if pair.0 == "--spec-filter FILTER" { spec.push(" -a obs") }
+        if pair.0 == "-T FORMAT" { spec.push(" -a ps") }
+        if pair.0 == "--edge-labels LABELS" { spec.push(" -a files") }
+        if pair.0 == "-p LEVEL" { spec.push(" -a '0 1 ab'") }
+        if pair.0 == "-d MODE" { spec.push(" -a 'o a n'") }
+        out.push("complete -c bquilt -n '$condition'$spec -d '${pair.1}'\n")
+    }
+}
+
+priv fn fish_completion() -> str {
+    let out = r#"function __bquilt_at
+    set -l mode auto
+    set -l cmd .
+    set -l skip
+    for word in (commandline -opc)[2..-1]
+        if set -q skip[1]
+            set skip
+            continue
+        end
+        switch $word
+            case --rapid
+                set mode rapid
+            case --quilt
+                set mode quilt
+            case --quiltrc
+                set skip yes
+            case '-*'
+            case '*'
+                set cmd $word
+                break
+        end
+    end
+    contains -- $cmd $argv; or contains -- $mode:$cmd $argv
+end
+complete -c bquilt -s h -l help -d 'Show usage'
+complete -c bquilt -n '__bquilt_at rapid:.' -f -a push
+complete -c bquilt -n '__bquilt_at rapid:.' -l version
+complete -c bquilt -n '__bquilt_at completions' -f -a 'bash zsh fish'
+"#
+    fish_flags(mut out, "", "__bquilt_at auto:. quilt:.")
+    fish_flags(mut out, "rapid", "__bquilt_at auto:push rapid:push")
+    for name in std.text.split_whitespace(COMMANDS) {
+        let info = manual_entry(name)
+        out.push("complete -c bquilt -n '__bquilt_at auto:. quilt:. man' -f -a $name -d '${info.0}'\n")
+        let condition = if name == "push" { "__bquilt_at auto:push quilt:push" } else { "__bquilt_at $name" }
+        fish_flags(mut out, name, condition)
+    }
+    out.push("complete -c bquilt -n '__bquilt_at $PATCH_COMMANDS' -f -a '(command bquilt --quilt --quiltrc - series 2>/dev/null)'\n")
+    out
+}
+
+priv fn completions(args: [Vec<u8>]) -> str fails { Problem } {
+    if args.len() == 1 {
+        if std.bytes.eq(args[0], "bash") { return shell_completion(false) }
+        if std.bytes.eq(args[0], "zsh") { return shell_completion(true) }
+        if std.bytes.eq(args[0], "fish") { return fish_completion() }
+    }
+    fail Problem { message: "Usage: bquilt completions bash|zsh|fish" }
+}

@@ -1,0 +1,437 @@
+namespace bquilt
+
+priv struct EditArgs {
+    patch: Vec<u8> = [],
+    files: Vec<Vec<u8>> = [],
+    delete: bool = false,
+    invalid: bool = false,
+}
+
+priv fn edit_args(cmd: [u8], args: [Vec<u8>]) -> EditArgs
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    let result = EditArgs {}
+    let snapshot = std.bytes.eq(cmd, "snapshot")
+    let editor = std.bytes.eq(cmd, "edit") || std.bytes.eq(cmd, "vi")
+    let positional = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].view_of()
+        i += 1
+        if positional || arg.len() < 2 || arg[0] != '-' {
+            result.files.push(bytes(arg))
+        } else if std.bytes.eq(arg, "--") {
+            positional = true
+        } else if arg[1] == '-' {
+            qerr(qcat("getopt: unrecognized option '", arg, "'\n"))?
+            result.invalid = true
+        } else {
+            for j in 1..arg.len() {
+                if snapshot && arg[j] == 'd' {
+                    result.delete = true
+                } else if !snapshot && !editor && arg[j] == 'P' {
+                    if j + 1 < arg.len() {
+                        result.patch = bytes(arg[j + 1..])
+                    } else if i < args.len() {
+                        result.patch = args[i].clone()
+                        i += 1
+                    } else {
+                        qerr("getopt: option requires an argument -- 'P'\n")?
+                        result.invalid = true
+                    }
+                    break
+                } else {
+                    qerr(qcat("getopt: invalid option -- '", arg[j..j + 1], "'\n"))?
+                    result.invalid = true
+                }
+            }
+        }
+    }
+    if result.invalid || result.files.is_empty() != snapshot {
+        if snapshot { qout("Usage: quilt snapshot [-d]\n")? }
+        else if editor { qout("Usage: quilt edit file ...\n")? }
+        else { qout(qcat("Usage: quilt ", cmd, " [-P patch] {file} ...\n"))? }
+        result.invalid = true
+    }
+    result
+}
+
+priv fn edit_stat(root: std.os.DirFd, path: [u8]) -> Option<std.sys.CStat>
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    try {
+        let dir = parent_dir(root, path, false)?
+        defer std.os.DirFd.close_quiet(move dir)
+        .Some(dir.fstatat_bytes(path[leaf_start(path)..], std.os.AT_SYMLINK_NOFOLLOW)?)
+    } catch {
+        std.os.Errno { code } if code == std.os.ENOENT => .None,
+        _ => ?,
+    }
+}
+
+priv fn edit_tracked(root: std.os.DirFd, path: [u8]) -> bool
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let .Some(st) = edit_stat(root, path)? else { return false }
+    (std.sys.stat_mode(st) & 0o170000) == 0o100000
+}
+
+priv fn edit_times(st: std.sys.CStat) -> std.os.FileTimes {
+    std.os.FileTimes { access: std.sys.stat_atime(st), modified: std.sys.stat_mtime(st) }
+}
+
+priv fn edit_copy(dir: std.os.DirFd, name: [u8], input: std.os.Fd, st: std.sys.CStat, writable: bool)
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC
+    let fd = dir.open_at_bytes(name, flags, 0o600)?
+    errdefer discard_temp(dir, name)
+    defer std.os.close(move fd)?
+    if std.os.copy_file_range_all(input, fd)? is .None {
+        std.os.write_all(fd, read_data(input, false)?)?
+    }
+    let mode = std.sys.stat_mode(st).to_u32() & 0o777
+    std.os.fchmod(fd.borrow().raw_fd(), if writable { mode | 0o200 } else { mode })?
+    std.os.futimens(fd.borrow().raw_fd(), edit_times(st))?
+}
+
+priv fn edit_open(dir: std.os.DirFd, name: [u8]) -> std.os.Fd
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow()
+    dir.open_at_bytes(name, flags, 0)?
+}
+
+priv fn edit_detach(dir: std.os.DirFd, name: [u8], fd: std.os.Fd, st: std.sys.CStat)
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    for i in 0..128u64 {
+        let tmp = bytes(".bquilt.edit.${std.os.current_pid()}.$i")
+        edit_copy(dir, tmp, fd, st, true) catch {
+            std.os.Errno { code } if code == std.os.EEXIST => { continue },
+            _ => ?,
+        }
+        errdefer discard_temp(dir, tmp)
+        dir.rename_at_bytes(tmp, dir, name)?
+        return
+    }
+    fail std.os.Errno { code: std.os.EEXIST }
+}
+
+priv fn edit_backup(root: std.os.DirFd, file: [u8], backup: [u8], snapshot: bool)
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let dst = parent_dir(root, backup, true)?
+    defer std.os.DirFd.close_quiet(move dst)
+    let name = backup[leaf_start(backup)..]
+    let .Some(stat) = edit_stat(root, file)? else {
+        let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC
+        std.os.close(dst.open_at_bytes(name, flags, 0o666)?)?
+        return
+    }
+    if (std.sys.stat_mode(stat) & 0o170000) != 0o100000 { fail std.os.Errno { code: std.os.EINVAL } }
+    let src = parent_dir(root, file, false)?
+    defer std.os.DirFd.close_quiet(move src)
+    let leaf = file[leaf_start(file)..]
+    let fd = edit_open(src, leaf)?
+    defer std.os.close_quiet(move fd)
+    let st = fd.fstat()?
+    if (std.sys.stat_mode(st) & 0o170000) != 0o100000 { fail std.os.Errno { code: std.os.EINVAL } }
+    // Keep the original hardlink group in the backup; only the working copy may change.
+    let linked = !snapshot && std.sys.stat_nlink(st) > 1
+    if !linked || !(try src.link_at_bytes(leaf, dst, name, 0)).is_ok() {
+        edit_copy(dst, name, fd, st, false)?
+    }
+    if snapshot { return }
+    errdefer discard_temp(dst, name)
+    if linked {
+        edit_detach(src, leaf, fd, st)?
+    } else if (std.sys.stat_mode(st) & 0o200) == 0 {
+        std.os.fchmod(fd.borrow().raw_fd(), (std.sys.stat_mode(st).to_u32() & 0o777) | 0o200)?
+    }
+}
+
+priv fn edit_restore(root: std.os.DirFd, q: Q, patch: [u8], file: [u8])
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    let backup = qbackup(q, patch, file)
+    let src = parent_dir(root, backup, false)?
+    defer std.os.DirFd.close_quiet(move src)
+    let leaf = file[leaf_start(file)..]
+    let st = src.fstatat_bytes(leaf, std.os.AT_SYMLINK_NOFOLLOW)?
+    if (std.sys.stat_mode(st) & 0o170000) != 0o100000 { fail std.os.Errno { code: std.os.EINVAL } }
+    if std.sys.stat_size(st) == 0 {
+        qunlink(root, file)?
+    } else {
+        let dst = parent_dir(root, file, true)?
+        defer std.os.DirFd.close_quiet(move dst)
+        src.rename_at_bytes(leaf, dst, leaf) catch {
+            std.os.Errno { code } if code == std.os.EXDEV => {
+                save(root, file, read_leaf(src, leaf, false)?, false, 65536, 0)?
+            },
+            _ => ?,
+        }
+        if std.sys.stat_nlink(st) == 1 {
+            let fd = edit_open(dst, leaf)?
+            defer std.os.close_quiet(move fd)
+            let now = std.os.Timespec { sec: 0, nsec: std.os.UTIME_NOW }
+            std.os.futimens(fd.borrow().raw_fd(), std.os.FileTimes { access: now, modified: now })?
+        }
+    }
+    qunlink(root, backup)?
+    let pc = parent_dir(root, join_path(q.pc, "x"), false)?
+    defer std.os.DirFd.close_quiet(move pc)
+    clean_dirs(pc, join_path(patch, file))?
+    let marker = qcat(join_path(q.pc, patch), "~refresh", "")
+    let pos = leaf_start(marker)
+    if pos != 0 && qdir(root, marker[..pos - 1]) && qexists(root, qpatch(q, patch)) {
+        qput(root, marker, load(root, marker, false)?.data)?
+    }
+}
+
+priv fn edit_snapshot(root: std.os.DirFd, q: Q, delete: bool) -> u8
+    needs { std.os.Libc, Posix, std.sys.Random } fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    for patch in q.applied {
+        if std.bytes.eq(patch, ".snap") || patch.view_of().starts_with(".snap/") {
+            fail Problem { message: "Snapshot path is in use by an applied patch", path: patch.clone() }
+        }
+    }
+    if !delete { qdb(root, q)? }
+    let snap = join_path(q.pc, ".snap")
+    let pc = parent_dir(root, snap, !delete) catch {
+        std.os.Errno { code } if delete && code == std.os.ENOENT => { return 0 },
+        _ => ?,
+    }
+    defer std.os.DirFd.close_quiet(move pc)
+    pc.remove_tree_at_bytes(".snap") catch {
+        std.os.Errno { code } if code == std.os.ENOTDIR => pc.unlink_at_bytes(".snap", 0)?,
+        _ => ?,
+    }
+    if delete { return 0 }
+    pc.mkdir_at_bytes(".snap", 0o777)?
+    let seen: std.SecureMap<Vec<u8>, bool> = std.SecureMap.new()?
+    for patch in q.applied {
+        for file in qfiles(root, q, patch)? {
+            if seen.contains(file) { continue }
+            if !safe_path(file) { fail Problem { message: "Unsafe path", path: file.clone() } }
+            edit_backup(root, file, join_path(snap, file), true)?
+            seen.insert(file.clone(), true)
+        }
+    }
+    0
+}
+
+priv struct EditFile {
+    path: Vec<u8>,
+    label: Vec<u8>,
+}
+
+priv fn edit_message(label: [u8], action: [u8], patch: [u8]) -> Vec<u8> {
+    qcat(qcat("File ", label, action), patch, "\n")
+}
+
+priv fn edit_one(root: std.os.DirFd, q: Q, patch: [u8], file: EditFile, add: bool, revert: bool) -> u8
+    needs { std.os.Libc, Posix, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError }
+{
+    let name = qdisplay(q, patch)
+    if std.bytes.eq(file.path, ".timestamp") || file.path.view_of().starts_with(".timestamp/") {
+        qerr(qcat("Unsafe target path: ", file.label, "\n"))?
+        return 1
+    }
+    if file.path.view_of().starts_with(qcat(q.patches, "/", "")) {
+        qout(qcat(qcat("File ", file.label, " is located below "), q.patches, "/\n"))?
+        return 1
+    }
+    let backup = qbackup(q, patch, file.path)
+    let tracked = edit_tracked(root, backup)?
+    if add && tracked {
+        qerr(edit_message(file.label, " is already in patch ", name))?
+        return 2
+    }
+    if !add && !tracked {
+        qerr(edit_message(file.label, " is not in patch ", name))?
+        return 1
+    }
+    for i in qindex(q.applied, patch) + 1..q.applied.len() {
+        let next = q.applied[i].view_of()
+        if edit_tracked(root, qbackup(q, next, file.path))? {
+            let message = edit_message(file.label, " modified by patch ", qdisplay(q, next))
+            if add { qerr(message)? } else { qout(message)? }
+            return 1
+        }
+    }
+    if revert { return 0 }
+    if add {
+        if edit_stat(root, file.path)? is .Some(st) {
+            let kind = std.sys.stat_mode(st) & 0o170000
+            if kind == 0o120000 {
+                qerr(qcat("Cannot add symbolic link ", file.label, "\n"))?
+                return 1
+            }
+            if kind == 0o040000 {
+                qerr(qcat("cp: -r not specified; omitting directory '", file.label, "'\n"))?
+                fail std.os.Errno { code: std.os.EISDIR }
+            }
+        }
+        edit_backup(root, file.path, backup, false)?
+        qout(edit_message(file.label, " added to patch ", name))?
+    } else {
+        edit_restore(root, q, patch, file.path)?
+        qout(edit_message(file.label, " removed from patch ", name))?
+    }
+    0
+}
+
+priv fn edit_replay(root: std.os.DirFd, q: Q, entry: Entry, patch: Patch, path: [u8], opt: QPush) -> Image
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    let image = read_image(root, qbackup(q, entry.name, path), false)?
+    if image.data.is_empty() { image = Image {} }
+    for diff in patch.files {
+        if !std.bytes.eq(diff.old, path) && !std.bytes.eq(diff.new, path) { continue }
+        let result = qapply_file(diff, image, entry.reverse, opt)
+        if result.failed && diff.hunks.is_empty() { continue }
+        let mode = if entry.reverse { diff.old_mode } else { diff.new_mode }
+        if mode != 0 { image.mode = mode }
+        image.data = move result.data
+        image.exists = !result.deleted
+    }
+    if image.data.is_empty() { image = Image {} }
+    image
+}
+
+priv fn edit_revert(root: std.os.DirFd, q: Q, name: [u8], files: [EditFile]) -> u8
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Process }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let entry = qentry(q, name)
+    let opt = QPush {}
+    qseries_options(q, qindex(q.names, name), mut opt, mut entry)?
+    let data = qread_patch(root, q, qpatch(q, name))?
+    let patch = qparse(data, entry.strip) catch {
+        BadPatch { .. } => fail Problem { message: "Cannot parse patch", path: qdisplay(q, name) },
+    }
+    let status: u8 = 0
+    for file in files {
+        let image = edit_replay(root, q, entry, patch, file.path, opt)?
+        let current = load(root, file.path, false)?
+        if image.exists == current.exists && image.data == current.data &&
+           (current.mode & 0o170000) != 0o120000 {
+            qout(qcat("File ", file.label, " is unchanged\n"))?
+            continue
+        }
+        let target = qcat(file.label, " in patch ", qdisplay(q, name))
+        save(root, file.path, image, image.exists, 65536, 0) catch {
+            std.os.Errno { .. } => {
+                qerr(qcat("Failed to revert changes to ", target, "\n"))?
+                status = 1
+                continue
+            },
+        }
+        qout(qcat("Changes to ", target, " reverted\n"))?
+    }
+    status
+}
+
+priv fn edit_editor(root: std.os.DirFd, q: Q, patch: [u8], files: [EditFile]) -> u8
+    needs { std.os.Libc, Posix, std.sys.Stdio, std.sys.Env, std.sys.Process }
+    fails { std.os.Errno, std.sys.IoError }
+{
+    let editor = qenv("EDITOR")
+    let argv: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < editor.len() {
+        let word = next_word(editor, mut at)
+        if word.len() != 0 { argv.push(bytes(word)) }
+    }
+    if argv.is_empty() { argv.push(b"vi") }
+    for file in files {
+        if edit_stat(root, file.path)? is .Some(st) {
+            if (std.sys.stat_mode(st) & 0o170000) != 0o100000 {
+                qerr(qcat("Cannot edit non-regular file ", file.label, "\n"))?
+                return 1
+            }
+            if std.sys.stat_nlink(st) > 1 {
+                let dir = parent_dir(root, file.path, false)?
+                defer std.os.DirFd.close_quiet(move dir)
+                let leaf = file.path[leaf_start(file.path)..]
+                let fd = edit_open(dir, leaf)?
+                defer std.os.close_quiet(move fd)
+                edit_detach(dir, leaf, fd, st)?
+            }
+        }
+        if file.path.view_of().starts_with("-") || file.path.view_of().starts_with("+") {
+            argv.push(qcat("./", file.path, ""))
+        } else { argv.push(file.path.clone()) }
+    }
+    let status = qspawn(argv) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                qerr(qcat("", argv[0], ": command not found\n"))?
+                127u8
+            } else {
+                qerr(qcat("Cannot run editor ", argv[0], "\n"))?
+                126u8
+            }
+        },
+    }
+    for file in files {
+        if edit_stat(root, file.path)?.is_some() { continue }
+        if edit_stat(root, qbackup(q, patch, file.path))? is .Some(st) {
+            if std.sys.stat_size(st) > 0 { continue }
+        }
+        let _ = edit_one(root, q, patch, file, false, false)?
+        status = 1
+    }
+    status
+}
+
+priv fn q_edit(root: std.os.DirFd, q: Q, cmd: [u8], args: [Vec<u8>]) -> u8
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let opt = edit_args(cmd, args)?
+    if opt.invalid { return 1 }
+    if std.bytes.eq(cmd, "snapshot") { return edit_snapshot(root, q, opt.delete)? }
+    let patch = qfind(q, opt.patch, true)?
+    let editor = std.bytes.eq(cmd, "edit") || std.bytes.eq(cmd, "vi")
+    let add = editor || std.bytes.eq(cmd, "add")
+    let revert = std.bytes.eq(cmd, "revert")
+    let files: Vec<EditFile> = []
+    let status: u8 = 0
+    for arg in opt.files {
+        let path = qpath(q, arg) catch {
+            Problem { message, path } => {
+                if path.view_of().starts_with(qcat(q.pc, "/", "")) {
+                    qout(qcat(qcat("File ", qcat(q.subdir, arg, ""), " is located below "), q.pc, "/\n"))?
+                } else if path.is_empty() {
+                    qerr(qcat(message, "\n", ""))?
+                } else {
+                    qerr(qcat(qcat(message, ": ", path), "\n", ""))?
+                }
+                status = 1
+                continue
+            },
+        }
+        let file = EditFile { path: move path, label: qcat(q.subdir, arg, "") }
+        let result = edit_one(root, q, patch, file, add, revert) catch {
+            std.os.Errno { .. } => {
+                if add { qerr(qcat("Failed to back up file ", file.label, "\n"))? }
+                else {
+                    let action = if revert { "Failed to revert changes to " } else { "Failed to remove file " }
+                    let prep = if revert { " in patch " } else { " from patch " }
+                    qerr(qcat(qcat(action, file.label, prep), qdisplay(q, patch), "\n"))?
+                }
+                1u8
+            },
+            _ => ?,
+        }
+        if result == 1 || status == 0 { status = result }
+        if editor || revert { files.push(move file) }
+    }
+    if status == 1 { return 1 }
+    if editor { return edit_editor(root, q, patch, files)? }
+    if revert { return edit_revert(root, q, patch, files)? }
+    status
+}

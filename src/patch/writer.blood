@@ -1,0 +1,138 @@
+namespace bquilt
+
+priv fn write_octal(mut out: Vec<u8>, m: u32) {
+    let digits: [u8; 6] = [0, 0, 0, 0, 0, 0]
+    let v = m
+    let start: u64 = 6
+    while v > 0 && start > 0 {
+        start -= 1
+        digits[start] = '0' + (v % 8).to_u8()
+        v /= 8
+    }
+    out.push_bytes(digits[start..])
+}
+
+priv fn write_mode(mut out: Vec<u8>, m: u32) {
+    write_octal(mut out, m)
+    out.push('\n')
+}
+
+priv fn write_header(mut out: Vec<u8>, f: FilePatch) {
+    let old = if f.old.is_empty() { f.new.view_of() } else { f.old.view_of() }
+    let new = if f.new.is_empty() { f.old.view_of() } else { f.new.view_of() }
+    out.push_str("diff --git ")
+    out.push_bytes(old)
+    out.push(' ')
+    out.push_bytes(new)
+    out.push('\n')
+    if f.rename {
+        out.push_str("rename from ")
+        out.push_bytes(old)
+        out.push_str("\nrename to ")
+        out.push_bytes(new)
+        out.push('\n')
+    }
+    if f.old_mode != 0 && deletes(f) {
+        out.push_str("delete file mode ")
+        write_mode(mut out, f.old_mode)
+    } else if f.new_mode != 0 {
+        if f.old_mode != 0 {
+            out.push_str("old mode ")
+            write_mode(mut out, f.old_mode)
+            out.push_str("new mode ")
+        } else { out.push_str("new file mode ") }
+        write_mode(mut out, f.new_mode)
+    }
+    if !f.old_hash.is_empty() {
+        out.push_str("index ")
+        out.push_bytes(f.old_hash)
+        out.push_str("..")
+        out.push_bytes(f.new_hash)
+        if f.old_mode != 0 && f.new_mode == 0 {
+            out.push(' ')
+            write_mode(mut out, f.old_mode)
+        } else { out.push('\n') }
+    }
+    out.push_str("--- ")
+    if creates(f) { out.push_str("/dev/null") } else { out.push_bytes(old) }
+    out.push_str("\n+++ ")
+    if deletes(f) { out.push_str("/dev/null") } else { out.push_bytes(new) }
+    out.push('\n')
+}
+
+priv fn write_line(mut out: Vec<u8>, tag: u8, line: [u8]) {
+    out.push(tag)
+    out.push_bytes(line)
+    if !line.ends_with("\n") { out.push_str("\n\\ No newline at end of file\n") }
+}
+
+priv fn write_range(mut out: Vec<u8>, line: u64, count: u64) {
+    if count == 0 { out.push('0') } else { out.push_u64(line + 1) }
+    out.push(',')
+    out.push_u64(count)
+}
+
+priv fn write_hunk_header(mut out: Vec<u8>, h: Hunk) {
+    out.push_str("@@ -")
+    write_range(mut out, h.old_line, h.before.len())
+    out.push_str(" +")
+    write_range(mut out, h.new_line, h.after.len())
+    out.push_str(" @@")
+    if !h.function.is_empty() {
+        out.push(' ')
+        out.push_bytes(h.function)
+    }
+    out.push('\n')
+}
+
+priv fn write_hunk(mut out: Vec<u8>, h: Hunk) {
+    write_hunk_header(mut out, h)
+    let a: u64 = 0
+    let b: u64 = 0
+    while a < h.before.len() && b < h.after.len() {
+        let x = h.before.len() - a
+        let y = h.after.len() - b
+        // Nearest equal pair, preferring deletions on a tie.
+        let distance: u64 = 0
+        while distance < x + y {
+            let j = sub_floor(distance + 1, x)
+            while j <= distance && j < y {
+                if std.bytes.eq(content(h, h.before[a + distance - j]), content(h, h.after[b + j])) {
+                    x = distance - j
+                    y = j
+                    break
+                }
+                j += 1
+            }
+            distance += 1
+        }
+        for i in a..a + x { write_line(mut out, '-', content(h, h.before[i])) }
+        for i in b..b + y { write_line(mut out, '+', content(h, h.after[i])) }
+        a += x
+        b += y
+        if a < h.before.len() && b < h.after.len() {
+            write_line(mut out, ' ', content(h, h.before[a]))
+            a += 1
+            b += 1
+        }
+    }
+    for i in a..h.before.len() { write_line(mut out, '-', content(h, h.before[i])) }
+    for i in b..h.after.len() { write_line(mut out, '+', content(h, h.after[i])) }
+}
+
+priv fn write_file(mut out: Vec<u8>, file: FilePatch, failed: [bool]) {
+    write_header(mut out, file)
+    for i in 0..file.hunks.len() {
+        if failed.len() == 0 || failed[i] { write_hunk(mut out, file.hunks[i]) }
+    }
+    if !file.binary.is_empty() {
+        out.push_str("GIT binary patch\n")
+        for h in file.binary { out.push_bytes(h.encoded) }
+    }
+}
+
+priv fn canonical(patch: Patch) -> Vec<u8> {
+    let out = patch.header.clone()
+    for file in patch.files { write_file(mut out, file, []) }
+    out
+}

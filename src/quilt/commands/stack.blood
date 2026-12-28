@@ -1,0 +1,636 @@
+namespace bquilt
+
+priv struct StackArgs {
+    name: Vec<u8> = [],
+    value: Vec<u8> = [],
+    next: bool = false,
+    remove: bool = false,
+    backup: bool = false,
+}
+
+priv fn stack_args(cmd: [u8], args: [Vec<u8>]) -> Option<StackArgs>
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    let new_patch = std.bytes.eq(cmd, "new")
+    let rename = std.bytes.eq(cmd, "rename")
+    let delete = std.bytes.eq(cmd, "delete")
+    let opt = StackArgs {}
+    let positional = false
+    let invalid = false
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].view_of()
+        i += 1
+        if positional || arg.len() < 2 || arg[0] != '-' {
+            count += 1
+            opt.name = bytes(arg)
+            continue
+        }
+        if std.bytes.eq(arg, "--") { positional = true; continue }
+        if arg[1] == '-' {
+            let end = arg.find_byte(2, arg.len(), '=')
+            if delete && end > 2 && end <= 8 && std.bytes.eq(arg[..end], b"--backup"[..end]) {
+                if end == arg.len() { opt.backup = true; continue }
+                qerr("getopt: option '--backup' doesn't allow an argument\n")?
+            } else {
+                qerr(qcat("getopt: unrecognized option '", arg, "'\n"))?
+            }
+            invalid = true
+            continue
+        }
+        for j in 1..arg.len() {
+            let c = arg[j]
+            if delete && c == 'n' { opt.next = true; continue }
+            if delete && c == 'r' { opt.remove = true; continue }
+            if (new_patch && c == 'p') || (rename && c == 'P') {
+                if j + 1 < arg.len() {
+                    opt.value = bytes(arg[j + 1..])
+                } else if i < args.len() {
+                    opt.value = bytes(args[i])
+                    i += 1
+                } else {
+                    qerr(qcat("getopt: option requires an argument -- '", arg[j..j + 1], "'\n"))?
+                    invalid = true
+                }
+                break
+            }
+            qerr(qcat("getopt: invalid option -- '", arg[j..j + 1], "'\n"))?
+            invalid = true
+        }
+    }
+    if !invalid && new_patch && !opt.value.is_empty() &&
+        !std.bytes.eq(opt.value, "0") && !std.bytes.eq(opt.value, "1") {
+        qerr(qcat("Cannot create patches with -p", opt.value, ", please specify -p0 or -p1 instead\n"))?
+        return .None
+    }
+    if invalid || count > 1 || ((new_patch || rename) && count == 0) || (opt.next && count != 0) {
+        let tail = if new_patch { " [-p n] {patchname}" }
+            else if rename { " [-P patch] new_name" }
+            else if delete { " [-r] [--backup] [patch|-n]" }
+            else if std.bytes.eq(cmd, "fork") { " [new_name]" }
+            else { "" }
+        qout(qcat("Usage: quilt ", cmd, "$tail\n"))?
+        return .None
+    }
+    .Some(move opt)
+}
+
+priv fn stack_contains(parent: [u8], path: [u8]) -> bool {
+    path.starts_with(parent) && (path.len() == parent.len() || path[parent.len()] == '/')
+}
+
+priv fn stack_overlap(a: [u8], b: [u8]) -> bool {
+    stack_contains(a, b) || stack_contains(b, a)
+}
+
+priv fn stack_reserved(name: [u8]) -> bool {
+    let first = name[..name.find_byte(0, name.len(), '/')]
+    for key in ["applied-patches", ".version", ".quilt_patches", ".quilt_series", ".snap"] {
+        if std.bytes.eq(first, key) { return true }
+    }
+    name.ends_with("~refresh")
+}
+
+priv fn stack_valid(q: Q, name: [u8]) -> bool {
+    if !safe_path(name) || name[0] == '#' || stack_reserved(name) { return false }
+    for c in name { if space(c) { return false } }
+    if stack_contains(q.pc, q.series) {
+        if q.series.len() == q.pc.len() || stack_reserved(q.series[q.pc.len() + 1..]) { return false }
+    }
+    let patch = qpatch(q, name)
+    let db = join_path(q.pc, name)
+    !stack_overlap(q.series, patch) && !stack_overlap(q.series, db) &&
+        !stack_overlap(q.pc, patch) && !stack_overlap(q.patches, db)
+}
+
+priv fn stack_source(q: Q, name: [u8]) -> bool {
+    if !stack_valid(q, name) { return false }
+    let seen = false
+    for other in q.applied {
+        if !stack_overlap(other, name) { continue }
+        if seen || !std.bytes.eq(other, name) { return false }
+        seen = true
+    }
+    true
+}
+
+priv fn stack_name(q: Q, input: [u8]) -> Vec<u8> fails { Problem } {
+    let prefix = qcat(q.patches, "/", "")
+    let relative = qprefix(q)
+    let name = if input.starts_with(relative) { input[relative.len()..] }
+        else if input.starts_with(prefix) { input[prefix.len()..] }
+        else { input }
+    if !stack_valid(q, name) { fail Problem { message: "Invalid patch name", path: bytes(input) } }
+    bytes(name)
+}
+
+priv fn stack_base(name: [u8], legacy: bool) -> u64 {
+    let end = name.len()
+    for ext in [".gz", ".bz2", ".xz", ".lzma", ".lz", ".zst"] {
+        if legacy && !std.bytes.eq(ext, ".gz") && !std.bytes.eq(ext, ".bz2") { continue }
+        if name.ends_with(ext) { end -= ext.len(); break }
+    }
+    for ext in [".patch", ".diff", ".dif"] {
+        if name[..end].ends_with(ext) { end -= ext.len(); break }
+    }
+    end
+}
+
+priv fn stack_fork_name(name: [u8]) -> Vec<u8> {
+    let end = stack_base(name, false)
+    let start = end
+    while start > 0 && name[start - 1] >= '0' && name[start - 1] <= '9' { start -= 1 }
+    if start == 0 || start == end || name[start - 1] != '-' {
+        return qcat(name[..end], "-2", name[end..])
+    }
+    // Increment in decimal even for suffixes too long for a machine word.
+    let result = bytes(name[..start])
+    while start + 1 < end && name[start] == '0' { start += 1 }
+    let split = end
+    while split > start && name[split - 1] == '9' { split -= 1 }
+    if split == start { result.push('1') }
+    else {
+        result.push_bytes(name[start..split - 1])
+        result.push(name[split - 1] + 1)
+    }
+    for i in split..end { result.push('0') }
+    result.push_bytes(name[end..])
+    result
+}
+
+priv fn stack_series(q: Q, old: [u8], name: [u8]) -> Vec<u8> fails { Problem } {
+    let result: Vec<u8> = []
+    let at: u64 = 0
+    let found = false
+    while at < q.raw.len() {
+        let end = line_end(q.raw, at)
+        let line = q.raw[at..end]
+        let p: u64 = 0
+        if std.bytes.eq(next_word(line, mut p), old) {
+            found = true
+            if name.len() != 0 {
+                result.push_bytes(line[..p - old.len()])
+                result.push_bytes(name)
+                result.push_bytes(line[p..])
+            }
+        } else { result.push_bytes(line) }
+        at = end
+    }
+    if !found { fail Problem { message: "Missing series entry", path: bytes(old) } }
+    result
+}
+
+priv fn stack_mode(root: std.os.DirFd, path: [u8]) -> u32
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let dir = parent_dir(root, path, false) catch {
+        std.os.Errno { code } if code == std.os.ENOENT => { return 0 },
+        _ => ?,
+    }
+    defer std.os.DirFd.close_quiet(move dir)
+    let st = dir.fstatat_bytes(path[leaf_start(path)..], std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } if code == std.os.ENOENT => { return 0 },
+        _ => ?,
+    }
+    std.sys.stat_mode(st).to_u32()
+}
+
+priv fn stack_regular(root: std.os.DirFd, path: [u8]) -> u32
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let mode = stack_mode(root, path)?
+    if mode != 0 && (mode & 0o170000) != 0o100000 { fail std.os.Errno { code: std.os.EINVAL } }
+    mode
+}
+
+// Keep the original inodes until the last fallible step (including pop).
+priv struct StackChange {
+    original: Vec<u8> = [],
+    path: Vec<u8>,
+    discard: bool = false,
+    dir: bool = false,
+}
+
+priv struct StackTxn {
+    changes: Vec<StackChange> = [],
+    committed: bool = false,
+}
+
+priv fn stack_rename(root: std.os.DirFd, from: [u8], to: [u8], overwrite: bool)
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    let a = parent_dir(root, from, false)?
+    defer std.os.DirFd.close_quiet(move a)
+    let b = parent_dir(root, to, false)?
+    defer std.os.DirFd.close_quiet(move b)
+    let src = bytes(from[leaf_start(from)..])
+    let dst = bytes(to[leaf_start(to)..])
+    if overwrite { a.rename_at_bytes(src, b, dst)?; return }
+    src.push(0)
+    dst.push(0)
+    let _ = Posix.exchange(a.raw_fd(), src, b.raw_fd(), dst, std.os.RENAME_NOREPLACE)?
+}
+
+priv fn stack_finish(root: std.os.DirFd, txn: StackTxn) needs { std.os.Libc, Posix } {
+    let i = txn.changes.len()
+    while i > 0 {
+        i -= 1
+        let step = txn.changes[i]
+        if txn.committed {
+            if !step.discard { continue }
+        } else if !step.original.is_empty() {
+            stack_rename(root, step.path, step.original, true) ?? {}
+            continue
+        }
+        let dir = parent_dir(root, step.path, false) ?? { continue }
+        defer std.os.DirFd.close_quiet(move dir)
+        let leaf = step.path[leaf_start(step.path)..]
+        if step.dir && step.discard { dir.remove_tree_at_bytes(leaf) ?? {} }
+        else { dir.unlink_at_bytes(leaf, if step.dir { std.os.AT_REMOVEDIR } else { 0 }) ?? {} }
+    }
+}
+
+priv fn stack_mkdir(root: std.os.DirFd, mut txn: StackTxn, path: [u8])
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    if !safe_path(path) { fail std.os.Errno { code: std.os.EINVAL } }
+    let at: u64 = 0
+    let dir = root.open_dir_at_bytes(".")?
+    defer std.os.DirFd.close_quiet(move dir)
+    while at < path.len() {
+        let end = path.find_byte(at, path.len(), '/')
+        let part = path[at..end]
+        let child = dir.open_dir_at_nofollow_bytes(part) catch {
+            std.os.Errno { code } if code == std.os.ENOENT => {
+                dir.mkdir_at_bytes(part, 0o777)?
+                txn.changes.push(StackChange { path: bytes(path[..end]), dir: true })
+                dir.open_dir_at_nofollow_bytes(part)?
+            },
+            _ => ?,
+        }
+        std.os.DirFd.close_quiet(move dir)
+        dir = move child
+        at = end + 1
+    }
+}
+
+priv fn stack_parents(root: std.os.DirFd, mut txn: StackTxn, path: [u8])
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let end = leaf_start(path)
+    if end > 0 { stack_mkdir(root, mut txn, path[..end - 1])? }
+}
+
+priv fn stack_move(root: std.os.DirFd, mut txn: StackTxn, from: [u8], to: [u8])
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    stack_parents(root, mut txn, to)?
+    stack_rename(root, from, to, false)?
+    txn.changes.push(StackChange { original: bytes(from), path: bytes(to) })
+}
+
+priv fn stack_stash(root: std.os.DirFd, mut txn: StackTxn, path: [u8], dir: bool)
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    for i in 0..128u64 {
+        let temp = qcat(path[..leaf_start(path)], ".bquilt-stack.${std.os.current_pid()}.$i", "")
+        stack_rename(root, path, temp, false) catch {
+            std.os.Errno { code } if code == std.os.EEXIST => { continue },
+            _ => ?,
+        }
+        txn.changes.push(StackChange { original: bytes(path), path: move temp, discard: true, dir: dir })
+        return
+    }
+    fail std.os.Errno { code: std.os.EEXIST }
+}
+
+priv fn stack_edit(root: std.os.DirFd, mut txn: StackTxn, path: [u8], move data: Vec<u8>)
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    let mode = stack_regular(root, path)?
+    if mode == 0 {
+        stack_parents(root, mut txn, path)?
+        qput(root, path, data)?
+        txn.changes.push(StackChange { path: bytes(path) })
+        return
+    }
+    let dir = parent_dir(root, path, false)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let leaf = path[leaf_start(path)..]
+    for i in 0..128u64 {
+        let temp = bytes(".bquilt-stack.${std.os.current_pid()}.$i")
+        dir.link_at_bytes(leaf, dir, temp, 0) catch {
+            std.os.Errno { code } if code == std.os.EEXIST => { continue },
+            _ => ?,
+        }
+        errdefer discard_temp(dir, temp)
+        replace_file(dir, leaf, Image { exists: true, mode: mode, data: move data }, 65536, 0)?
+        let backup = qcat(path[..leaf_start(path)], temp, "")
+        txn.changes.push(StackChange { original: bytes(path), path: move backup, discard: true })
+        return
+    }
+    fail std.os.Errno { code: std.os.EEXIST }
+}
+
+priv fn stack_copy(root: std.os.DirFd, mut txn: StackTxn, from: [u8], to: [u8])
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let src = parent_dir(root, from, false)?
+    defer std.os.DirFd.close_quiet(move src)
+    let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let input = src.open_at_bytes(from[leaf_start(from)..], flags, 0)?
+    defer std.os.close_quiet(move input)
+    let st = input.fstat()?
+    if (std.sys.stat_mode(st) & 0o170000) != 0o100000 { fail std.os.Errno { code: std.os.EINVAL } }
+    stack_parents(root, mut txn, to)?
+    let dst = parent_dir(root, to, false)?
+    defer std.os.DirFd.close_quiet(move dst)
+    let create = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC
+    let output = dst.open_at_bytes(to[leaf_start(to)..], create, 0o600)?
+    defer std.os.close(move output)?
+    txn.changes.push(StackChange { path: bytes(to) })
+    let data = std.bytes.Bytes.zeroed(65536)
+    loop {
+        let n = input.read(mut data.slice_mut(0, 65536))?
+        if n == 0 { break }
+        std.os.write_all(output, data.view_range(0, n))?
+    }
+    std.os.fchmod(output.borrow().raw_fd(), std.sys.stat_mode(st).to_u32() & 0o777)?
+    std.os.futimens(output.borrow().raw_fd(), std.os.FileTimes {
+        access: std.sys.stat_atime(st), modified: std.sys.stat_mtime(st),
+    })?
+}
+
+priv fn stack_free(q: Q, name: [u8]) -> bool {
+    for other in q.names {
+        if stack_overlap(name, other) { return false }
+    }
+    true
+}
+
+priv fn stack_next(q: Q) -> Vec<u8> {
+    if q.applied.len() < q.names.len() { return q.names[q.applied.len()].clone() }
+    []
+}
+
+priv fn stack_create(root: std.os.DirFd, q: Q, name: [u8], strip_zero: bool)
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    let txn = StackTxn {}
+    defer stack_finish(root, txn)
+    let db = join_path(q.pc, name)
+    let mode = stack_mode(root, db)?
+    if mode != 0 && (mode & 0o170000) != 0o040000 { fail std.os.Errno { code: std.os.EINVAL } }
+    let _ = stack_regular(root, qpatch(q, name))?
+    let line = if strip_zero { qcat(name, " -p0", "") } else { bytes(name) }
+    stack_edit(root, mut txn, q.series, qinsert(q, line, stack_next(q)))?
+    if stack_mode(root, q.pc)? == 0 {
+        stack_parents(root, mut txn, q.pc)?
+        txn.changes.push(StackChange { path: q.pc.clone(), dir: true })
+    }
+    for key in [".version", ".quilt_series", ".quilt_patches"] {
+        let path = join_path(q.pc, key)
+        if stack_regular(root, path)? == 0 { txn.changes.push(StackChange { path: move path }) }
+    }
+    qdb(root, q)?
+    if mode != 0 { stack_stash(root, mut txn, db, true)? }
+    let marker = qcat(db, "~refresh", "")
+    if stack_regular(root, marker)? != 0 { stack_stash(root, mut txn, marker, false)? }
+    stack_mkdir(root, mut txn, db)?
+    let applied = q.applied.clone()
+    applied.push(bytes(name))
+    qlog(root, q, applied)?
+    txn.committed = true
+}
+
+priv fn stack_new(root: std.os.DirFd, q: Q, opt: StackArgs) -> u8
+    needs { std.os.Libc, Posix, std.sys.Stdio } fails { Problem, std.sys.IoError }
+{
+    if q.patches == q.pc {
+        qout(qcat("QUILT_PATCHES(", q.patches, qcat(") must differ from QUILT_PC(", q.pc, ")\n")))?
+        return 1
+    }
+    let name = stack_name(q, opt.name)?
+    let display = qdisplay(q, name)
+    if !stack_free(q, name) {
+        qerr(qcat("Patch ", display, " exists already\n"))?
+        return 1
+    }
+    stack_create(root, q, name, std.bytes.eq(opt.value, "0")) catch {
+        std.os.Errno { .. } => {
+            qerr(qcat("Failed to create patch ", display, "\n"))?
+            return 1
+        },
+    }
+    qout(qcat("Patch ", display, " is now on top\n"))?
+    0
+}
+
+priv fn stack_move_db(root: std.os.DirFd, mut txn: StackTxn, q: Q, old: [u8], name: [u8])
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    let src = join_path(q.pc, old)
+    let dst = join_path(q.pc, name)
+    if (stack_mode(root, src)? & 0o170000) != 0o040000 { fail std.os.Errno { code: std.os.EINVAL } }
+    let marker = qcat(src, "~refresh", "")
+    let target = qcat(dst, "~refresh", "")
+    if stack_mode(root, target)? != 0 { fail std.os.Errno { code: std.os.EEXIST } }
+    stack_move(root, mut txn, src, dst)?
+    if stack_regular(root, marker)? != 0 { stack_move(root, mut txn, marker, target)? }
+}
+
+priv fn stack_retitle(root: std.os.DirFd, q: Q, old: [u8], name: [u8], copy: bool)
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
+    let data = stack_series(q, old, name)?
+    let txn = StackTxn {}
+    defer stack_finish(root, txn)
+    let src = qpatch(q, old)
+    let dst = qpatch(q, name)
+    let file = stack_regular(root, src)? != 0
+    if file {
+        if copy { stack_copy(root, mut txn, src, dst)? }
+        else { stack_move(root, mut txn, src, dst)? }
+    }
+    let index = qindex(q.applied, old)
+    if index < q.applied.len() { stack_move_db(root, mut txn, q, old, name)? }
+    stack_edit(root, mut txn, q.series, move data)?
+    if index < q.applied.len() {
+        let applied = q.applied.clone()
+        applied[index] = bytes(name)
+        qlog(root, q, applied)?
+    }
+    txn.committed = true
+    if file && !copy { clean_dirs(root, src) ?? {} }
+    if index < q.applied.len() { clean_dirs(root, join_path(q.pc, old)) ?? {} }
+}
+
+priv fn stack_change_name(root: std.os.DirFd, q: Q, opt: StackArgs, copy: bool) -> u8
+    needs { std.os.Libc, Posix, std.sys.Stdio } fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let old = qfind(q, opt.value, false)?
+    if !stack_source(q, old) { fail Problem { message: "Invalid patch name", path: move old } }
+    let name = if copy && opt.name.is_empty() { stack_name(q, stack_fork_name(old))? }
+        else { stack_name(q, opt.name)? }
+    let from = qdisplay(q, old)
+    let to = qdisplay(q, name)
+    if !stack_free(q, name) || stack_mode(root, join_path(q.pc, name))? != 0 ||
+        stack_mode(root, qpatch(q, name))? != 0 {
+        let end = if copy { " exists already, please choose a new name\n" }
+            else { " exists already, please choose a different name\n" }
+        qerr(qcat("Patch ", to, end))?
+        return 1
+    }
+    stack_retitle(root, q, old, name, copy) catch {
+        std.os.Errno { .. } => {
+            let msg = if copy { qcat("Fork of patch ", from, " to patch ") }
+                else { qcat("Renaming of patch ", from, " to ") }
+            qerr(qcat(msg, to, " failed\n"))?
+            return 1
+        },
+        _ => ?,
+    }
+    let msg = if copy { qcat("Fork of patch ", from, " created as ") }
+        else { qcat("Patch ", from, " renamed to ") }
+    qout(qcat(msg, to, "\n"))?
+    0
+}
+
+priv fn stack_remove_file(root: std.os.DirFd, mut txn: StackTxn, q: Q, name: [u8], backup: bool, pop: bool)
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    let file = qpatch(q, name)
+    if stack_regular(root, file)? == 0 { return }
+    if backup {
+        let saved = qcat(name, "~", "")
+        if !stack_valid(q, saved) || !stack_free(q, saved) { fail std.os.Errno { code: std.os.EEXIST } }
+        let target = qpatch(q, saved)
+        if stack_regular(root, target)? != 0 { stack_stash(root, mut txn, target, false)? }
+        stack_move(root, mut txn, file, target)?
+    } else { stack_stash(root, mut txn, file, false)? }
+    if pop {
+        // Pop still needs the patch to distinguish empty files from absent ones.
+        let saved = txn.changes[txn.changes.len() - 1].path.view_of()
+        let dir = parent_dir(root, file, false)?
+        defer std.os.DirFd.close_quiet(move dir)
+        dir.link_at_bytes(saved[leaf_start(saved)..], dir, file[leaf_start(file)..], 0)?
+        txn.changes.push(StackChange { path: move file, discard: true })
+    }
+}
+
+priv fn stack_delete(root: std.os.DirFd, q: Q, opt: StackArgs) -> u8
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let name = if opt.next { stack_next(q) } else { qfind(q, opt.name, false)? }
+    if name.is_empty() { qerr("No next patch\n")?; return 1 }
+    if !stack_source(q, name) { fail Problem { message: "Invalid patch name", path: move name } }
+    let display = qdisplay(q, name)
+    let index = qindex(q.applied, name)
+    if index + 1 < q.applied.len() {
+        qerr(qcat("Patch ", display, " is currently applied\n"))?
+        return 1
+    }
+    let data = stack_series(q, name, "")?
+    let txn = StackTxn {}
+    defer stack_finish(root, txn)
+    if opt.remove {
+        let backup = opt.backup || !qenv("QUILT_BACKUP").is_empty()
+        stack_remove_file(root, mut txn, q, name, backup, index < q.applied.len()) catch {
+            std.os.Errno { .. } => {
+                let msg = if backup { "Failed to backup patch file " } else { "Failed to remove patch file " }
+                qerr(qcat(msg, qpatch(q, name), "\n"))?
+                return 1
+            },
+        }
+    }
+    stack_edit(root, mut txn, q.series, move data) catch {
+        std.os.Errno { .. } => {
+            qerr(qcat("Failed to remove patch ", display, "\n"))?
+            return 1
+        },
+    }
+    if index < q.applied.len() {
+        let args: Vec<Vec<u8>> = [b"-f", b"-q"]
+        if q_pop(root, q, b"pop", args)? != 0 { return 1 }
+    }
+    txn.committed = true
+    qout(qcat("Removed patch ", display, "\n"))?
+    0
+}
+
+priv fn stack_convert(root: std.os.DirFd, q: Q, version: [u8])
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    if q.applied.len() > q.names.len() { fail std.os.Errno { code: std.os.EINVAL } }
+    // Validate the old tree before a rename can supply a missing later source.
+    let changes: Vec<u64> = []
+    let roots: Vec<Vec<u8>> = []
+    for i in 0..q.applied.len() {
+        let old = q.applied[i].view_of()
+        let name = q.names[i].view_of()
+        if !stack_valid(q, old) || !stack_valid(q, name) || !name.starts_with(old) ||
+            stack_base(name[old.len()..], true) != 0 {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        roots.push(qcat(old, "/", ""))
+        if !std.bytes.eq(old, name) {
+            if (stack_mode(root, join_path(q.pc, old))? & 0o170000) != 0o040000 ||
+                stack_mode(root, join_path(q.pc, name))? != 0 {
+                fail std.os.Errno { code: std.os.EINVAL }
+            }
+            changes.push(i)
+        }
+    }
+    roots.sort()
+    for i in 1..roots.len() {
+        if roots[i].view_of().starts_with(roots[i - 1]) { fail std.os.Errno { code: std.os.EINVAL } }
+    }
+    let txn = StackTxn {}
+    defer stack_finish(root, txn)
+    for i in changes { stack_move_db(root, mut txn, q, q.applied[i], q.names[i])? }
+    stack_edit(root, mut txn, version, b"2\n")?
+    if !changes.is_empty() { qlog(root, q, q.names[..q.applied.len()])? }
+    txn.committed = true
+}
+
+priv fn stack_upgrade(root: std.os.DirFd, q: Q) -> u8
+    needs { std.os.Libc, Posix, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError }
+{
+    let path = join_path(q.pc, ".version")
+    let version = load(root, path, false)?
+    if version.exists && (version.mode & 0o170000) != 0o100000 { fail std.os.Errno { code: std.os.EINVAL } }
+    let end = version.data.len()
+    while end != 0 && version.data[end - 1] == '\n' { end -= 1 }
+    let current = version.data[..end]
+    if stack_mode(root, q.pc)? == 0 || std.bytes.eq(current, "2") {
+        qout(qcat("The quilt meta-data in ", q.pc, "/ are already in the version 2 format; nothing to do\n"))?
+        return 0
+    }
+    if current.len() > 0 && (number(current) ?? std.u64.MAX) > 2 {
+        qerr(qcat("The quilt meta-data in this tree has version ", current,
+            ", but this version of quilt can only handle meta-data formats up to and including version 2. Please pop all the patches using the version of quilt used to push them before downgrading.\n"))?
+        return 1
+    }
+    qout("Converting meta-data to version 2\n")?
+    stack_convert(root, q, path) catch {
+        std.os.Errno { .. } => {
+            qerr(qcat("Conversion failed\n\nPlease remove all patches using `quilt pop -a' from the quilt version used to create this working tree, or remove the ",
+                q.pc, " directory and apply the patches from scratch.\n"))?
+            return 1
+        },
+    }
+    0
+}
+
+priv fn q_stack(root: std.os.DirFd, q: Q, cmd: [u8], args: [Vec<u8>]) -> u8
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let .Some(opt) = stack_args(cmd, args)? else { return 1 }
+    if std.bytes.eq(cmd, "new") { return stack_new(root, q, opt)? }
+    if std.bytes.eq(cmd, "upgrade") { return stack_upgrade(root, q)? }
+    if std.bytes.eq(cmd, "delete") { return stack_delete(root, q, opt)? }
+    stack_change_name(root, q, opt, std.bytes.eq(cmd, "fork"))?
+}

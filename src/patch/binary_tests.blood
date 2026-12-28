@@ -1,0 +1,31 @@
+namespace bquilt
+
+test "Git literals verify both blob IDs in either direction" {
+    let d = b"diff --git a/f b/f\nindex 590f360815c33f8ccae144342fdcd425d3fbc71b..fb09962bc6b5fede6ccec60f7848b1ff49d50249 100644\nGIT binary patch\nliteral 4\nLc$`aO_|F9Z1C#-5\n\nliteral 4\nLc$`aQ_{RkR1C9Y|\n\n"
+    let patch = parse(d, 1)?
+    let f = patch.files[0]
+    let before = b"a\x00\xfe\n"
+    let after = b"b\x00\xff\n"
+    let result = apply_file(f, before, true, false, 0, false)
+    assert !result.failed && std.bytes.eq(result.data, after)
+    assert std.bytes.eq(apply_file(f, after, true, true, 0, false).data, before)
+    assert apply_file(f, "wrong", true, false, 0, false).failed
+}
+
+test "Git literal length, encoding and incomplete delta are checked" {
+    assert (try parse("diff --git a b\nGIT binary patch\nliteral 2\nLc$`aO_|F9Z1C#-5\n\n", 0)).is_err()
+    assert (try parse("diff --git a b\nGIT binary patch\nliteral 4\nL~~~~~\n\n", 0)).is_err()
+    assert git_delta("", [0, 1, 128]).is_none()
+    assert git_delta("", [0, 1, 1]).is_none()
+}
+
+test "a zero Git object ID represents an absent file in either direction" {
+    let d = b"diff --git a/new b/new\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..90ffebf1b2d1df173f4b31851d1f6d970ac055a7\nGIT binary patch\nliteral 10\nRc$~{iEmug(%t>Y70ss@$0~G)O\n\nliteral 0\nHc$@<O00001\n\n"
+    let patch = parse(d, 1)?
+    let f = patch.files[0]
+    let result = apply_file(f, "", false, false, 0, false)
+    assert !result.failed && std.bytes.eq(result.data, b"new file\x00\n")
+    let back = apply_file(f, result.data, true, true, 0, false)
+    assert !back.failed && back.deleted && back.data.is_empty()
+    assert apply_file(f, "", true, false, 0, false).failed
+}

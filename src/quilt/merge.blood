@@ -1,0 +1,358 @@
+namespace bquilt
+
+// A context line has the same span on both sides, even with repeated text.
+priv fn qm_context(before: [Line], after: [Line]) -> (Vec<u64>, u64) {
+    let map: Vec<u64> = Vec.filled(before.len() + 1, 0)
+    let common: u64 = 0
+    let j: u64 = 0
+    for i in 0..before.len() {
+        while j < after.len() && after[j].start < before[i].start { j += 1 }
+        if j < after.len() && after[j].start == before[i].start {
+            map[i] = j + 1
+            common += 1
+        }
+    }
+    map[before.len()] = after.len() + 1
+    (move map, common)
+}
+
+priv fn qm_equal(h: Hunk, line: Line, data: [u8], lines: [u64], i: u64) -> bool {
+    i < lines.len() - 1 && std.bytes.eq(content(h, line), data[lines[i]..lines[i + 1]])
+}
+
+// Myers frontier indexed by deletions. Prefer the longest prefix at the first viable distance.
+priv fn qm_prefix(h: Hunk, before: [Line], data: [u8], lines: [u64], at: u64,
+                  minimum: u64, limit: u64, mut reach: Vec<u64>) -> (u64, u64) {
+    let available = lines.len() - 1 - at
+    if available < minimum || available + limit <= before.len() { return (0, limit) }
+    for edits in 0..limit {
+        let min_gone = sub_floor(edits, available)
+        if min_gone > before.len() { break }
+        let prior = if min_gone == 0 { 0u64 } else { reach[min_gone - 1] }
+        for gone in min_gone..=std.num.min(edits, before.len()) {
+            let old = if gone < edits { reach[gone] } else { 0u64 }
+            let best = if edits == 0 { 1u64 } else if prior == 0 || prior > before.len() {
+                old
+            } else { std.num.max(old, prior + 1) }
+            prior = old
+            reach[gone] = 0
+            if best <= gone { continue }
+            let x = best - 1
+            let y = x - gone + (edits - gone)
+            if y > available { continue }
+            while x < before.len() && y < available && qm_equal(h, before[x], data, lines, at + y) {
+                x += 1
+                y += 1
+            }
+            reach[gone] = x + 1
+            // GNU patch compares the common length plus the one-based input position.
+            if x == before.len() && y >= minimum && x - gone + at + 1 >= minimum {
+                return (y, edits)
+            }
+        }
+    }
+    (0, limit)
+}
+
+priv fn qm_exact(h: Hunk, before: [Line], data: [u8], lines: [u64], target: u64,
+                 frozen: u64, start: bool) -> Option<u64> {
+    // A target inside the previous hunk starts GNU patch's search at a negative offset.
+    let first = if target >= frozen { frozen } else { sub_floor(target, frozen - target) }
+    if first >= lines.len() || before.len() >= lines.len() - first { return .None }
+    if start || h.prefix > h.suffix {
+        let at = if start { 0u64 } else { lines.len() - 1 - before.len() }
+        if at < frozen || !same_lines(data, lines, at, h, before) { return .None }
+        return .Some(at)
+    }
+    if target < frozen && target + before.len() >= lines.len() { return .None }
+    let center = if target < frozen { 0u64 } else { target - first }
+    let .Some(pos) = nearest(data, lines[first..], h, before, center, true) else { return .None }
+    .Some(first + pos)
+}
+
+priv fn qm_locate(h: Hunk, before: [Line], data: [u8], lines: [u64], target: u64,
+                  frozen: u64, common: u64, start: bool) -> Placement {
+    let n = lines.len() - 1
+    let best = Placement { line: target }
+    let first = std.num.min(target, frozen)
+    if common == 0 || first >= n { return best }
+    let limit = 2 * common + 1
+    let reach: Vec<u64> = Vec.filled(limit, 0)
+    let center = std.num.min(target, n - 1)
+    let end = h.prefix > h.suffix
+    let removed = before.len() - common
+    for distance in 0..=std.num.max(center - first, n - 1 - center) {
+        if start && distance != 0 { break }
+        for left in [false, true] {
+            if left && (distance == 0 || distance > center - first) { continue }
+            let at = if left { center - distance } else { center + distance }
+            if at >= n || n - at <= best.count || (at >= target && n - at < removed) { continue }
+            let minimum = if end { n - at } else { std.num.max(removed, best.count) }
+            if minimum >= before.len() + limit { continue }
+            let (count, edits) = qm_prefix(h, before, data, lines, at, minimum, limit, mut reach)
+            if count > best.count {
+                best.line = at
+                best.count = count
+                limit = edits
+                if limit <= 1 { return best }
+            }
+        }
+    }
+    best
+}
+
+// Meet in the middle to recover the edit script in linear space. Search the
+// larger old-line diagonals first on both passes to disambiguate repeats.
+priv fn qm_split(h: Hunk, before: [Line], data: [u8], lines: [u64]) -> (u64, u64) {
+    let n = before.len()
+    let m = lines.len() - 1
+    let high = n.to_i64() + 2
+    let left: Vec<i64> = Vec.filled(n + m + 3, -2)
+    let right: Vec<i64> = Vec.filled(n + m + 3, high)
+    left[m + 1] = 0
+    right[n + 1] = n.to_i64()
+    for depth in 1..=(n + m + 1) / 2 {
+        for back in [false, true] {
+            let top = depth + (if back { n } else { m })
+            for step in 0..=std.num.min(depth, top / 2) {
+                let k = top - step * 2
+                if k > n + m { continue }
+                let i = if back { std.num.min(right[k + 2] - 1, right[k]) }
+                        else { std.num.max(left[k] + 1, left[k + 2]) }
+                let j = i + m.to_i64() - k.to_i64()
+                if i < 0 || j < 0 || i > n.to_i64() || j > m.to_i64() {
+                    if back { right[k + 1] = high } else { left[k + 1] = -2 }
+                    continue
+                }
+                let x = i.to_u64()
+                let y = j.to_u64()
+                if back {
+                    while x > 0 && y > 0 && qm_equal(h, before[x - 1], data, lines, y - 1) {
+                        x -= 1
+                        y -= 1
+                    }
+                    right[k + 1] = x.to_i64()
+                } else {
+                    while x < n && y < m && qm_equal(h, before[x], data, lines, y) {
+                        x += 1
+                        y += 1
+                    }
+                    left[k + 1] = x.to_i64()
+                }
+                if left[k + 1] >= right[k + 1] { return (x, y) }
+            }
+        }
+    }
+    (0, 0)
+}
+
+priv fn qm_align(h: Hunk, before: [Line], data: [u8], lines: [u64], first: u64, last: u64,
+                 start: u64, stop: u64, mut map: Vec<u64>) {
+    let a = first
+    let b = last
+    let x = start
+    let y = stop
+    while a < b && x < y && qm_equal(h, before[a], data, lines, x) {
+        map[a] = x + 1
+        a += 1
+        x += 1
+    }
+    while a < b && x < y && qm_equal(h, before[b - 1], data, lines, y - 1) {
+        map[b - 1] = y
+        b -= 1
+        y -= 1
+    }
+    if a == b || x == y { return }
+    let (i, j) = qm_split(h, before[a..b], data, lines[x..y + 1])
+    if (i == 0 && j == 0) || (a + i == b && x + j == y) { return }
+    qm_align(h, before, data, lines, a, a + i, x, x + j, mut map)
+    qm_align(h, before, data, lines, a + i, b, x + j, y, mut map)
+}
+
+priv struct QMerge {
+    out: Vec<u8>,
+    cursor: u64 = 0,
+    messages: Vec<u8> = [],
+    shift: u64 = 0, // GNU patch counts emitted lines without subtracting deletions.
+    hunk: u64 = 0,
+    first: str = "",
+    failed: bool = false,
+}
+
+priv fn qm_report(mut m: QMerge, status: str, pos: u64, size: u64) {
+    if m.first.is_empty() {
+        m.messages.push_str("Hunk #${m.hunk} $status at ")
+        m.first = status.clone()
+    } else if m.first == status { m.messages.push(',') }
+    else { m.messages.push_str(", $status at ") }
+    m.messages.push_u64(pos + m.shift + 1)
+    if size > 1 {
+        m.messages.push('-')
+        m.messages.push_u64(pos + m.shift + size)
+    }
+}
+
+priv fn qm_marker(mut out: Vec<u8>, marker: str) {
+    if !out.is_empty() && out[out.len() - 1] != '\n' { out.push('\n') }
+    out.push_str(marker)
+}
+
+priv fn qm_copy(mut m: QMerge, data: [u8], lines: [u64], until: u64) {
+    let stop = std.num.min(until, lines.len() - 1)
+    if stop > m.cursor {
+        m.out.push_bytes(data[lines[m.cursor]..lines[stop]])
+        m.cursor = stop
+    }
+}
+
+priv fn qm_change(mut m: QMerge, data: [u8], lines: [u64], h: Hunk, base: [Line], incoming: [Line],
+                  at: u64, count: u64, clean: bool, diff3: bool) -> u64 {
+    if clean {
+        qm_report(mut m, "merged", at, incoming.len())
+        qm_copy(mut m, data, lines, at)
+        for line in incoming { m.out.push_bytes(content(h, line)) }
+        m.cursor = std.num.min(at + count, lines.len() - 1)
+        m.shift += incoming.len()
+        return 0
+    }
+    let left: u64 = 0
+    let right: u64 = 0
+    let shared = std.num.min(count, incoming.len())
+    while left < shared && qm_equal(h, incoming[left], data, lines, at + left) { left += 1 }
+    if left == count && left == incoming.len() {
+        qm_report(mut m, "already applied", at, count)
+        // diff3 leaves its input cursor at the start of an already applied change.
+        return if diff3 { count } else { 0u64 }
+    }
+    if diff3 { left = 0 }
+    else {
+        while left + right < shared &&
+              qm_equal(h, incoming[incoming.len() - 1 - right], data, lines, at + count - 1 - right) {
+            right += 1
+        }
+    }
+    let extra = incoming.len() - left - right + (if diff3 { base.len() + 4 } else { 3u64 })
+    qm_report(mut m, "NOT MERGED", at + left, count - left - right + extra)
+    m.failed = true
+    m.shift += extra
+    qm_copy(mut m, data, lines, at + left)
+    qm_marker(mut m.out, "<<<<<<<\n")
+    qm_copy(mut m, data, lines, at + count - right)
+    if diff3 {
+        qm_marker(mut m.out, "|||||||\n")
+        for line in base { m.out.push_bytes(content(h, line)) }
+    }
+    qm_marker(mut m.out, "=======\n")
+    for line in incoming[left..incoming.len() - right] { m.out.push_bytes(content(h, line)) }
+    qm_marker(mut m.out, ">>>>>>>\n")
+    0
+}
+
+priv fn qm_hunk(mut m: QMerge, h: Hunk, before: [Line], after: [Line], data: [u8], lines: [u64],
+                p: Placement, incoming: [u64], diff3: bool) -> u64 {
+    let local: Vec<u64> = Vec.filled(before.len() + 1, 0)
+    let at = std.num.max(p.line, m.cursor)
+    let count = std.num.min(p.count, sub_floor(lines.len() - 1, at))
+    if count > 0 && count < p.count {
+        // Overlapping hunks can shift the matched window past EOF.
+        let padded: Vec<u64> = Vec.filled(p.count + 1, data.len())
+        for i in 0..count { padded[i] = lines[at + i] }
+        qm_align(h, before, data, padded, 0, before.len(), 0, p.count, mut local)
+    } else if count > 0 {
+        qm_align(h, before, data, lines[at..at + count + 1], 0, before.len(), 0, count, mut local)
+    }
+    local[before.len()] = p.count + 1
+    let old: u64 = 0
+    let ours: u64 = 0
+    let theirs: u64 = 0
+    let lag: u64 = 0
+    let patched = false
+    let modified = false
+    // A line unchanged on both sides separates adjacent change regions.
+    for i in 0..=before.len() {
+        if incoming[i] == 0 { patched = true }
+        if local[i] == 0 { modified = true }
+        if incoming[i] == 0 || local[i] == 0 { continue }
+        if patched || incoming[i] - 1 - theirs != i - old {
+            let size = local[i] - 1 - ours
+            let clean = !modified && size == i - old
+            lag += qm_change(mut m, data, lines, h, before[old..i], after[theirs..incoming[i] - 1],
+                             at + ours - lag, size, clean, diff3)
+        } else if i == before.len() { break }
+        old = i + 1
+        ours = local[i]
+        theirs = incoming[i]
+        patched = false
+        modified = false
+    }
+    if !m.first.is_empty() { m.messages.push_str(".\n") }
+    at + std.num.min(ours, p.count) - lag
+}
+
+priv fn qmerge(file: FilePatch, data: [u8], reverse: bool, diff3: bool) -> (Applied, Vec<u8>) {
+    let result = Applied {}
+    let lines = line_offsets(data)
+    let m = QMerge { out: output_buffer(file, data.len()) }
+    let previous: i64 = 0
+    let frozen: u64 = 0
+    let misordered: u64 = 0
+    let name = if reverse { file.new.view_of() } else { file.old.view_of() }
+    for h in file.hunks {
+        m.hunk += 1
+        m.first = ""
+        m.failed = false
+        let before = if reverse { h.after.view_of() } else { h.before.view_of() }
+        let after = if reverse { h.before.view_of() } else { h.after.view_of() }
+        let origin = if reverse { h.new_line } else { h.old_line }
+        let base = std.num.min(origin, std.i64.MAX.to_u64() / 2)
+        if before.is_empty() && (h.old_line != 0 || h.new_line != 0) { base += 1 }
+        let target = if previous < 0 { sub_floor(base, (-previous).to_u64()) } else { base + previous.to_u64() }
+        let start = origin == 0 && h.prefix < h.suffix
+        let (incoming, common) = qm_context(before, after)
+        let p = Placement {}
+        if qm_exact(h, before, data, lines, target, frozen, start) is .Some(pos) {
+            p = Placement { found: true, line: pos, offset: pos.to_i64() - base.to_i64(), count: before.len() }
+            previous = p.offset
+            if pos + h.prefix < frozen {
+                m.messages.push_str("misordered hunks! output would be garbled\nHunk #${m.hunk} FAILED at ${pos + m.shift + 1}.\n")
+                m.failed = true
+                p.found = false
+                p.misordered = true
+                misordered += 1
+            } else {
+                qm_copy(mut m, data, lines, pos + h.prefix)
+                for i in h.prefix..after.len() - h.suffix { m.out.push_bytes(content(h, after[i])) }
+                m.cursor = pos + before.len() - h.suffix
+                m.shift += after.len() - common
+                frozen = pos + before.len()
+            }
+        } else {
+            p = qm_locate(h, before, data, lines, target, frozen, common, start)
+            p.line = std.num.max(p.line, frozen)
+            frozen = qm_hunk(mut m, h, before, after, data, lines, p, incoming, diff3)
+            p.found = !m.failed
+            p.offset = p.line.to_i64() - base.to_i64()
+        }
+        result.places.push(p)
+        result.rejected.push(m.failed)
+        if m.failed { result.failed = true }
+    }
+    qm_copy(mut m, data, lines, lines.len() - 1)
+    result.data = move m.out
+    if misordered > 0 {
+        m.messages.push_str("$misordered out of ${file.hunks.len()} hunks FAILED -- saving rejects to file ")
+        m.messages.push_bytes(name)
+        m.messages.push_str(".rej\n")
+    }
+    if (if reverse { file.new_file || file.old.is_empty() } else { file.deleted_file || file.new.is_empty() }) &&
+       (if reverse { creates(file) } else { deletes(file) }) {
+        if result.data.is_empty() { result.deleted = true }
+        else {
+            result.failed = true
+            m.messages.push_str("Not deleting file ")
+            m.messages.push_bytes(name)
+            m.messages.push_str(" as content differs from patch\n")
+        }
+    }
+    (move result, move m.messages)
+}

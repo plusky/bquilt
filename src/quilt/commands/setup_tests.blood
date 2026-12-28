@@ -1,0 +1,296 @@
+namespace bquilt
+
+priv fn setup_test_tar(root: std.os.DirFd, archive: [u8], name: [u8])
+    needs { std.os.Libc, Posix, std.sys.Process } fails { std.os.Errno, std.sys.IoError }
+{
+    let src = setup_dir(root, "fixture", false)?
+    defer std.os.DirFd.close_quiet(move src)
+    let result = qexec([b"tar", b"-czf", b"-", b"-C", setup_fd(src.raw_fd()), b"--", bytes(name)], "")?
+    assert result.code == 0
+    qput(root, archive, result.out)?
+}
+
+test "setup preserves a byte series and links back from an unpacked directory with spaces" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-setup-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qmkdir(root, ".pc")?
+        qmkdir(root, "patches")?
+        qput(root, b"fixture/a [42]/f\xfd", b"\x80\n")?
+        setup_test_tar(root, "bundle [a].tgz", "a [42]")?
+        let list = b"# Source: bundle [a].tgz\n# Patchdir: a [42]\n\none -p0\nrevert -p1 -R\nlast\xff"
+        qput(root, "list", list)?
+        provide { std.sys.Stdio.Capture } {
+            assert q_setup(root, Q {}, "setup", [b"list"])? == 0
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stdout_bytes(), "Unpacking archive bundle [a].tgz\n")
+            assert std.sys.Stdio.CaptureControl.stderr_bytes().is_empty()
+            assert q_setup(root, Q {}, "setup", [b"-vdout", b"--", b"list"])? == 0
+        }
+        assert read_image(root, "list", false)?.data == list
+        assert read_image(root, b"a [42]/f\xfd", false)?.data == b"\x80\n"
+        assert read_image(root, "a [42]/patches", false)?.data == b".."
+        assert read_image(root, "a [42]/series", false)?.data == b"../list"
+        assert read_image(root, "a [42]/.pc/.version", false)?.data == b"2\n"
+        assert read_image(root, "a [42]/.pc/.quilt_series", false)?.data == b"series\n"
+        assert read_image(root, "out/a [42]/patches", false)?.data == b"../.."
+        assert read_image(root, "out/a [42]/series", false)?.data == b"../../list"
+    }
+}
+
+test "setup scopes relative source and destination options to the invoking subdirectory" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-setup-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "fixture/lib/sample", "ok\n")?
+        setup_test_tar(root, "input.tgz", "lib")?
+        qput(root, "recipes/list", "# Source: input.tgz\n# Patchdir: lib\nfix\n")?
+        let q = Q { subdir: b"recipes/", patches: b"ignore-me" }
+        provide { std.sys.Stdio.Capture } {
+            assert q_setup(root, q, "setup", [b"-d", b"../work", b"list"])? == 1
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stderr_bytes(), "File input.tgz not found\n")
+            assert !qexists(root, "work")
+        }
+        provide { std.sys.Stdio.Capture } {
+            assert q_setup(root, q, "setup", [b"--sourcedir", b"..", b"-d", b"../work", b"list"])? == 0
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stdout_bytes(), "Unpacking archive ../input.tgz\n")
+        }
+        assert read_image(root, "work/lib/patches", false)?.data == b"../.."
+        assert read_image(root, "work/lib/series", false)?.data == b"../../recipes/list"
+        qput(root, "fix", "--- a/sample\n+++ b/sample\n@@ -1 +1 @@\n-ok\n+fixed\n")?
+        let tree = root.open_dir_at_bytes("work/lib")?
+        defer std.os.DirFd.close_quiet(move tree)
+        let stack = Q {}
+        provide { std.sys.Stdio.Capture } {
+            qload(tree, mut stack, "push")?
+            assert q_push(tree, stack, "push", [])? == 0
+            assert read_image(tree, "sample", false)?.data == b"fixed\n"
+            qload(tree, mut stack, "pop")?
+            assert q_pop(tree, stack, "pop", [])? == 0
+            assert read_image(tree, "sample", false)?.data == b"ok\n"
+        }
+    }
+}
+
+test "setup refuses existing work trees and selects both alternative names for archived patches" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-setup-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "fixture/src/patches/notes", "keep")?
+        setup_test_tar(root, "upstream.gz", "src")?
+        qput(root, "recipe", "# Source: upstream.gz\n# Patchdir: src\nedit\n")?
+        qmkdir(root, "src")?
+        provide { std.sys.Stdio.Capture } {
+            assert q_setup(root, Q {}, "setup", [b"recipe"])? == 1
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stderr_bytes(), "Directory src exists\n")
+            assert std.sys.Stdio.CaptureControl.stdout_bytes().is_empty()
+        }
+        root.unlink_at_bytes("src", std.os.AT_REMOVEDIR)?
+        provide { std.sys.Stdio.Capture } {
+            assert q_setup(root, Q {}, "setup", [b"recipe"])? == 0
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stderr_bytes(),
+                "Directory src/patches exists\nTrying alternative patches and series names...\n")
+        }
+        assert read_image(root, "src/patches/notes", false)?.data == b"keep"
+        assert read_image(root, "src/quilt_patches", false)?.data == b".."
+        assert read_image(root, "src/quilt_series", false)?.data == b"../recipe"
+        assert read_image(root, "src/.pc/.quilt_patches", false)?.data == b"quilt_patches\n"
+        assert read_image(root, "src/.pc/.quilt_series", false)?.data == b"quilt_series\n"
+    }
+}
+
+test "setup rejects path escapes in each series directive and in a symlink destination" {
+    assert (try setup_series("# Source: ../bad.tar")).is_err()
+    assert (try setup_series("# Patchdir: /tmp/out\nx")).is_err()
+    assert (try setup_series("# Sourcedir: ./../../out\n# Source: in")).is_err()
+    assert (try setup_series("a/../b")).is_err()
+    assert (try setup_options([b"-d"])).is_err()
+    assert (try setup_options([b"foo", b"bar"])).is_err()
+    assert (try setup_options([b"--fuzz=abc", b"list"])).is_err()
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-setup-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "recipe", "# Patchdir: sub\nfix\n")?
+        qmkdir(root, "untouched")?
+        save(root, "dest", Image { exists: true, mode: 0o120000, data: b"untouched" }, true, 4096, 0)?
+        provide { std.sys.Stdio.Capture } {
+            let bad: Option<u8> = try q_setup(root, Q {}, "setup", [b"-d", b"dest", b"recipe"])
+            assert bad.is_none()
+        }
+        assert !qexists(root, "untouched/sub")
+    }
+}
+
+test "setup interprets RPM prep as data and records patch order, strip, and reverse" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-setup-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "fixture/spark-7/Makefile", "base")?
+        setup_test_tar(root, "inputs/spark-7.tgz", "spark-7")?
+        qput(root, "demo.spec", """
+            %global flavor @BUILD_FLAVOR@
+            Name: spark%{flavor}
+            Version: 7
+            Source0: https://example.invalid/%{name}-%{version}.tgz
+            Patch1: change.patch
+            Patch42: reverse.diff.gz
+            %prep
+            %setup -q
+            %if 0
+            unsupported command
+            %else
+            %patch -P 42 -R -p 2 -F %{_default_patch_fuzz}
+            %endif
+            %patch1 -p1
+            %build
+            unsupported command
+        """)?
+        provide { std.sys.Stdio.Capture } {
+            assert q_setup(root, Q {}, "setup", [b"--slow", b"--sourcedir=inputs", b"--spec-filter", b"obs",
+                b"--fuzz=3", b"demo.spec", b"-d", b"work"])? == 0
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stdout_bytes(), "Unpacking archive inputs/spark-7.tgz\n")
+            assert std.sys.Stdio.CaptureControl.stderr_bytes().is_empty()
+        }
+        assert read_image(root, "work/spark-7/Makefile", false)?.data == b"base"
+        assert read_image(root, "work/spark-7/patches", false)?.data == b"../../inputs"
+        let result = read_image(root, "work/spark-7/series", false)?
+        assert (result.mode & 0o170000) == 0o100000
+        assert result.data.view_of().ends_with("# Source: spark-7.tgz\n# Patchdir: spark-7\n#\nreverse.diff.gz -p2 -R\nchange.patch\n")
+    }
+}
+
+test "setup handles autosetup extraction, deferred autopatch ranges, and fast mode" {
+    let opt = setup_options([b"-v", b"--slow", b"--fast", b"--fuzz", b"1", b"pkg.spec"])?
+    assert opt.verbose && !opt.slow && opt.fuzz == b"1"
+    let plan = setup_recipe("""
+        Name: pkg
+        Version: 2
+        Source: upstream.tar.xz
+        Source5: docs.tar
+        Patch0: outside.patch
+        Patch3: three.patch
+        Patch2: two.patch
+        %prep
+        %autosetup -qcN -n work -a5
+        %autopatch -m 2 -M3 -p1
+    """, opt, true)?
+    assert plan.archives.len() == 2 && plan.areas.len() == 1
+    assert plan.archives[0].name == b"upstream.tar.xz" && plan.archives[1].name == b"docs.tar"
+    assert plan.archives[0].dir == b"work" && plan.archives[1].dir == b"work"
+    assert plan.areas[0].lines.view_of().ends_with("quilt\n# Patchdir: work\n#\nthree.patch\ntwo.patch\n")
+    let auto = setup_recipe("Source1: a.zip\nPatch: e\n%prep\n%autosetup -T -b1 -n pkg -p0", opt, true)?
+    assert auto.archives.len() == 1 && auto.archives[0].name == b"a.zip"
+    assert auto.areas[0].lines.view_of().ends_with("e -p0\n")
+}
+
+test "setup recognizes static extraction and patch redirections without launching a script" {
+    let plan = setup_recipe("""
+        #!/bin/sh
+        set -e
+        mkdir -p target
+        tar -xzf 'a release.tgz' -C target
+        cd target
+        patch -R -p0 < one.diff
+        zcat two.diff.gz | patch -p1
+    """, SetupOptions {}, false)?
+    assert plan.archives.len() == 1 && plan.archives[0].dir == b"target"
+    assert plan.directories.len() == 1 && plan.directories[0] == b"target"
+    assert plan.archives[0].name == b"a release.tgz"
+    assert plan.areas.len() == 1 && plan.areas[0].lines.view_of().ends_with("one.diff -p0 -R\ntwo.diff.gz\n")
+    let rpm = setup_recipe("Source0: pack\nPatch3: fix\n%prep\ntar xf %{SOURCE0}\ncd tree\npatch -p2 -i %{P:3}", SetupOptions {}, true)?
+    assert rpm.areas[0].dir == b"tree" && rpm.areas[0].lines.view_of().ends_with("fix -p2\n")
+}
+
+test "setup rejects executable macros, unsafe recipes and unsupported operations before extracting" {
+    let opt = SetupOptions {}
+    assert (try setup_recipe("Source: %(touch bad)\n%prep\n%setup", opt, true)).is_err()
+    assert (try setup_recipe("Patch: a\n%prep\n%patch -d ../outside", opt, true)).is_err()
+    assert (try setup_recipe("Source: a\n%prep\n%setup -n /absolute", opt, true)).is_err()
+    assert (try setup_recipe("Source: a\n%prep\n%setup -n safe\nrm -rf x", opt, true)).is_err()
+    assert (try setup_recipe("%global v %{v}\nSource: %{v}\n%prep", opt, true)).is_err()
+    assert (try setup_recipe("tar xf file; echo surprise", opt, false)).is_err()
+    assert (try setup_recipe("cd ..\npatch -p1 < fix", opt, false)).is_err()
+    assert (try setup_recipe("patch -i", opt, false)).is_err()
+}
+
+test "setup never publishes escaping links or overwrites top-level archive destinations" {
+    setup_check_link("lib/sub", "../../header")?
+    assert (try setup_check_link("lib", "another-link/../sentinel")).is_err()
+    assert (try setup_check_link("lib", "/absolute")).is_err()
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-setup-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        save(root, "fixture/pkg/redirect", Image { exists: true, mode: 0o120000, data: b"../../sentinel" }, true, 4096, 0)?
+        qput(root, "sentinel", "untouched")?
+        setup_test_tar(root, "links.tgz", "pkg")?
+        qput(root, "links", "# Source: links.tgz\n# Patchdir: pkg\nx\n")?
+        qput(root, "fixture/sentinel", "overwrite")?
+        setup_test_tar(root, "flat.tgz", "sentinel")?
+        qput(root, "flat", "# Source: flat.tgz\n")?
+        provide { std.sys.Stdio.Capture } {
+            let bad: Option<u8> = try q_setup(root, Q {}, "setup", [b"links"])
+            assert bad.is_none()
+            let collision: Option<u8> = try q_setup(root, Q {}, "setup", [b"flat"])
+            assert collision.is_none()
+        }
+        assert !qexists(root, "pkg")
+        assert read_image(root, "sentinel", false)?.data == b"untouched"
+        let scan = std.os.DirCursor.new()
+        let buf = std.bytes.Bytes.new()
+        while scan.next(root, mut buf, 4096)? is .Some(ent) {
+            assert !buf.view_range(ent.name_off, ent.name_off + ent.name_len).starts_with(".bquilt-setup.")
+        }
+    }
+}
+
+test "setup does not extract a second archive through a symlink from the first" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-setup-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qmkdir(root, "fixture/src/real")?
+        save(root, "fixture/src/path", Image { exists: true, mode: 0o120000, data: b"real" }, true, 4096, 0)?
+        setup_test_tar(root, "first.tgz", "src")?
+        qunlink(root, "fixture/src/path")?
+        qput(root, "fixture/src/path/new", "unexpected")?
+        setup_test_tar(root, "second.tgz", "src/path/new")?
+        qput(root, "list", "# Source: first.tgz\n# Source: second.tgz\n# Patchdir: src\nedit\n")?
+        provide { std.sys.Stdio.Capture } {
+            let status = q_setup(root, Q {}, "setup", [b"list"]) ?? 1
+            assert status == 1
+        }
+        assert !qexists(root, "src")
+    }
+}
+
+test "setup uses the configured names below a series sourcedir" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-setup-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "fixture/file", "raw")?
+        setup_test_tar(root, "pool/blob", "file")?
+        qput(root, "list", "# Sourcedir: ./tree\n# Source: blob\n# Patchdir: tree\nedit -p1\n")?
+        let q = Q { pc: b"state", patches: b"diffs", series_name: b"order" }
+        provide { std.sys.Stdio.Capture } {
+            assert q_setup(root, q, "setup", [b"--sourcedir=pool", b"list"])? == 0
+        }
+        assert read_image(root, "tree/file", false)?.data == b"raw"
+        assert read_image(root, "tree/diffs", false)?.data == b"../pool"
+        assert read_image(root, "tree/order", false)?.data == b"../list"
+        assert read_image(root, "tree/state/.quilt_series", false)?.data == b"order\n"
+    }
+}

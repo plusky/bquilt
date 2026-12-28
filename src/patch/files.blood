@@ -1,0 +1,242 @@
+namespace bquilt
+
+// Blood 0.0.25's symlink and exchange helpers accept only UTF-8.
+priv shareable extern service Posix {
+    fn readlink(dir: i32, @ptr name: [u8], mut dst: [u8]) -> i64 fails { std.os.Errno } = "readlinkat"
+    fn symlink(@ptr target: [u8], dir: i32, @ptr name: [u8]) -> i32 fails { std.os.Errno } = "symlinkat"
+    fn tty(fd: i32) -> i32 = "isatty"
+    fn enter(fd: i32) -> i32 fails { std.os.Errno } = "fchdir"
+    fn setenv(@ptr key: [u8], @ptr value: [u8], replace: i32) -> i32 fails { std.os.Errno } = "setenv"
+    fn unsetenv(@ptr key: [u8]) -> i32 fails { std.os.Errno } = "unsetenv"
+    fn exchange(a: i32, @ptr from_name: [u8], b: i32, @ptr to_name: [u8], flags: u32) -> i32
+        fails { std.os.Errno } = "renameat2"
+}
+
+priv struct Image {
+    exists: bool = false,
+    mode: u32 = 0,
+    data: Vec<u8> = [],
+}
+
+priv fn safe_path(path: [u8]) -> bool {
+    if path.len() == 0 || path[0] == '/' || path[path.len() - 1] == '/' { return false }
+    if path.find_byte(0, path.len(), 0) != path.len() { return false }
+    let at: u64 = 0
+    while at < path.len() {
+        let end = path.find_byte(at, path.len(), '/')
+        if at == end || std.bytes.eq(path[at..end], "..") || std.bytes.eq(path[at..end], ".") {
+            return false
+        }
+        at = end + 1
+    }
+    true
+}
+
+priv fn join_path(a: [u8], b: [u8]) -> Vec<u8> {
+    let path = bytes(a)
+    if !a.ends_with("/") { path.push('/') }
+    path.push_bytes(b)
+    path
+}
+
+priv fn leaf_start(path: [u8]) -> u64 {
+    let i = path.len()
+    while i != 0 && path[i - 1] != '/' { i -= 1 }
+    i
+}
+
+priv fn descend(move dir: std.os.DirFd, component: [u8], create: bool) -> std.os.DirFd
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    defer std.os.DirFd.close_quiet(move dir)
+    dir.open_dir_at_nofollow_bytes(component) catch {
+        std.os.Errno { code } if create && code == std.os.ENOENT => {
+            dir.mkdir_at_bytes(component, 0o777) catch {
+                std.os.Errno { code } if code == std.os.EEXIST => {
+                    return dir.open_dir_at_nofollow_bytes(component)?
+                },
+                _ => ?,
+            }
+            dir.open_dir_at_nofollow_bytes(component)?
+        },
+        _ => ?,
+    }
+}
+
+priv fn parent_dir(root: std.os.DirFd, path: [u8], create: bool) -> std.os.DirFd
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    if !safe_path(path) { fail std.os.Errno { code: std.os.EINVAL } }
+    let first = path.find_byte(0, path.len(), '/')
+    if first == path.len() { return root.open_dir_at_bytes(".")? }
+    let dir = if create { descend(root.open_dir_at_bytes(".")?, path[..first], true)? }
+        else { root.open_dir_at_nofollow_bytes(path[..first])? }
+    let pos = first + 1
+    while pos < path.len() {
+        let end = path.find_byte(pos, path.len(), '/')
+        if end == path.len() { break }
+        dir = descend(move dir, path[pos..end], create)?
+        pos = end + 1
+    }
+    move dir
+}
+
+priv fn read_data(fd: std.os.Fd, mmap: bool) -> Vec<u8>
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let st = fd.fstat()?
+    if (std.sys.stat_mode(st) & 0o170000) != 0o100000 { fail std.os.Errno { code: std.os.EINVAL } }
+    let len = std.sys.stat_size(st).to_u64()
+    if mmap {
+        if len == 0 { return [] }
+        let mapped = std.os.mmap_ro_fd(fd.borrow(), len)?
+        defer std.ReadMap.close(move mapped)?
+        return bytes(mapped.view_of())
+    }
+    let data: Vec<u8> = Vec.with_capacity(std.num.min(len, 16777216) + 1)
+    while data.read_from_fd(fd, 1)? != 0 {}
+    data
+}
+
+priv fn read_image(root: std.os.DirFd, path: [u8], mmap: bool) -> Image
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    if path.find_byte(0, path.len(), '/') == path.len() && safe_path(path) {
+        return read_leaf(root, path, mmap)?
+    }
+    let dir = parent_dir(root, path, false)?
+    defer std.os.DirFd.close_quiet(move dir)
+    read_leaf(dir, path[leaf_start(path)..], mmap)?
+}
+
+priv fn read_leaf(dir: std.os.DirFd, name: [u8], mmap: bool) -> Image
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    let stat = dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)?
+    let m = std.sys.stat_mode(stat).to_u32()
+    if (m & 0o170000) == 0o120000 {
+        let c_name = bytes(name)
+        c_name.push(0)
+        let target = std.bytes.Bytes.zeroed(4096)
+        let n = Posix.readlink(dir.raw_fd(), c_name, mut target.slice_mut(0, 4096))?.to_u64()
+        if n == 4096 { fail std.os.Errno { code: std.os.EINVAL } }
+        return Image { exists: true, mode: m, data: bytes(target.view_range(0, n)) }
+    }
+    if (m & 0o170000) != 0o100000 { fail std.os.Errno { code: std.os.EINVAL } }
+    let fd = dir.open_at_bytes(name, std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow(), 0)?
+    defer std.os.close_quiet(move fd)
+    Image { exists: true, mode: m, data: read_data(fd, mmap)? }
+}
+
+priv fn load(root: std.os.DirFd, path: [u8], mmap: bool) -> Image
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    read_image(root, path, mmap) catch {
+        std.os.Errno { code } if code == std.os.ENOENT => Image {},
+        _ => ?,
+    }
+}
+
+priv fn write_regular(move fd: std.os.Fd, file: Image, buffer_size: u64)
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    defer std.os.close(move fd)?
+    let pos: u64 = 0
+    while pos < file.data.len() {
+        let end = pos + std.num.min(file.data.len() - pos, buffer_size)
+        std.os.write_all(fd, file.data[pos..end])?
+        pos = end
+    }
+    if file.mode != 0 { std.os.fchmod(fd.borrow().raw_fd(), file.mode & 0o777)? }
+}
+
+priv fn discard_temp(dir: std.os.DirFd, name: [u8]) needs { std.os.Libc } {
+    dir.unlink_at_bytes(name, 0) catch { std.os.Errno { .. } => { return } }
+}
+
+priv fn on_btrfs(dir: std.os.DirFd) -> bool needs { std.os.Libc } {
+    (dir.linux_fs_magic() ?? 0) == 0x9123683e
+}
+
+// On Btrfs, renaming over a nonempty file starts writeback under the directory lock.
+priv fn exchange_regular(dir: std.os.DirFd, tmp: [u8], name: [u8]) -> bool
+    needs { std.os.Libc, Posix }
+{
+    if !(std.os.target() is .Linux) || !on_btrfs(dir) { return false }
+    let st = dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW) ?? { return false }
+    if (std.sys.stat_mode(st) & 0o170000) != 0o100000 || std.sys.stat_size(st) == 0 { return false }
+    let src = bytes(tmp)
+    let dst = bytes(name)
+    src.push(0)
+    dst.push(0)
+    (try Posix.exchange(dir.raw_fd(), src, dir.raw_fd(), dst, std.os.RENAME_EXCHANGE)).is_ok()
+}
+
+priv fn replace_file(dir: std.os.DirFd, name: [u8], file: Image, buffer_size: u64, slot: u64)
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    let link = (file.mode & 0o170000) == 0o120000
+    for i in 0..128u64 {
+        let tmp = bytes(".bquilt.${std.os.current_pid()}.$slot.$i")
+        if std.bytes.eq(tmp, name) { continue }
+        if link {
+            if file.data.is_empty() || file.data.contains(0) { fail std.os.Errno { code: std.os.EINVAL } }
+            let target = file.data.clone()
+            target.push(0)
+            let c_name = tmp.clone()
+            c_name.push(0)
+            let _ = Posix.symlink(target, dir.raw_fd(), c_name) catch {
+                std.os.Errno { code } if code == std.os.EEXIST => { continue },
+                _ => ?,
+            }
+        } else {
+            let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC
+            let fd = dir.open_at_bytes(tmp, flags, 0o666) catch {
+                std.os.Errno { code } if code == std.os.EEXIST => { continue },
+                _ => ?,
+            }
+            errdefer discard_temp(dir, tmp)
+            write_regular(move fd, file, buffer_size)?
+        }
+        if !link && exchange_regular(dir, tmp, name) {
+            // After the exchange, tmp holds the original. Restore it if cleanup fails.
+            errdefer { dir.rename_at_bytes(tmp, dir, name) ?? {} }
+            dir.unlink_at_bytes(tmp, 0)?
+        } else {
+            errdefer discard_temp(dir, tmp)
+            dir.rename_at_bytes(tmp, dir, name)?
+        }
+        return
+    }
+    fail std.os.Errno { code: std.os.EEXIST }
+}
+
+priv fn save(root: std.os.DirFd, path: [u8], file: Image, create_dirs: bool, buffer_size: u64, slot: u64)
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    let dir = parent_dir(root, path, create_dirs)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let name = path[leaf_start(path)..]
+    if file.exists {
+        replace_file(dir, name, file, buffer_size, slot)?
+    } else {
+        dir.unlink_at_bytes(name, 0)?
+    }
+}
+
+priv fn clean_dirs(root: std.os.DirFd, path: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    let pos = leaf_start(path)
+    while pos != 0 {
+        let parent = path[..pos - 1]
+        pos = leaf_start(parent)
+        let dir = parent_dir(root, parent, false) catch {
+            std.os.Errno { code } if code == std.os.ENOENT => { return },
+            _ => ?,
+        }
+        defer std.os.DirFd.close_quiet(move dir)
+        dir.unlink_at_bytes(parent[pos..], std.os.AT_REMOVEDIR) catch {
+            std.os.Errno { code } if code == std.os.ENOTEMPTY || code == std.os.ENOENT => { return },
+            _ => ?,
+        }
+    }
+}

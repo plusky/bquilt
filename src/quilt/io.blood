@@ -1,0 +1,281 @@
+namespace bquilt
+
+priv fn qio_command(argv: [Vec<u8>]) -> std.sys.RawCommand fails { std.sys.IoError } {
+    if argv.len() == 0 || argv[0].is_empty() { fail std.sys.io(.Invalid, "") }
+    let words: Vec<std.bytes.Bytes> = Vec.with_capacity(argv.len())
+    for arg in argv {
+        if arg.contains(0) { fail std.sys.io(.Invalid, "") }
+        words.push(std.bytes.Bytes.from_vec(arg.clone()))
+    }
+    std.sys.RawCommand.new(move words)
+}
+
+priv fn qio_code(status: std.sys.Exit) -> u8 {
+    match status {
+        .Code { code } => code,
+        .Signal { number } => 128 + number,
+        .Unknown => 1,
+    }
+}
+
+priv fn qspawn(argv: [Vec<u8>]) -> u8
+    needs { std.sys.Process } fails { std.sys.IoError }
+{
+    let options = std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    }
+    qio_code(std.sys.run_raw_inherit(qio_command(argv)?, options)?)
+}
+
+// RawCommand with piped stdin forbids Capture. O_TMPFILE keeps both streams anonymous.
+priv fn qio_capture() -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let flags = 0x400000 | std.os.o_directory() | std.os.O_RDWR | std.os.O_EXCL
+    let fd = std.os.open("/tmp", flags, 0o600) ?? std.os.open("/dev/shm", flags, 0o600)?
+    if fd.borrow().raw_fd() >= 3 { return move fd }
+    defer std.os.close_quiet(move fd)
+    qio_capture()?
+}
+
+priv fn qexec(argv: [Vec<u8>], input: [u8]) -> QResult
+    needs { std.os.Libc, std.sys.Process } fails { std.sys.IoError }
+{
+    let cmd = qio_command(argv)?
+    try {
+        let out = qio_capture()?
+        defer std.os.close_quiet(move out)
+        let err = qio_capture()?
+        defer std.os.close_quiet(move err)
+        let options = std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .File { path: "/proc/self/fd/${out.borrow().raw_fd()}" },
+            stderr: .File { path: "/proc/self/fd/${err.borrow().raw_fd()}" },
+            own_group: true, reset_sigpipe: true,
+        }
+        let child = std.sys.spawn_stdin_raw(cmd, options)?
+        child.write_all(input) catch {
+            std.sys.IoError { kind: .BrokenPipe, .. } => child.close_stdin(),
+            e => { std.sys.PipeChild.abort(move child); fail e },
+        }
+        let status = std.sys.PipeChild.close_exit(move child)?
+        QResult { code: qio_code(status), out: read_data(out, false)?, err: read_data(err, false)? }
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, ""),
+        _ => ?,
+    }
+}
+
+priv fn qio_tool(path: [u8]) -> str {
+    if path.ends_with(".gz") || path.ends_with(".tgz") { return "gzip" }
+    if path.ends_with(".bz2") { return "bzip2" }
+    if path.ends_with(".xz") { return "xz" }
+    if path.ends_with(".lzma") { return "lzma" }
+    if path.ends_with(".lz") { return "lzip" }
+    if path.ends_with(".zst") { return "zstd" }
+    ""
+}
+
+priv fn qio_lzip(data: [u8], decode: bool) -> QResult
+    needs { std.os.Libc, std.sys.Process } fails { std.sys.IoError }
+{
+    if decode { return qexec([b"xz", b"--format=lzip", b"-cd"], data)? }
+    // xz only decodes lzip. Wrap a raw LZMA1 stream in a v1 member with a 2^23 dictionary.
+    let result = qexec([b"xz", b"--format=raw", b"--lzma1=dict=8MiB,lc=3,lp=0,pb=2", b"-c"], data)?
+    if result.code != 0 || result.out.is_empty() { return result }
+    let member = std.bytes.Bytes.with_capacity(result.out.len() + 26)
+    member.push_bytes(b"LZIP\x01\x17")
+    member.push_bytes(result.out)
+    member.push_u32_le(std.hash.crc32(data))
+    member.push_u64_le(data.len())
+    member.push_u64_le(result.out.len() + 26)
+    QResult { out: std.bytes.Bytes.into_vec(move member) }
+}
+
+priv fn qio_filter(tool: str, path: [u8], data: [u8], decode: bool) -> Vec<u8>
+    needs { std.os.Libc, std.sys.Process } fails { Problem, std.sys.IoError }
+{
+    let args = [bytes(tool), if decode { b"-cd" } else { b"-c" }]
+    let result = qexec(args, data) catch {
+        std.sys.IoError { kind: .NotFound, .. } if tool == "lzip" => qio_lzip(data, decode)?,
+        _ => ?,
+    }
+    if result.code != 0 || (!decode && result.out.is_empty()) {
+        fail Problem { message: "$tool failed", path: bytes(path) }
+    }
+    move result.out
+}
+
+@derive(Copy)
+priv enum QioOp { Read, Write, Backup }
+
+priv struct QioTarget {
+    path: Vec<u8>,
+    mode: u32 = 0,
+}
+
+priv fn qio_relative(root: std.os.DirFd, path: [u8], link: [u8]) -> Vec<u8>
+    needs { std.os.Libc } fails { Problem, std.os.Errno }
+{
+    if link.len() == 0 || link[0] == '/' || link.ends_with("/") || path.starts_with(".pc/") {
+        fail Problem { message: "Unsafe patch link", path: bytes(path) }
+    }
+    let dest = bytes(path[..leaf_start(path)])
+    let unchecked = false
+    let start: u64 = 0
+    while start < link.len() {
+        let end = link.find_byte(start, link.len(), '/')
+        let part = link[start..end]
+        start = end + 1
+        if part.len() == 0 || std.bytes.eq(part, ".") { continue }
+        if std.bytes.eq(part, "..") {
+            if dest.is_empty() { fail Problem { message: "Unsafe patch link", path: bytes(path) } }
+            // A directory cancelled by ".." must itself exist and cannot be a symlink.
+            if unchecked {
+                let dir = parent_dir(root, qcat(dest, "x", ""), false)?
+                std.os.DirFd.close_quiet(move dir)
+                unchecked = false
+            }
+            let cut = leaf_start(dest[..dest.len() - 1])
+            dest.truncate(cut)
+        } else {
+            if dest.is_empty() && std.bytes.eq(part, ".pc") {
+                fail Problem { message: "Unsafe patch link", path: bytes(path) }
+            }
+            dest.push_bytes(part)
+            if end != link.len() { dest.push('/') }
+            unchecked = true
+        }
+    }
+    dest
+}
+
+priv fn qio_resolve(root: std.os.DirFd, path: [u8], op: QioOp) -> QioTarget
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
+    let current = bytes(path)
+    let hops: u64 = 0
+    loop {
+        let dir = parent_dir(root, current, false) catch {
+            std.os.Errno { code } if hops == 0 && code == std.os.ENOENT => {
+                return QioTarget { path: move current }
+            },
+            _ => ?,
+        }
+        defer std.os.DirFd.close_quiet(move dir)
+        let name = current[leaf_start(current)..]
+        let st = dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW) catch {
+            std.os.Errno { code } if hops == 0 && code == std.os.ENOENT => {
+                return QioTarget { path: move current }
+            },
+            _ => ?,
+        }
+        let mode = std.sys.stat_mode(st).to_u32()
+        if (mode & 0o170000) == 0o100000 {
+            if hops != 0 && (op is .Write) && ((mode & 0o222) == 0 || !dir.access_bytes(name, 2)) {
+                return QioTarget { path: bytes(path) }
+            }
+            return QioTarget { path: move current, mode }
+        }
+        if (mode & 0o170000) != 0o120000 || hops == 40 {
+            fail Problem { message: "Expected a regular patch file", path: bytes(path) }
+        }
+        let link = read_leaf(dir, name, false)?
+        if (link.mode & 0o170000) != 0o120000 {
+            fail Problem { message: "Patch link changed", path: bytes(path) }
+        }
+        current = qio_relative(root, current, link.data)?
+        if (op is .Backup) && std.bytes.eq(current, qcat(path, "~", "")) {
+            fail Problem { message: "Patch link points to its backup", path: bytes(path) }
+        }
+        hops += 1
+    }
+}
+
+// Setup links the unpacked tree to its sources. Only reads use the relocatable source directory.
+priv fn qsource_parent(root: std.os.DirFd, link: [u8], target: [u8]) -> std.os.DirFd
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let dir = parent_dir(root, link, false)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let start: u64 = 0
+    while target[start..].starts_with("../") || target[start..].starts_with("./") {
+        start = target.find_byte(start, target.len(), '/') + 1
+    }
+    let base = if start == 0 { dir.open_dir_at_bytes(".")? } else { dir.open_dir_at_bytes(target[..start])? }
+    defer std.os.DirFd.close_quiet(move base)
+    parent_dir(base, target[start..], false)?
+}
+
+priv fn qread_patch(root: std.os.DirFd, q: Q, path: [u8]) -> Vec<u8>
+    needs { std.os.Libc, Posix, std.sys.Process } fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    if q.linked_patches.is_empty() { return qread(root, path)? }
+    if !path.starts_with(qcat(q.patches, "/", "")) { fail Problem { message: "Invalid patch path", path: bytes(path) } }
+    let dir = qsource_parent(root, q.patches, join_path(q.linked_patches, "x"))?
+    defer std.os.DirFd.close_quiet(move dir)
+    qread(dir, path[q.patches.len() + 1..])?
+}
+
+priv fn qread(root: std.os.DirFd, path: [u8]) -> Vec<u8>
+    needs { std.os.Libc, Posix, std.sys.Process } fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let target = qio_resolve(root, path, .Read)?
+    if target.mode == 0 { return [] }
+    let image = read_image(root, target.path, false)?
+    if (image.mode & 0o170000) != 0o100000 {
+        fail Problem { message: "Expected a regular patch file", path: bytes(path) }
+    }
+    let tool = qio_tool(path)
+    if tool.is_empty() { return move image.data }
+    qio_filter(tool, path, image.data, true)?
+}
+
+priv fn qwrite(root: std.os.DirFd, path: [u8], data: [u8])
+    needs { std.os.Libc, Posix, std.sys.Process } fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let target = qio_resolve(root, path, .Write)?
+    let tool = qio_tool(path)
+    let contents = if tool.is_empty() { bytes(data) } else { qio_filter(tool, path, data, false)? }
+    let image = Image { exists: true, mode: target.mode, data: move contents }
+    save(root, target.path, image, target.mode == 0, 65536, 0)?
+}
+
+priv fn qio_backup(root: std.os.DirFd, path: [u8])
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
+    let target = qio_resolve(root, path, .Backup)?
+    if target.mode == 0 { return }
+    let src = parent_dir(root, target.path, false)?
+    defer std.os.DirFd.close_quiet(move src)
+    let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let input = src.open_at_bytes(target.path[leaf_start(target.path)..], flags, 0)?
+    defer std.os.close_quiet(move input)
+    let st = input.fstat()?
+    if (std.sys.stat_mode(st) & 0o170000) != 0o100000 {
+        fail Problem { message: "Expected a regular patch file", path: bytes(path) }
+    }
+    let dir = parent_dir(root, path, false)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let name = qcat(path[leaf_start(path)..], "~", "")
+    for i in 0..128u64 {
+        let tmp = bytes(".bquilt.backup.${std.os.current_pid()}.$i")
+        let create = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC
+        let fd = dir.open_at_bytes(tmp, create, 0o600) catch {
+            std.os.Errno { code } if code == std.os.EEXIST => { continue },
+            _ => ?,
+        }
+        errdefer discard_temp(dir, tmp)
+        {
+            defer std.os.close(move fd)?
+            if std.os.copy_file_range_all(input, fd)? is .None {
+                std.os.write_all(fd, read_data(input, false)?)?
+            }
+            std.os.fchmod(fd.borrow().raw_fd(), std.sys.stat_mode(st).to_u32() & 0o777)?
+            std.os.futimens(fd.borrow().raw_fd(), std.os.FileTimes {
+                access: std.sys.stat_atime(st), modified: std.sys.stat_mtime(st),
+            })?
+        }
+        dir.rename_at_bytes(tmp, dir, name)?
+        return
+    }
+    fail std.os.Errno { code: std.os.EEXIST }
+}

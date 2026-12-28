@@ -1,0 +1,155 @@
+namespace bquilt
+
+priv fn qcwd() -> Vec<u8> needs { Posix } fails { std.os.Errno } {
+    let buf = std.bytes.Bytes.zeroed(65536)
+    let n = Posix.readlink(std.os.AT_FDCWD, b"/proc/self/cwd\x00", mut buf.slice_mut(0, 65536))?.to_u64()
+    if n == 65536 { fail std.os.Errno { code: std.os.EINVAL } }
+    bytes(buf.view_range(0, n))
+}
+
+priv fn qroot(mut q: Q) -> std.os.DirFd
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    let here = std.os.DirFd.open_dir_bytes(".")?
+    if qdir(here, q.pc) || qdir(here, q.patches) { return move here }
+    let cwd = qcwd() catch {
+        std.os.Errno { .. } => { return move here },
+    }
+    let pos = cwd.len()
+    let down: Vec<u8> = []
+    while pos > 1 {
+        pos = leaf_start(cwd[..pos]) - 1
+        down.push_str("../")
+        if qdir(here, qcat(down, q.pc, "")) || qdir(here, qcat(down, q.patches, "")) {
+            defer std.os.DirFd.close_quiet(move here)
+            let root = here.open_dir_at_bytes(down)?
+            errdefer std.os.DirFd.close_quiet(move root)
+            let _ = Posix.enter(root.raw_fd())?
+            q.down = move down
+            q.subdir = qcat(cwd[pos + 1..], "/", "")
+            return move root
+        }
+    }
+    move here
+}
+
+priv fn qsetting(root: std.os.DirFd, path: [u8]) -> Vec<u8>
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
+    let value = load(root, path, false)?
+    if !value.exists { return [] }
+    if (value.mode & 0o170000) != 0o100000 { fail Problem { message: "Invalid metadata", path: bytes(path) } }
+    let n = value.data.len()
+    while n > 0 && value.data[n - 1] == '\n' { n -= 1 }
+    value.data.truncate(n)
+    move value.data
+}
+
+priv fn qnames(raw: [u8], mut positions: Vec<u64>) -> Vec<Vec<u8>> fails { Problem } {
+    let names: Vec<Vec<u8>> = []
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let start = pos
+        pos = line_end(raw, start)
+        let p: u64 = 0
+        let name = next_word(raw[start..pos], mut p)
+        if name.len() == 0 || name[0] == '#' { continue }
+        if !safe_path(name) || stack_reserved(name) {
+            fail Problem { message: "Invalid patch name", path: bytes(name) }
+        }
+        positions.push(start)
+        names.push(bytes(name))
+    }
+    names
+}
+
+priv fn qconfined(path: [u8]) -> Vec<u8>
+    needs { Posix } fails { Problem, std.os.Errno }
+{
+    let p: u64 = 0
+    if path.starts_with("/") {
+        let prefix = join_path(qcwd()?, "")
+        if !path.starts_with(prefix) { fail Problem { message: "Path outside working tree", path: bytes(path) } }
+        p = prefix.len()
+    }
+    while path[p..].starts_with("./") { p += 2 }
+    let end = path.len()
+    while end > p && path[end - 1] == '/' { end -= 1 }
+    if !safe_path(path[p..end]) { fail Problem { message: "Unsafe path", path: bytes(path) } }
+    bytes(path[p..end])
+}
+
+priv fn qprepare(mut q: Q) needs { std.sys.Env, Posix } fails { Problem, std.os.Errno } {
+    let pc = qenv("QUILT_PC")
+    let patches = qenv("QUILT_PATCHES")
+    let series_name = qenv("QUILT_SERIES")
+    if !pc.is_empty() { q.pc = qconfined(pc)? }
+    if !patches.is_empty() { q.patches = move patches }
+    if !series_name.is_empty() { q.series_name = move series_name }
+    q.prefix = !qenv("QUILT_PATCHES_PREFIX").is_empty()
+}
+
+priv fn qload(root: std.os.DirFd, mut q: Q, cmd: [u8])
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
+    if std.bytes.eq(cmd, "setup") { return }
+    let upgrade = std.bytes.eq(cmd, "upgrade")
+    if qexists(root, q.pc) {
+        if !qdir(root, q.pc) { fail Problem { message: "Invalid metadata directory", path: q.pc.clone() } }
+        let version = qsetting(root, join_path(q.pc, ".version"))?
+        if !upgrade && !std.bytes.eq(version, "2") {
+            let n = number(version) ?? 0
+            if n > 2 {
+                fail Problem { message: "The quilt meta-data in this tree has version $n, but this version of quilt can only handle meta-data formats up to and including version 2. Please pop all the patches using the version of quilt used to push them before downgrading." }
+            }
+            fail Problem { message: "The working tree was created by an older version of quilt. Please run 'quilt upgrade'." }
+        }
+        let patches = qsetting(root, join_path(q.pc, ".quilt_patches"))?
+        let list = qsetting(root, join_path(q.pc, ".quilt_series"))?
+        if !patches.is_empty() { q.patches = move patches }
+        if !list.is_empty() { q.series_name = move list }
+    }
+    if q.patches.view_of().starts_with("/") { q.absolute_patches = q.patches.clone() }
+    if q.patches == b"./" { q.patches = b"." }
+    if q.patches != b"." { q.patches = qconfined(q.patches)? }
+    let series_name = qconfined(q.series_name)?
+    let local = join_path(q.pc, series_name)
+    q.series = if q.series_name.view_of().starts_with("/") { move series_name }
+        else if qexists(root, local) { move local }
+        else if qexists(root, series_name) { move series_name }
+        else { qpatch(q, series_name) }
+    if stack_overlap(q.pc, q.patches) || (stack_contains(q.pc, q.series)
+        && (q.series == q.pc || stack_reserved(q.series[q.pc.len() + 1..]))) {
+        fail Problem { message: "Patch paths overlap quilt metadata" }
+    }
+    if qdir(root, q.series) { fail Problem { message: "", path: qcat(q.series, " is not a regular file", "") } }
+    if qexists(root, join_path(q.pc, ".quilt_patches")) && !qdir(root, q.patches) {
+        let source = load(root, q.patches, false)?
+        if (source.mode & 0o170000) == 0o120000 { q.linked_patches = move source.data }
+    }
+    let list = load(root, q.series, false)?
+    if (list.mode & 0o170000) == 0o120000 && !q.linked_patches.is_empty() {
+        let dir = qsource_parent(root, q.series, list.data)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let leaf = bytes(list.data[leaf_start(list.data)..])
+        list = read_image(dir, leaf, false)?
+    }
+    if list.exists && (list.mode & 0o170000) != 0o100000 {
+        fail Problem { message: "", path: qcat(q.series, " is not a regular file", "") }
+    }
+    if !list.exists && !upgrade && !std.bytes.eq(cmd, "new") && !std.bytes.eq(cmd, "import") {
+        fail Problem { message: "No series file found" }
+    }
+    q.raw = move list.data
+    q.positions.clear()
+    q.names = qnames(q.raw, mut q.positions)?
+    let log = qsetting(root, join_path(q.pc, "applied-patches"))?
+    let unused: Vec<u64> = []
+    q.applied = qnames(log, mut unused)?
+    if upgrade || std.bytes.eq(cmd, "pop") { return }
+    for i in 0..q.applied.len() {
+        if i >= q.names.len() || q.names[i] != q.applied[i] {
+            fail Problem { message: "The series file no longer matches the applied patches. Please run 'quilt pop -a'." }
+        }
+    }
+}

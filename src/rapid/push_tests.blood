@@ -1,0 +1,223 @@
+namespace bquilt
+
+test "a rename can update an already renamed destination without overwriting a second file" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let original = Image { exists: true, data: b"old\n" }
+        save(root, "b", original, true, 4096, 0)?
+        let patch = Image { exists: true, data: b"diff --git a/a b/b\nrename from a\nrename to b\n--- a/a\n+++ b/b\n@@ -1 +1 @@\n-old\n+new\n" }
+        save(root, "patches/move", patch, true, 4096, 0)?
+        let log = Image {}
+        let opt = Options { quiet: true, threads: 2, backup: .Always }
+        provide { std.sys.Stdio.Capture } {
+            assert push(root, series("move\n")?, mut log, opt)?
+        }
+        assert std.bytes.eq(read_image(root, "b", false)?.data, "new\n")
+        assert !load(root, ".pc/move/a", false)?.exists
+        assert read_image(root, ".pc/move/b", false)?.data == original.data
+        save(root, "a", original, true, 4096, 0)?
+        provide { std.sys.Stdio.Capture } {
+            assert !push(root, series("move\n")?, mut log, opt)?
+        }
+        assert std.bytes.eq(read_image(root, "b", false)?.data, "new\n")
+        assert read_image(root, "a", false)?.data == original.data
+    }
+}
+
+test "wrong file type reports the expected mode before the actual mode" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        save(root, "f", Image { exists: true, mode: 0o120000, data: b"target" }, true, 4096, 0)?
+        let patch = Image { exists: true, data: b"--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n" }
+        save(root, "patches/one", patch, true, 4096, 0)?
+        let log = Image {}
+        provide { std.sys.Stdio.Capture } {
+            assert !push(root, series("one\n")?, mut log, Options { quiet: true })?
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stdout_bytes(),
+                                "Patch one expects f to have file type 0100000, but it has 0120000.\n")
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stderr_bytes(), "Patch one FAILED\n")
+        }
+    }
+}
+
+test "recreating a regular file without a mode preserves its permissions" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        save(root, "doc", Image { exists: true, mode: 0o100444, data: b"x\n" }, true, 4096, 0)?
+        let one = Image { exists: true, data: b"--- a/doc\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n" }
+        let two = Image { exists: true, data: b"--- /dev/null\n+++ b/doc\n@@ -0,0 +1 @@\n+y\n" }
+        save(root, "patches/one", one, true, 4096, 0)?
+        save(root, "patches/two", two, true, 4096, 0)?
+        let log = Image {}
+        assert push(root, series("one\ntwo\n")?, mut log, Options { quiet: true })?
+        assert read_image(root, "doc", false)?.mode == 0o100444
+    }
+}
+
+test "push keeps only the successful prefix, backups and rejected hunks" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        save(root, "f", Image { exists: true, mode: 0o100755, data: b"old\n" }, true, 4096, 0)?
+        let good = Image { exists: true, data: b"--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n" }
+        let bad = Image { exists: true, data: b"--- /dev/null\n+++ b/g\n@@ -0,0 +1 @@\n+other\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+wrong\n" }
+        save(root, "patches/one", good, true, 4096, 0)?
+        save(root, "patches/two", bad, true, 4096, 0)?
+        let entries = series("one\ntwo\n")?
+        let log = Image {}
+        provide { std.sys.Stdio.Capture } {
+            assert !push(root, entries, mut log, Options { threads: 2, quiet: true, dry_run: true })?
+            assert !load(root, ".pc/applied-patches", false)?.exists
+            assert !load(root, "f.rej", false)?.exists
+            assert !push(root, entries, mut log, Options { threads: 2, quiet: true })?
+        }
+        assert std.bytes.eq(read_image(root, ".pc/applied-patches", false)?.data, "one\n")
+        let changed = read_image(root, "f", false)?
+        assert std.bytes.eq(changed.data, "new\n") && changed.mode == 0o100755
+        assert std.bytes.eq(read_image(root, ".pc/one/f", false)?.data, "old\n")
+        assert !load(root, "g", false)?.exists
+        assert std.bytes.ends_with(read_image(root, "f.rej", false)?.data, "-old\n+wrong\n")
+    }
+}
+
+test "a later batch sees earlier edits and backs up the right version" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        for threads in [1u64, 4u64] {
+            let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+            defer std.os.DirFd.close_quiet(move root)
+            save(root, "f", Image { exists: true, data: b"x\ny\n" }, true, 4096, 0)?
+            save(root, "patches/empty", Image { exists: true }, true, 4096, 0)?
+            let one = Image { exists: true, data: b"--- a/f\n+++ b/f\n@@ -1 +1 @@\n-x\n+longer\n" }
+            let two = Image { exists: true, data: b"--- a/f\n+++ b/f\n@@ -2 +2 @@\n-y\n+z\n" }
+            save(root, "patches/one", one, true, 4096, 0)?
+            save(root, "patches/two", two, true, 4096, 0)?
+            let entries = Vec.filled(256, Entry { name: b"empty" })
+            entries[0] = Entry { name: b"one" }
+            entries.push(Entry { name: b"two" })
+            let log = Image {}
+            let opt = Options { threads, quiet: true, backup: .Always, backup_count: 1 }
+            assert push(root, entries, mut log, opt)?
+            assert std.bytes.eq(read_image(root, "f", false)?.data, "longer\nz\n")
+            assert !load(root, ".pc/one/f", false)?.exists
+            assert std.bytes.eq(read_image(root, ".pc/two/f", false)?.data, "longer\ny\n")
+        }
+    }
+}
+
+test "a late parse error leaves earlier batches and metadata unwritten" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let patch = Image { exists: true, data: b"--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@\n+new\n" }
+        let bad = Image { exists: true, data: b"--- a/f\n+++ b/f\n@@ -1 +1 @@\n-new\n" }
+        save(root, "patches/create", patch, true, 4096, 0)?
+        save(root, "patches/empty", Image { exists: true }, true, 4096, 0)?
+        save(root, "patches/bad", bad, true, 4096, 0)?
+        let entries = Vec.filled(16, Entry { name: b"empty" })
+        entries[0] = Entry { name: b"create" }
+        entries.push(Entry { name: b"bad" })
+        let log = Image {}
+        let failed = try {
+            let _ = push(root, entries, mut log, Options { quiet: true, backup: .Always })?
+            false
+        } catch {
+            Problem { path, .. } => std.bytes.eq(path, "bad"),
+            _ => ?,
+        }
+        assert failed
+        assert !load(root, "f", false)?.exists
+        assert !load(root, ".pc/applied-patches", false)?.exists
+        assert !load(root, ".pc/create/f", false)?.exists
+    }
+}
+
+test "Git empty-file creation, rename and deletion" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let create = Image { exists: true, data: b"diff --git a/e b/e\nnew file mode 100644\n" }
+        let rename = Image { exists: true, data: b"diff --git a/e b/d\nrename from e\nrename to d\n" }
+        let remove = Image { exists: true, data: b"diff --git a/d b/d\ndeleted file mode 100644\n" }
+        save(root, "patches/create", create, true, 4096, 0)?
+        save(root, "patches/rename", rename, true, 4096, 0)?
+        save(root, "patches/remove", remove, true, 4096, 0)?
+        let entries = series("create\nrename\nremove\n")?
+        let log = Image {}
+        let opt = Options { threads: 2, quiet: true }
+        assert push(root, entries[..2], mut log, opt)?
+        assert !load(root, "e", false)?.exists && load(root, "d", false)?.exists
+        assert push(root, entries[2..], mut log, opt)?
+        assert !load(root, "d", false)?.exists
+    }
+}
+
+test "writes cannot follow symlink parents or overwrite hard links in place" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let original = Image { exists: true, data: b"original\n" }
+        let changed = Image { exists: true, data: b"changed\n" }
+        save(root, "safe", original, true, 4096, 0)?
+        root.link_at_bytes("safe", root, "other", 0)?
+        save(root, "other", changed, true, 4096, 0)?
+        save(root, "link", Image { exists: true, mode: 0o120000, data: b"." }, true, 4096, 0)?
+        assert (try save(root, "link/safe", changed, true, 4096, 0)).is_err()
+        assert (try save(root, "../escape", changed, true, 4096, 0)).is_err()
+        assert read_image(root, "safe", false)?.data == original.data
+        assert read_image(root, "other", true)?.data == changed.data
+        save(root, b"x\xff", Image { exists: true, mode: 0o120000, data: b"\xfe" }, true, 4096, 0)?
+        assert read_image(root, b"x\xff", false)?.data == [254]
+    }
+}
+
+test "replacing a regular file never exchanges it with a directory" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let original = Image { exists: true, mode: 0o100555, data: b"old\n" }
+        let edited = Image { exists: true, mode: 0o100444, data: b"new\n" }
+        save(root, b"dir/f\xff", original, true, 4096, 0)?
+        save(root, b"dir/f\xff", edited, true, 4096, 0)?
+        assert (try save(root, "dir", edited, true, 4096, 0)).is_err()
+        let found = read_image(root, b"dir/f\xff", false)?
+        assert found.mode == edited.mode && found.data == edited.data
+    }
+}
+
+test "resuming after an unterminated log entry keeps patch names separate" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let log = Image { exists: true, data: b"one" }
+        save(root, ".pc/applied-patches", log, true, 4096, 0)?
+        save(root, "empty", Image { exists: true }, true, 4096, 0)?
+        let patch = Image { exists: true, data: b"--- a/empty\n+++ b/empty\n@@ -0,0 +1 @@\n+content\n" }
+        save(root, "patches/two", patch, true, 4096, 0)?
+        assert push(root, series("two\n")?, mut log, Options { quiet: true, mmap: true })?
+        assert std.bytes.eq(read_image(root, "empty", true)?.data, "content\n")
+        assert std.bytes.eq(read_image(root, ".pc/applied-patches", false)?.data, "one\ntwo\n")
+    }
+}

@@ -1,0 +1,322 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_CPU: generic
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(bash scripts/version.sh)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF_TYPE == tag ]]; then
+            [[ $GITHUB_REF_NAME == "v$version" && $(git rev-parse origin/main) == "$GITHUB_SHA" ]]
+            [[ $(git for-each-ref --format='%(tag) %(*objecttype) %(*objectname)' "$GITHUB_REF") == "$GITHUB_REF_NAME commit $GITHUB_SHA" ]]
+            gh api --paginate "users/$GITHUB_REPOSITORY_OWNER/ssh_signing_keys" --jq '.[].key | "maintainer " + .' > "$RUNNER_TEMP/signers"
+            git -c gpg.ssh.allowedSignersFile="$RUNNER_TEMP/signers" verify-tag "$GITHUB_REF"
+            echo "tag=$(git rev-parse "$GITHUB_REF")" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: version
+    name: Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            sha256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            sha256: 68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          version=$(awk -F'"' '/^    toolchain:/ {print $2}' package.blood)
+          archive="blood-$version-linux-${{ matrix.arch }}.tar.gz"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o "$archive" "https://github.com/anomalyco/blood/releases/download/v$version/$archive"
+          echo "${{ matrix.sha256 }}  $archive" | sha256sum -c -
+          mkdir toolchain
+          tar -xzf "$archive" -C toolchain
+          echo "$RUNNER_TEMP/toolchain" >> "$GITHUB_PATH"
+      - name: Check and test
+        run: |
+          blood --version
+          blood check
+          blood lint
+          blood test --engine native
+          blood test --engine native --release
+          blood test --engine native --guard
+      - name: Build and generate manuals and completions
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          blood build bquilt.main --release --opt 3 -o ./bquilt
+          [[ "$(./bquilt --version)" == "bquilt $VERSION" ]]
+          mkdir -p share/{man/man1,bash-completion/completions,zsh/site-functions,fish/vendor_completions.d}
+          ./bquilt man > share/man/man1/bquilt.1
+          ./bquilt man --list | while read -r cmd; do
+            ./bquilt man "$cmd" > "share/man/man1/bquilt-$cmd.1"
+          done
+          ./bquilt completions bash > share/bash-completion/completions/bquilt
+          ./bquilt completions zsh > share/zsh/site-functions/_bquilt
+          ./bquilt completions fish > share/fish/vendor_completions.d/bquilt.fish
+      - uses: geckonia/shared-ci-actions/release-package@a7424b4f38157a68e557bfd982ba442940e747ff # v3.2.0
+        id: archive
+        with:
+          name: bquilt
+          version: ${{ needs.version.outputs.version }}
+          target: linux-${{ matrix.arch }}
+          layout: nested
+          binary-dir: .
+          binaries: bquilt
+          files: |
+            LICENSE
+            README.md
+            share
+      - name: Install packaging and validation tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends groff-base zsh fish rpm rpm2cpio cpio
+      - name: Validate manuals and completions
+        run: |
+          cd share
+          for page in man/man1/*.1; do
+            groff -Tutf8 -man -ww "$page" > /dev/null
+          done
+          zsh -n zsh/site-functions/_bquilt
+          fish --no-config -c 'source fish/vendor_completions.d/bquilt.fish; complete -C "bquilt --rapid push --dry"' \
+            | grep '^--dry-run'
+      - name: Test the packaged binary
+        run: |
+          work=$(mktemp -d)
+          tar -xzf bquilt-*.tar.gz --strip-components=1 -C "$work"
+          cd "$work"
+          ./bquilt man push | cmp - share/man/man1/bquilt-push.1
+          source share/bash-completion/completions/bquilt
+          COMP_WORDS=(bquilt --rapid push --dry)
+          COMP_CWORD=3
+          _bquilt
+          [[ "${COMPREPLY[*]}" == --dry-run ]]
+          mkdir patches
+          printf 'one.patch\n' > series
+          printf 'before\n' > file
+          printf '%s\n' '--- a/file' '+++ b/file' '@@ -1 +1 @@' '-before' '+after' > patches/one.patch
+          ./bquilt push --dry-run -a
+          [[ ! -e .pc ]]
+          printf 'before\n' | cmp - file
+          ./bquilt push -a
+          printf 'after\n' | cmp - file
+          cmp series .pc/applied-patches
+          ln -s bquilt quilt
+          ln -s bquilt rapidquilt
+          export QUILTRC=-
+          mkdir stack
+          cp -r series patches stack/
+          cd stack
+          printf 'before\n' > file
+          ../quilt push
+          printf 'before\n' | cmp - .pc/one.patch/file
+          ../bquilt pop
+          printf 'before\n' | cmp - file
+          ../rapidquilt push -a --dry-run
+          ../quilt --rapid push -a --dry-run
+          printf 'before\n' | cmp - file
+          ../rapidquilt --quilt push
+          ../quilt pop
+          mv series patches/
+          ../bquilt push
+          ../bquilt new two.patch
+          ../bquilt add file
+          printf 'updated\n' > file
+          ../bquilt refresh
+          ../bquilt pop -a
+          printf 'before\n' | cmp - file
+          ../bquilt push -a
+          printf 'updated\n' | cmp - file
+      - name: Build and check RPM and DEB payloads
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          ARCHIVE: ${{ steps.archive.outputs.asset }}
+        run: bash packaging/linux.sh "$VERSION" "$ARCHIVE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+
+  assemble:
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: linux-*
+          path: dist
+          merge-multiple: true
+      - uses: geckonia/shared-ci-actions/release-checksums@a7424b4f38157a68e557bfd982ba442940e747ff # v3.2.0
+        with:
+          directory: dist
+          expected-count: '6'
+          extra-assets: |
+            *.rpm
+            *.deb
+      - name: Check both architectures and all formats
+        working-directory: dist
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          sha256sum bquilt-"$VERSION"-linux-{arm64,x86_64}.tar.gz \
+            bquilt-"$VERSION"-1.{aarch64,x86_64}.rpm \
+            bquilt_"$VERSION"-1_{amd64,arm64}.deb | sort | cmp - <(sort SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [version, assemble]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency: release-${{ github.ref }}
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+      - name: Verify the tag and read its release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS)
+          [[ $(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq .object.sha) == "$TAG" ]]
+          gh api "repos/$GITHUB_REPOSITORY/git/tags/$TAG" > tag.json
+          jq -er --arg sha "$GITHUB_SHA" --arg name "$GITHUB_REF_NAME" '
+            select(.tag == $name and .object.type == "commit" and .object.sha == $sha)
+            | .message | split("\n-----BEGIN ")[0]
+            | select(startswith("bquilt \($name)\n\n"))
+            | ltrimstr("bquilt \($name)\n\n") | select(test("\\S"))
+          ' tag.json > notes.md
+      - uses: geckonia/shared-ci-actions/sign-artifacts@a7424b4f38157a68e557bfd982ba442940e747ff # v3.2.0
+        if: vars.GPG_PUBLIC_KEY != ''
+        with:
+          private-key: ${{ secrets.GPG_PRIVATE_KEY }}
+          passphrase: ${{ secrets.GPG_PASSPHRASE }}
+          fingerprint: ${{ secrets.GPG_SIGNING_FINGERPRINT }}
+          working-directory: dist
+          files: |
+            bquilt*
+            SHA256SUMS
+      - name: Verify detached signatures
+        if: vars.GPG_PUBLIC_KEY != ''
+        env:
+          PUBLIC_KEY: ${{ vars.GPG_PUBLIC_KEY }}
+          FINGERPRINT: ${{ secrets.GPG_SIGNING_FINGERPRINT }}
+        run: |
+          gpg --dearmor --output "$RUNNER_TEMP/signers.gpg" <<< "$PUBLIC_KEY"
+          FINGERPRINT=$(tr -d ' \t' <<< "$FINGERPRINT" | tr 'a-f' 'A-F')
+          for file in dist/*; do
+            [[ $file == *.asc ]] && continue
+            gpgv --keyring "$RUNNER_TEMP/signers.gpg" --status-fd 1 "$file.asc" "$file" \
+              | grep -F "[GNUPG:] VALIDSIG $FINGERPRINT "
+          done
+      - uses: geckonia/shared-ci-actions/attest-provenance@a7424b4f38157a68e557bfd982ba442940e747ff # v3.2.0
+        id: attest
+        with:
+          subject-path: dist/*
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          cp "$BUNDLE" dist/provenance.jsonl
+          [[ $(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq .object.sha) == "$TAG" ]]
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --notes-file notes.md --title "bquilt $GITHUB_REF_NAME" \
+            dist/*
+
+  post-release-bump:
+    needs: [version, release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare the next development version
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          GH_TOKEN: ${{ secrets.RELEASE_BUMP_TOKEN }}
+        run: |
+          next="${VERSION%.*}.$((${VERSION##*.} + 1))"
+          branch="release/bump-$next"
+          title="chore(release): start $next development"
+          git switch -c "$branch"
+          bash scripts/version.sh "$next"
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "$title" -- package.blood src/main.blood
+          if [[ -z "$GH_TOKEN" ]]; then
+            git format-patch -1 --stdout > bump.patch
+            echo "No RELEASE_BUMP_TOKEN. Apply the version-bump artifact with git am -S on $branch." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          [[ $(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha) == "$GITHUB_SHA" ]]
+          gh auth setup-git
+          if git ls-remote --exit-code origin "refs/heads/$branch"; then
+            git fetch origin "$branch"
+            [[ $(git rev-parse 'FETCH_HEAD^{tree}') == "$(git rev-parse 'HEAD^{tree}')" ]]
+            if [[ $(gh pr list --base main --head "$branch" --json number --jq length) != 0 ]]; then
+              exit 0
+            fi
+          else
+            git push origin "$branch"
+          fi
+          gh pr create --base main --head "$branch" --title "$title" \
+            --body "Move the package and CLI from $VERSION to $next so development builds can be distinguished from the release."
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: version-bump
+          path: bump.patch
+          if-no-files-found: ignore

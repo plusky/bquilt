@@ -1,0 +1,286 @@
+namespace bquilt
+
+@derive(Copy)
+priv struct Placement {
+    found: bool = false,
+    line: u64 = 0,
+    offset: i64 = 0,
+    fuzz: u64 = 0,
+    skip: u64 = 0,
+    count: u64 = 0,
+    movable: bool = false,
+    misordered: bool = false,
+}
+
+priv struct Applied {
+    data: Vec<u8> = [],
+    deleted: bool = false,
+    failed: bool = false,
+    rejected: Vec<bool> = [],
+    places: Vec<Placement> = [],
+    notes: Vec<Vec<u8>> = [],
+}
+
+priv fn line_offsets(data: [u8]) -> Vec<u64> {
+    let lines: Vec<u64> = Vec.with_capacity(data.len() / 24 + 2)
+    lines.push(0)
+    let at: u64 = 0
+    while data.len() - at >= 64 {
+        let mask = std.bytes.mask64(data, at, '\n')
+        while mask != 0 {
+            lines.push(at + mask.trailing_zeros() + 1)
+            mask &= mask - 1
+        }
+        at += 64
+    }
+    while at < data.len() {
+        if data[at] == '\n' { lines.push(at + 1) }
+        at += 1
+    }
+    if lines[lines.len() - 1] != at { lines.push(at) }
+    lines
+}
+
+priv fn same_lines(data: [u8], lines: [u64], start: u64, h: Hunk, expected: [Line]) -> bool {
+    for i in 0..expected.len() {
+        let p = start + i
+        if !std.bytes.eq(data[lines[p]..lines[p + 1]], content(h, expected[i])) { return false }
+    }
+    true
+}
+
+priv fn nearest(data: [u8], lines: [u64], h: Hunk, expected: [Line], target: u64, movable: bool) -> Option<u64> {
+    let last = lines.len() - 1 - expected.len()
+    let center = std.num.min(target, last)
+    if same_lines(data, lines, center, h, expected) { return .Some(center) }
+    if !movable { return .None }
+    for distance in 1..=std.num.max(center, last - center) {
+        if center + distance <= last && same_lines(data, lines, center + distance, h, expected) {
+            return .Some(center + distance)
+        }
+        if center >= distance && same_lines(data, lines, center - distance, h, expected) {
+            return .Some(center - distance)
+        }
+    }
+    .None
+}
+
+priv fn locate(h: Hunk, reverse: bool, data: [u8], lines: [u64], limit: u64, previous: i64, minimum: u64) -> Placement {
+    let before = if reverse { h.after.view_of() } else { h.before.view_of() }
+    let original = if reverse { h.new_line } else { h.old_line }
+    let context = std.num.max(h.prefix, h.suffix)
+    let misordered = false
+    for fuzz in 0..=std.num.min(limit, context) {
+        let keep = context - fuzz
+        let left = sub_floor(h.prefix, keep)
+        let right = sub_floor(h.suffix, keep)
+        let expected = before[left..before.len() - right]
+        if expected.len() >= lines.len() { continue }
+        let start = original == 0 && h.prefix - left < h.suffix - right
+        let end = h.prefix - left > h.suffix - right
+        let movable = !start && !end
+        // Keep arithmetic on untrusted line numbers within the signed offset range.
+        let base = std.num.min(original, std.i64.MAX.to_u64() / 2) + left
+        let target = if start { 0u64 } else if end {
+            lines.len() - 1 - expected.len()
+        } else if previous < 0 {
+            sub_floor(base, (-previous).to_u64())
+        } else { base + previous.to_u64() }
+        let .Some(pos) = nearest(data, lines, h, expected, target, movable) else { continue }
+        if pos + h.prefix - left < minimum {
+            misordered = true
+            continue
+        }
+        return Placement {
+            found: true, line: pos, offset: pos.to_i64() - base.to_i64(), fuzz,
+            skip: left, count: expected.len(), movable,
+        }
+    }
+    Placement { misordered }
+}
+
+priv fn alternatives(mut notes: Vec<Vec<u8>>, file: FilePatch, reverse: bool, data: [u8],
+                     lines: [u64], places: [Placement], color: bool) {
+    for i in 0..places.len() {
+        let p = places[i]
+        if !p.found || !p.movable || p.count == 0 { continue }
+        let h = file.hunks[i]
+        let before = if reverse { h.after.view_of() } else { h.before.view_of() }
+        let expected = before[p.skip..p.skip + p.count]
+        let matches: Vec<u64> = []
+        for line in 0..lines.len() - p.count {
+            if !same_lines(data, lines, line, h, expected) { continue }
+            let overlap = for other in places {
+                if other.found && line + p.count > other.line && other.line + other.count > line {
+                    break true
+                }
+            } else { false }
+            if !overlap { matches.push(line + 1) }
+        }
+        if matches.is_empty() { continue }
+        let out: Vec<u8> = []
+        out.push_str(if color { "    \x1b[33mHunk\x1b[0m" } else { "    Hunk" })
+        out.push_str(" #${i + 1}\t")
+        diagnostic_header(mut out, h, color)
+        out.push_str(if color { "      \x1b[1;93mwarning:\x1b[0m" } else { "      warning:" })
+        out.push_str(" Applied on line ${p.line + 1}")
+        if p.offset != 0 { out.push_str(" (offset ${p.offset})") }
+        out.push_str(", but would also apply on line")
+        if matches.len() > 1 { out.push('s') }
+        for j in 0..matches.len() {
+            if j != 0 { out.push(',') }
+            out.push(' ')
+            out.push_u64(matches[j])
+        }
+        out.push_str("\n\n")
+        notes.push(move out)
+    }
+}
+
+priv fn apply_file(file: FilePatch, data: [u8], exists: bool, reverse: bool, fuzz: u64, analyze: bool) -> Applied {
+    let lines: Vec<u64> = []
+    let opt = Options { fuzz, analyze: if analyze { 1u64 } else { 0u64 } }
+    apply_indexed(file, data, exists, reverse, opt, mut lines)
+}
+
+priv fn preserves_offsets(file: FilePatch) -> bool {
+    for h in file.hunks {
+        if h.before.len() != h.after.len() { return false }
+        for i in h.prefix..h.before.len() - h.suffix {
+            let a = content(h, h.before[i])
+            let b = content(h, h.after[i])
+            if a.len() != b.len() || !b.ends_with("\n") { return false }
+        }
+    }
+    true
+}
+
+// Leave room for insertions so appending the tail needn't copy the entire file again.
+priv fn output_buffer(file: FilePatch, len: u64) -> Vec<u8> {
+    let size = len
+    for h in file.hunks { size += h.text.len() }
+    Vec.with_capacity(size)
+}
+
+// For exact, disjoint hunks, count newlines in the gaps without indexing the whole file.
+priv fn exact_edits(file: FilePatch, data: [u8], reverse: bool) -> Option<Applied> {
+    let result = Applied {}
+    let pos: u64 = 0
+    let line: u64 = 0
+    for h in file.hunks {
+        let target = if reverse { h.new_line } else { h.old_line }
+        if target < line || target > data.len() { return .None }
+        let cursor = pos
+        while line < target && data.len() - pos >= 4096 {
+            let n = std.bytes.count_byte(data[pos..pos + 4096], '\n')
+            if line + n >= target { break }
+            line += n
+            pos += 4096
+        }
+        while line < target {
+            if pos == data.len() { return .None }
+            pos = line_end(data, pos)
+            line += 1
+        }
+        let start = pos
+        let before = if reverse { h.after.view_of() } else { h.before.view_of() }
+        let after = if reverse { h.before.view_of() } else { h.after.view_of() }
+        for expected in before {
+            let end = line_end(data, pos)
+            if pos == end || !std.bytes.eq(data[pos..end], content(h, expected)) { return .None }
+            pos = end
+        }
+        if h.prefix > h.suffix && pos != data.len() { return .None }
+        if result.places.is_empty() { result.data = output_buffer(file, data.len()) }
+        result.data.push_bytes(data[cursor..start])
+        for added in after { result.data.push_bytes(content(h, added)) }
+        let movable = h.prefix == h.suffix || (target != 0 && h.prefix < h.suffix)
+        result.places.push(Placement { found: true, line: target, count: before.len(), movable })
+        result.rejected.push(false)
+        line += before.len()
+    }
+    result.data.push_bytes(data[pos..])
+    .Some(move result)
+}
+
+priv fn apply_indexed(file: FilePatch, data: [u8], exists: bool, reverse: bool, opt: Options,
+                      mut lines: Vec<u64>) -> Applied {
+    let adding = if reverse { file.deleted_file } else { file.new_file }
+    let removing = if reverse { file.new_file } else { file.deleted_file }
+    if !file.binary.is_empty() {
+        lines.clear()
+        if (adding && exists) || (!adding && !exists) { return Applied { failed: true, rejected: [true] } }
+        let .Some(result) = apply_binary(file, data, reverse) else {
+            return Applied { failed: true, rejected: [true] }
+        }
+        return Applied { data: move result, deleted: removing }
+    }
+    if file.hunks.is_empty() {
+        if (adding && exists) || (!adding && !exists) || (removing && data.len() > 0) {
+            return Applied { failed: true }
+        }
+        return Applied { data: bytes(data), deleted: removing }
+    }
+    let create = if reverse { deletes(file) } else { creates(file) }
+    let delete = if reverse { creates(file) } else { deletes(file) }
+    if data.len() >= 16384 && lines.is_empty() && exists && !create && !delete && opt.analyze == 0 {
+        if exact_edits(file, data, reverse) is .Some(result) { return result }
+    }
+    if lines.is_empty() { lines = line_offsets(data) }
+    let result = Applied {}
+    let previous: i64 = 0
+    let minimum: u64 = 0
+    for h in file.hunks {
+        let before = if reverse { h.after.view_of() } else { h.before.view_of() }
+        let p = if create {
+            Placement { found: data.len() == 0 }
+        } else if delete {
+            Placement { found: before.len() + 1 == lines.len() && same_lines(data, lines, 0, h, before) }
+        } else if !exists {
+            Placement {}
+        } else {
+            locate(h, reverse, data, lines, opt.fuzz, previous, minimum)
+        }
+        if p.found {
+            previous = p.offset
+            minimum = p.line + before.len() - h.suffix - p.skip
+        } else { result.failed = true }
+        result.rejected.push(!p.found)
+        result.places.push(p)
+    }
+    if opt.analyze > 0 { alternatives(mut result.notes, file, reverse, data, lines, result.places, opt.color) }
+    if result.failed { return result }
+    result.deleted = delete && (if reverse { file.old.is_empty() } else { file.new.is_empty() })
+    result.data = edited_data(file, reverse, data, lines, result.places, false)
+    if !preserves_offsets(file) { lines.clear() }
+    result
+}
+
+priv fn edited_data(file: FilePatch, reverse: bool, data: [u8], lines: [u64], places: [Placement], loose: bool) -> Vec<u8> {
+    // All positions refer to the unchanged input. Only the changed regions are replaced.
+    let out = output_buffer(file, data.len())
+    let cursor: u64 = 0
+    for i in 0..file.hunks.len() {
+        let h = file.hunks[i]
+        let p = places[i]
+        if !p.found { continue }
+        let after = if reverse { h.before.view_of() } else { h.after.view_of() }
+        let before = if reverse { h.after.view_of() } else { h.before.view_of() }
+        out.push_bytes(data[cursor..lines[p.line + h.prefix - p.skip]])
+        if loose {
+            let (source, _) = qm_context(after, before)
+            for j in h.prefix..after.len() - h.suffix {
+                if source[j] == 0 { out.push_bytes(content(h, after[j])) }
+                else {
+                    let line = p.line + source[j] - 1 - p.skip
+                    out.push_bytes(data[lines[line]..lines[line + 1]])
+                }
+            }
+        } else {
+            for j in h.prefix..after.len() - h.suffix { out.push_bytes(content(h, after[j])) }
+        }
+        cursor = lines[p.line + before.len() - h.suffix - p.skip]
+    }
+    out.push_bytes(data[cursor..])
+    out
+}

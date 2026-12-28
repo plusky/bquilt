@@ -1,0 +1,94 @@
+namespace bquilt
+
+priv const VERSION: str = "0.1.0"
+
+priv const HELP: str = "Usage: bquilt push [<options>] [num|patch]\n\nOptions:\n"
+
+priv fn usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(HELP)?
+    std.sys.Stdio.write_out("""
+    -a, --all           apply all patches in series
+    -d, --directory DIR working directory
+    -p, --patch-directory DIR
+                        directory with patches (default: "patches")
+    -b, --backup always|onfail|never
+                        create backup files for `quilt pop` (default: onfail)
+        --backup-count all|<n>
+                        number of patches to back up (default: 100)
+    -F, --fuzz <n>      maximal allowed fuzz (default: 0)
+        --color always|auto|never
+                        use colors in output (default: auto)
+        --dry-run       do not save any changes
+    -A, --analyze ANALYSIS
+                        check for ambiguous hunks (multiapply)
+        --threads NUM   number of parallel threads
+        --stats         print statistics in the end
+    -q, --quiet         only print errors
+    -v, --verbose       print extra information; repeat for more verbosity
+        --mmap          map input files; do not modify them during the run
+    -h, --help          print this help menu
+        --version       print version
+""")?
+    std.sys.Stdio.write_out("\n")?
+}
+
+priv fn rapid(args: [std.bytes.Bytes]) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Random, std.os.Libc, Posix, std.tasks.Tasks }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let defaults = Options { color: Posix.tty(1) != 0 && Posix.tty(2) != 0, threads: 0 }
+    let opt = options(args, defaults)?
+    if opt.version { std.sys.Stdio.write_out("bquilt $VERSION\n")?; return 0 }
+    if opt.help { usage()?; return 1 }
+    if opt.threads == 0 {
+        opt.threads = if std.sys.Env.var("RAPIDQUILT_THREADS") is .Some(n) {
+            std.num.max(1, unsigned(n)?)
+        } else { std.tasks.Tasks.width() }
+    }
+    if std.sys.Env.var("RAPIDQUILT_WRITE_BUFFER_SIZE") is .Some(n) {
+        opt.buffer_size = unsigned(n)?
+        if opt.buffer_size == 0 || opt.buffer_size > std.i64.MAX.to_u64() {
+            fail Problem { message: "Invalid RAPIDQUILT_WRITE_BUFFER_SIZE: $n" }
+        }
+    }
+    if opt.fuzz > 0 {
+        let warning = if opt.color { "\x1b[93mWARNING\x1b[0m" } else { "WARNING" }
+        std.sys.Stdio.write_out("$warning: You are using --fuzz ${opt.fuzz}. Fuzzy matching can differ from patch.\n")?
+    }
+    let root = std.os.DirFd.open_dir_bytes(opt.directory)?
+    defer std.os.DirFd.close_quiet(move root)
+    let list = read_image(root, "series", false) catch {
+        std.os.Errno { code } => fail Problem { message: "When reading \"series\" file (errno $code)" },
+    }
+    let applied = load(root, ".pc/applied-patches", false)?
+    if (list.mode & 0o170000) != 0o100000 || (applied.exists && (applied.mode & 0o170000) != 0o100000) {
+        fail Problem { message: "Series and applied-patches must be regular files" }
+    }
+    let entries = series(list.data)?
+    let done = series(applied.data)?
+    let last = selection(entries, done, opt)?
+    if done.len() == entries.len() {
+        if !opt.quiet { std.sys.Stdio.write_out("All patches applied. Nothing to do.\n")? }
+        return 0
+    }
+    if push(root, entries[done.len()..last], mut applied, opt)? { 0 } else { 1 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        run() catch {
+            Problem { message, path } => {
+                if path.is_empty() { std.sys.Stdio.eprintln(message) }
+                else {
+                    let error = if message == "" { Vec.new() } else { bytes("$message: ") }
+                    error.push_bytes(path)
+                    error.push('\n')
+                    std.sys.Stdio.write_err_bytes(error) catch { std.sys.IoError { .. } => { return 1 } }
+                }
+                1
+            },
+            std.os.Errno { code } => { std.sys.Stdio.eprintln("bquilt: filesystem error (errno $code)"); 1 },
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bquilt: I/O error"); 1 },
+        }
+    }
+}

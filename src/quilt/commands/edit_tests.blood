@@ -1,0 +1,323 @@
+namespace bquilt
+
+test "add detaches a read-only hardlink and remove rejoins the original group" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-edit-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { applied: [b"topic/p"], names: [b"topic/p"], raw: b"topic/p\n",
+                    subdir: b"dir/", down: b"../", prefix: true }
+        let original = Image { exists: true, mode: 0o541, data: b"before\n" }
+        save(root, "dir/a b", original, true, 4096, 0)?
+        root.link_at_bytes("dir/a b", root, "peer", 0)?
+        let peer = root.fstatat_bytes("peer", 0)?
+        qput(root, "patches/topic/p", "header\n")?
+        qput(root, ".pc/topic/p/.timestamp", "")?
+        provide { std.sys.Stdio.Capture } {
+            assert q_edit(root, q, "add", [b"a b", b"a b"])? == 2
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stdout_bytes(),
+                                "File dir/a b added to patch ../patches/topic/p\n")
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stderr_bytes(),
+                                "File dir/a b is already in patch ../patches/topic/p\n")
+        }
+        let live = root.fstatat_bytes("dir/a b", 0)?
+        let backup = root.fstatat_bytes(".pc/topic/p/dir/a b", 0)?
+        assert std.sys.stat_nlink(live) == 1
+        assert std.sys.stat_ino(backup) == std.sys.stat_ino(peer)
+        assert std.sys.stat_nlink(backup) == 2
+        assert (std.sys.stat_mode(backup) & 0o777) == 0o541
+        assert (std.sys.stat_mode(live) & 0o777) == 0o741
+        assert std.sys.stat_mtime(live).sec == std.sys.stat_mtime(peer).sec
+        qput(root, "dir/a b", "changed\n")?
+        provide { std.sys.Stdio.Capture } {
+            assert q_edit(root, q, "remove", [b"a b", b"a b"])? == 1
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stderr_bytes(),
+                                "File dir/a b is not in patch ../patches/topic/p\n")
+        }
+        assert read_image(root, "dir/a b", false)?.data == original.data
+        assert std.sys.stat_ino(root.fstatat_bytes("dir/a b", 0)?) == std.sys.stat_ino(peer)
+        assert !qexists(root, ".pc/topic/p/dir")
+        assert qexists(root, ".pc/topic/p/.timestamp")
+        assert qexists(root, ".pc/topic/p~refresh")
+    }
+}
+
+test "add keeps the first backup and handles missing files and byte names independently" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-edit-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { applied: [b"x"], names: [b"x"], raw: b"x\n" }
+        let file: Vec<u8> = [0xff, 'a']
+        let data: Vec<u8> = [0, 0xfe, 2]
+        save(root, file, Image { exists: true, mode: 0o444, data: data.clone() }, true, 4096, 0)?
+        let original = root.fstatat_bytes(file, 0)?
+        provide { std.sys.Stdio.Capture } {
+            assert q_edit(root, q, "add", [file.clone(), b"deep/new", b"--", b"-flag"])? == 0
+            assert !qexists(root, "deep")
+            assert read_image(root, ".pc/x/deep/new", false)?.data.is_empty()
+            let backup = root.fstatat_bytes(qbackup(q, "x", file), 0)?
+            assert std.sys.stat_ino(original) != std.sys.stat_ino(backup)
+            assert std.sys.stat_mtime(original).nsec == std.sys.stat_mtime(backup).nsec
+            assert (std.sys.stat_mode(backup) & 0o777) == 0o444
+            assert (std.sys.stat_mode(root.fstatat_bytes(file, 0)?) & 0o777) == 0o644
+            qput(root, file, "local edit")?
+            qput(root, "deep/new", "created")?
+            assert q_edit(root, q, "add", [file.clone()])? == 2
+            assert read_image(root, qbackup(q, "x", file), false)?.data == data
+            qunlink(root, file)?
+            assert q_edit(root, q, "remove", [file.clone(), b"deep/new", b"--", b"-flag"])? == 0
+            assert read_image(root, file, false)?.data == data
+            assert !qexists(root, "deep/new")
+            assert !qexists(root, ".pc/x")
+            assert !qexists(root, ".pc/x~refresh")
+        }
+    }
+}
+
+test "edit commands reject symlinks, reserved paths and unsafe components without losing other adds" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-edit-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { pc: b"state", patches: b"queue", applied: [b"x"], names: [b"x"], raw: b"x\n" }
+        qput(root, "other/real", "intact")?
+        qput(root, "state/x/.timestamp", "")?
+        let link = Image { exists: true, mode: 0o120000, data: b"other" }
+        save(root, "alias", link, true, 4096, 0)?
+        save(root, "state/x/trap", Image { exists: true, mode: 0o120000, data: b"../../other" }, true, 4096, 0)?
+        provide { std.sys.Stdio.Capture } {
+            assert q_edit(root, q, "add", [b"alias", b"state/w", b"queue/p", b"ok", b"ok"])? == 1
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stdout_bytes(),
+                                "File state/w is located below state/\nFile queue/p is located below queue/\nFile ok added to patch x\n")
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stderr_bytes(),
+                                "Cannot add symbolic link alias\nFile ok is already in patch x\n")
+            assert q_edit(root, q, "add", [b"alias/real", b"trap/real", b"../bad", b"/bad"])? == 1
+            assert q_edit(root, q, "remove", [b".timestamp"])? == 1
+            assert qexists(root, "state/x/.timestamp")
+            assert !qexists(root, "state/x/alias")
+            assert qexists(root, "state/x/ok")
+            assert std.bytes.eq(read_image(root, "other/real", false)?.data, "intact")
+        }
+    }
+}
+
+test "named patch conflicts use the next owner and revert preflights every operand" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-edit-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { applied: [b"a", b"b", b"c"], names: [b"a", b"b", b"c"], raw: b"a\nb\nc\n" }
+        qput(root, ".pc/a/shared", "first")?
+        qput(root, ".pc/b/shared", "second")?
+        qput(root, ".pc/c/shared", "third")?
+        qput(root, ".pc/b/late", "later")?
+        qput(root, "independent", "original")?
+        provide { std.sys.Stdio.Capture } {
+            assert q_edit(root, q, "add", [b"late", b"-Pa", b"shared", b"independent"])? == 1
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stderr_bytes(),
+                                "File late modified by patch b\nFile shared is already in patch a\n")
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stdout_bytes(), "File independent added to patch a\n")
+        }
+        qput(root, "independent", "local")?
+        provide { std.sys.Stdio.Capture } {
+            assert q_edit(root, q, "revert", [b"-P", b"a", b"independent", b"shared", b"other"])? == 1
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stdout_bytes(), "File shared modified by patch b\n")
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stderr_bytes(), "File other is not in patch a\n")
+            assert std.bytes.eq(read_image(root, "independent", false)?.data, "local")
+            assert q_edit(root, q, "remove", [b"-Pa", b"shared"])? == 1
+            assert std.bytes.eq(read_image(root, ".pc/a/shared", false)?.data, "first")
+            assert q_edit(root, q, "revert", [b"-Pa", b"independent"])? == 0
+            assert std.bytes.eq(read_image(root, "independent", false)?.data, "original")
+            assert std.sys.stat_nlink(root.fstatat_bytes("independent", 0)?) == 1
+        }
+    }
+}
+
+test "revert reconstructs modified, deleted and created files at the saved patch revision" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-edit-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { applied: [b"p"], names: [b"p"], raw: b"p\n", subdir: b"src/", down: b"../" }
+        save(root, ".pc/p/src/s", Image { exists: true, mode: 0o751, data: b"red\n" }, true, 4096, 0)?
+        qput(root, ".pc/p/src/d", "gone\n")?
+        qput(root, ".pc/p/src/new file", "")?
+        qput(root, "src/s", "draft\n")?
+        qput(root, "src/d", "returned\n")?
+        qput(root, "patches/p", "--- a/src/s\n+++ b/src/s\n@@ -1 +1 @@\n-red\n+green\n--- a/src/d\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n--- /dev/null\n+++ \"b/src/new file\"\n@@ -0,0 +1 @@\n+added\n")?
+        provide { std.sys.Stdio.Capture } {
+            assert q_edit(root, q, "revert", [b"s", b"s", b"d", b"new file"])? == 0
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stdout_bytes(),
+                                "Changes to src/s in patch p reverted\nFile src/s is unchanged\nChanges to src/d in patch p reverted\nChanges to src/new file in patch p reverted\n")
+        }
+        assert std.bytes.eq(read_image(root, "src/s", false)?.data, "green\n")
+        assert (std.sys.stat_mode(root.fstatat_bytes("src/s", 0)?) & 0o777) == 0o751
+        assert std.bytes.eq(read_image(root, ".pc/p/src/s", false)?.data, "red\n")
+        assert !qexists(root, "src/d")
+        assert std.bytes.eq(read_image(root, "src/new file", false)?.data, "added\n")
+        assert !qexists(root, ".pc/p~refresh")
+    }
+}
+
+test "revert honors strip and reverse and never follows a replacement symlink" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-edit-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { applied: [b"p"], names: [b"p"], raw: b"p -p0 -R\n", positions: [0] }
+        qput(root, ".pc/p/local", "right\n")?
+        qput(root, "patches/p", "--- local\n+++ local\n@@ -1 +1 @@\n-left\n+right\n")?
+        qput(root, "target", "preserved\n")?
+        save(root, "local", Image { exists: true, mode: 0o120000, data: b"target" }, true, 4096, 0)?
+        provide { std.sys.Stdio.Capture } {
+            assert q_edit(root, q, "revert", [b"local"])? == 0
+        }
+        assert std.bytes.eq(read_image(root, "target", false)?.data, "preserved\n")
+        assert std.bytes.eq(read_image(root, "local", false)?.data, "left\n")
+    }
+}
+
+test "revert understands context hunks with omitted sides and missing final newlines" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-edit-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { applied: [b"p"], names: [b"p"], raw: b"p\n" }
+        qput(root, ".pc/p/plus", "tail\n")?
+        qput(root, ".pc/p/minus", "head\ntail\n")?
+        qput(root, ".pc/p/swap", "was")?
+        qput(root, "patches/p", "*** a/plus\n--- b/plus\n***************\n*** 1 ****\n--- 1,2 ----\n+ head\n  tail\n*** a/minus\n--- b/minus\n***************\n*** 1,2 ****\n  head\n- tail\n--- 1 ----\n*** a/swap\n--- b/swap\n***************\n*** 1 ****\n! was\n\\ No newline at end of file\n--- 1 ----\n! now\n\\ No newline at end of file\n")?
+        provide { std.sys.Stdio.Capture } {
+            assert q_edit(root, q, "revert", [b"plus", b"minus", b"swap"])? == 0
+        }
+        assert std.bytes.eq(read_image(root, "plus", false)?.data, "head\ntail\n")
+        assert std.bytes.eq(read_image(root, "minus", false)?.data, "head\n")
+        assert std.bytes.eq(read_image(root, "swap", false)?.data, "now")
+        assert (try qparse("*** a/a\n--- b/a\n***************\n*** 1,18446744073709551615 ****\n", 1)).is_err()
+    }
+}
+
+test "revert retains zero-context edits within a file and skips rejected hunks" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-edit-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { applied: [b"p"], names: [b"p"], raw: b"p\n" }
+        qput(root, ".pc/p/plus", "a\nc\n")?
+        qput(root, ".pc/p/minus", "a\nb\nc\n")?
+        qput(root, ".pc/p/part", "a\nb\nc\n")?
+        qput(root, "patches/p", "--- a/plus\n+++ b/plus\n@@ -1,0 +2 @@\n+b\n--- a/minus\n+++ b/minus\n@@ -2 +1,0 @@\n-b\n--- a/part\n+++ b/part\n@@ -1 +1 @@\n-a\n+A\n@@ -3 +3 @@\n-missing\n+C\n")?
+        provide { std.sys.Stdio.Capture } {
+            assert q_edit(root, q, "revert", [b"plus", b"minus", b"part"])? == 0
+        }
+        assert std.bytes.eq(read_image(root, "plus", false)?.data, "a\nb\nc\n")
+        assert std.bytes.eq(read_image(root, "minus", false)?.data, "a\nc\n")
+        assert std.bytes.eq(read_image(root, "part", false)?.data, "A\nb\nc\n")
+        let patches: Vec<Vec<u8>> = [
+            b"--- a/plus\n+++ b/plus\n@@ -1,0 +2 @@\n+b\n@@ -2 +2,0 @@\n-c\n",
+            b"*** a/plus\n--- b/plus\n***************\n*** 1 ****\n--- 2 ----\n+ b\n***************\n*** 2 ****\n- c\n--- 2 ----\n",
+        ]
+        for data in patches {
+            qput(root, "patches/p", data)?
+            qput(root, "plus", "dirty\n")?
+            provide { std.sys.Stdio.Capture } {
+                assert q_edit(root, q, "revert", [b"plus"])? == 0
+            }
+            assert std.bytes.eq(read_image(root, "plus", false)?.data, "a\nb\n")
+        }
+    }
+}
+
+test "snapshot copies the working tree union once and drops stale contents" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-edit-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { applied: [b"a", b"b"], names: [b"a", b"b"], raw: b"a\nb\n", subdir: b"sub/" }
+        qput(root, ".pc/.snap/stale", "old snapshot")?
+        qput(root, ".pc/a/.timestamp", "")?
+        qput(root, ".pc/a/sub/t", "base")?
+        qput(root, ".pc/a/deleted", "removed")?
+        qput(root, ".pc/b/sub/t", "intermediate")?
+        qput(root, ".pc/b/added", "")?
+        qput(root, "added", "new")?
+        save(root, "sub/t", Image { exists: true, mode: 0o555, data: b"live" }, true, 4096, 0)?
+        assert q_edit(root, q, "snapshot", [])? == 0
+        assert !qexists(root, ".pc/.snap/stale")
+        assert !qexists(root, ".pc/.snap/.timestamp")
+        assert read_image(root, ".pc/.snap/deleted", false)?.data.is_empty()
+        assert std.bytes.eq(read_image(root, ".pc/.snap/added", false)?.data, "new")
+        assert (std.sys.stat_mode(root.fstatat_bytes(".pc/.snap/sub/t", 0)?) & 0o777) == 0o555
+        assert (std.sys.stat_mode(root.fstatat_bytes("sub/t", 0)?) & 0o777) == 0o555
+        assert std.sys.stat_nlink(root.fstatat_bytes("sub/t", 0)?) == 1
+        qput(root, "sub/t", "changed")?
+        assert std.bytes.eq(read_image(root, ".pc/.snap/sub/t", false)?.data, "live")
+        assert q_edit(root, q, "snapshot", [b"-d"])? == 0
+        assert q_edit(root, q, "snapshot", [b"-d"])? == 0
+        assert !qexists(root, ".pc/.snap")
+        assert std.bytes.eq(read_image(root, ".pc/b/sub/t", false)?.data, "intermediate")
+    }
+}
+
+test "edit and vi keep tracked deletions and remove unused additions even on editor failure" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-edit-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { applied: [b"p"], names: [b"p"], raw: b"p\n", subdir: b"src/" }
+        qput(root, "src/keep", "preserve")?
+        let fail_env = std.sys.EnvMap.empty().set("EDITOR", "/bin/false")?
+        provide { std.sys.Env.Fixed(move fail_env), std.sys.Stdio.Capture } {
+            assert q_edit(root, q, "edit", [b"keep", b"unused"])? == 1
+            assert !qexists(root, ".pc/p/src/unused")
+            assert std.bytes.eq(read_image(root, ".pc/p/src/keep", false)?.data, "preserve")
+            assert q_edit(root, q, "vi", [b"keep"])? == 1
+        }
+        let cmp_env = std.sys.EnvMap.empty().set("EDITOR", "/usr/bin/cmp -s /dev/null/operand")?
+        provide { std.sys.Env.Fixed(move cmp_env), std.sys.Stdio.Capture } {
+            assert q_edit(root, q, "edit", [b"keep"])? == 2
+        }
+        qunlink(root, "src/keep")?
+        let ok_env = std.sys.EnvMap.empty().set("EDITOR", "/bin/true")?
+        provide { std.sys.Env.Fixed(move ok_env), std.sys.Stdio.Capture } {
+            assert q_edit(root, q, "vi", [b"keep"])? == 0
+            assert qexists(root, ".pc/p/src/keep")
+            assert !qexists(root, "src/keep")
+            assert q_edit(root, q, "edit", [b"absent"])? == 1
+            assert !qexists(root, ".pc/p/src/absent")
+            save(root, "src/keep", Image { exists: true, mode: 0o120000, data: b"target" }, true, 4096, 0)?
+            assert q_edit(root, q, "edit", [b"keep"])? == 1
+            assert std.bytes.eq(read_image(root, ".pc/p/src/keep", false)?.data, "preserve")
+        }
+    }
+}
+
+test "edit option errors are diagnosed before looking up an applied patch" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-edit-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        provide { std.sys.Stdio.Capture } {
+            assert q_edit(root, Q {}, "add", [b"-P"])? == 1
+            assert q_edit(root, Q {}, "vi", [b"-P", b"p", b"x"])? == 1
+            assert q_edit(root, Q {}, "snapshot", [b"extra"])? == 1
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stdout_bytes(),
+                                "Usage: quilt add [-P patch] {file} ...\nUsage: quilt edit file ...\nUsage: quilt snapshot [-d]\n")
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stderr_bytes(),
+                                "getopt: option requires an argument -- 'P'\ngetopt: invalid option -- 'P'\n")
+            assert !qexists(root, ".pc")
+        }
+    }
+}

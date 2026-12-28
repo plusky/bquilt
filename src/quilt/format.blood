@@ -1,0 +1,402 @@
+namespace bquilt
+
+priv fn qfmt_line(src: [u8], mut at: u64) -> [u8] from { src } {
+    let start = at
+    if start == src.len() { return src[start..] }
+    let end = std.bytes.next_line(src, mut at)
+    src[start..end]
+}
+
+priv fn qfmt_epoch(stamp: [u8]) -> bool {
+    // GNU patch allows for a missing or inaccurate zone on either side of the epoch.
+    let ctime = stamp.len() == 24 && stamp[3] == ' ' && stamp[19] == ' '
+    let day: i64 = if stamp.starts_with("1969-12-30") { -2 }
+        else if stamp.starts_with("1969-12-31") { -1 }
+        else if stamp.starts_with("1970-01-01") { 0 }
+        else if stamp.starts_with("1970-01-02") { 1 }
+        else if ctime && stamp.ends_with("1969") && std.bytes.eq(stamp[4..10], "Dec 31") { -1 }
+        else if ctime && stamp.ends_with("1970") && std.bytes.eq(stamp[4..10], "Jan  1") { 0 }
+        else { return false }
+    if stamp.len() == 10 { return day >= -1 }
+    if stamp.len() < 19 || (stamp[10] != ' ' && stamp[10] != 'T') ||
+        stamp[13] != ':' || stamp[16] != ':' { return false }
+    let .Some(hour) = number(stamp[11..13]) else { return false }
+    let .Some(minute) = number(stamp[14..16]) else { return false }
+    let .Some(second) = number(stamp[17..19]) else { return false }
+    if hour > 23 || minute > 59 || second > 59 { return false }
+    let time = day * 86400 + (hour * 3600 + minute * 60 + second).to_i64()
+    let p: u64 = if ctime { 24 } else { 19 }
+    if p < stamp.len() && stamp[p] == '.' {
+        p += 1
+        let start = p
+        while p < stamp.len() && stamp[p] >= '0' && stamp[p] <= '9' { p += 1 }
+        if p == start { return false }
+    }
+    while p < stamp.len() && space(stamp[p]) { p += 1 }
+    let zone = stamp[p..]
+    if zone.len() > 0 && !std.bytes.eq(zone, "Z") && !std.bytes.eq(zone, "UTC") &&
+        !std.bytes.eq(zone, "GMT") {
+        if (zone.len() != 5 && (zone.len() != 6 || zone[3] != ':')) ||
+            (zone[0] != '+' && zone[0] != '-') { return false }
+        let .Some(h) = number(zone[1..3]) else { return false }
+        let .Some(m) = number(zone[zone.len() - 2..]) else { return false }
+        if h > 23 || m > 59 { return false }
+        let offset = (h * 3600 + m * 60).to_i64()
+        time += if zone[0] == '-' { offset } else { -offset }
+    }
+    time > -25 * 3600 && time < 26 * 3600
+}
+
+priv fn qfmt_name(line: [u8], at: u64, index: bool, empty: bool) -> Vec<u8> fails { BadPatch } {
+    let p: u64 = 0
+    while p < line.len() && space(line[p]) { p += 1 }
+    let name = if p < line.len() && line[p] == '"' {
+        let .Some(path) = quoted(line, mut p) else {
+            fail BadPatch { at, reason: "bad quoted filename" }
+        }
+        move path
+    } else {
+        let start = p
+        p = line.find_byte(p, line.len(), '\t')
+        if !index && p == line.len() {
+            p = start
+            while p < line.len() && !space(line[p]) { p += 1 }
+        }
+        bytes(line[start..p])
+    }
+    while p < line.len() && space(line[p]) { p += 1 }
+    if empty && qfmt_epoch(line[p..]) { return [] }
+    name
+}
+
+priv fn qfmt_paths(mut f: FilePatch, index: [u8], strip: u64, at: u64) fails { BadPatch } {
+    let old_null = f.old.is_empty() || std.bytes.eq(f.old, "/dev/null")
+    let new_null = f.new.is_empty() || std.bytes.eq(f.new, "/dev/null")
+    f.old = strip_path(f.old, strip)
+    f.new = strip_path(f.new, strip)
+    if f.old.is_empty() && f.new.is_empty() && !f.rename && index.len() > 0 {
+        if !old_null { f.old = strip_path(index, strip) }
+        if !new_null { f.new = strip_path(index, strip) }
+    }
+    // Stripping a short name must not turn an ordinary edit into a deletion.
+    if !f.rename && !old_null && f.old.is_empty() { f.old = f.new.clone() }
+    if !f.rename && !new_null && f.new.is_empty() { f.new = f.old.clone() }
+    if (f.old.is_empty() && f.new.is_empty()) || (f.rename && (f.old.is_empty() || f.new.is_empty())) {
+        fail BadPatch { at, reason: "missing filename" }
+    }
+    if (!f.old.is_empty() && !safe_path(f.old)) || (!f.new.is_empty() && !safe_path(f.new)) {
+        fail BadPatch { at, reason: "unsafe filename" }
+    }
+}
+
+priv fn qfmt_unified(mut patch: Patch, src: [u8], mut at: u64, index: [u8], strip: u64)
+    fails { BadPatch }
+{
+    let start = at
+    at = line_end(src, at)
+    while at < src.len() {
+        let rest = src[at..]
+        if rest.starts_with("Index:") || rest.starts_with("diff ") || rest.starts_with("***") { break }
+        at = line_end(src, at)
+    }
+    let bare = src[start..].starts_with("@@ -")
+    let extra: Vec<u8> = []
+    if bare { extra.push_str("--- i\n+++ i\n") }
+    let prefix = extra.len()
+    let block = src[start..at]
+    let tail = block.len()
+    while tail > 0 && block[tail - 1] != '\n' { tail -= 1 }
+    let marker = tail < block.len() && block[tail] == '\\'
+    if bare || marker {
+        extra.push_bytes(block)
+        if marker { extra.push('\n') }
+    }
+    let input = if extra.is_empty() { block } else { extra.view_of() }
+    let parsed = parse(input, 0) catch {
+        BadPatch { at: pos, reason } => fail BadPatch { at: start + sub_floor(pos, prefix), reason },
+    }
+    let pos = prefix
+    for f in mut parsed.files {
+        let first = pos == prefix
+        if bare && first { f.old = bytes(index); f.new = bytes(index) }
+        while pos < input.len() && !input[pos..].starts_with("@@ -") {
+            let offset = start + sub_floor(pos, prefix)
+            let line = qfmt_line(input, mut pos)
+            if line.starts_with("--- ") {
+                f.old = qfmt_name(line[4..], offset, false, creates(f))?
+            } else if line.starts_with("+++ ") {
+                f.new = qfmt_name(line[4..], offset, false, deletes(f))?
+            } else if line.starts_with("diff --git a/") {
+                let sep = line.find(11, line.len(), " b/")
+                if sep < line.len() {
+                    f.old = bytes(line[11..sep])
+                    f.new = bytes(line[sep + 1..])
+                }
+            }
+        }
+        for h in mut f.hunks {
+            let header = qfmt_line(input, mut pos)
+            let bad = BadPatch { at: start + sub_floor(pos, prefix), reason: "bad hunk range" }
+            if !header.starts_with("@@ -") || h.text.len() > input.len() - pos { fail bad }
+            // A zero-length range names the gap after line N, at zero-based index N.
+            if h.before.is_empty() || h.after.is_empty() {
+                let p: u64 = 4
+                let .Some(old) = decimal(header, mut p) else { fail bad }
+                p = header.find_byte(p, header.len(), '+')
+                if p == header.len() { fail bad }
+                p += 1
+                let .Some(new) = decimal(header, mut p) else { fail bad }
+                if h.before.is_empty() { h.old_line = old }
+                if h.after.is_empty() { h.new_line = new }
+            }
+            if h.old_line >= std.i64.MAX.to_u64() || h.new_line >= std.i64.MAX.to_u64() { fail bad }
+            pos += h.text.len()
+        }
+        qfmt_paths(mut f, if first { index } else { index[..0] }, strip, start)?
+    }
+    patch.warnings.append_move(move parsed.warnings)
+    patch.files.append_move(move parsed.files)
+}
+
+@derive(Copy)
+priv struct QFmtRange {
+    first: u64,
+    count: u64,
+}
+
+priv fn qfmt_range(line: [u8], mut p: u64, at: u64) -> QFmtRange fails { BadPatch } {
+    let bad = BadPatch { at, reason: "bad line range" }
+    let .Some(first) = decimal(line, mut p) else { fail bad }
+    let last = first
+    if p < line.len() && line[p] == ',' {
+        p += 1
+        let .Some(n) = decimal(line, mut p) else { fail bad }
+        if first == 0 || n < first { fail bad }
+        last = n
+    }
+    if last >= std.i64.MAX.to_u64() { fail bad }
+    QFmtRange { first, count: if first == 0 { 0 } else { last - first + 1 } }
+}
+
+priv struct QFmtSide {
+    lines: Vec<Line> = [],
+    shared: Vec<Line> = [],
+    prefix: u64 = 0,
+    suffix: u64 = 0,
+    replaced: bool = false,
+}
+
+priv fn qfmt_side(src: [u8], base: u64, mut at: u64, count: u64, tag: u8) -> QFmtSide fails { BadPatch } {
+    let side = QFmtSide {}
+    let context = tag == '-' || tag == '+'
+    while side.lines.len() < count {
+        let start = at
+        let end = line_end(src, at)
+        let bad = BadPatch { at, reason: "bad line in hunk" }
+        if end == start || src[end - 1] != '\n' { fail bad }
+        let c = src[start]
+        let shared = context && (c == ' ' || c == '\n')
+        let skip: u64 = 2
+        if end - start <= 2 { skip = end - start - 1 }
+        else if end - start < 3 || src[start + 1] != ' ' { fail bad }
+        if !shared && c != tag {
+            if !context || c != '!' { fail bad }
+            side.replaced = true
+        }
+        at = end
+        if at < src.len() && src[at] == '\\' {
+            at = line_end(src, at)
+            end -= 1
+        }
+        let span = Line { start: start + skip - base, end: end - base }
+        if shared {
+            if side.shared.len() == side.lines.len() { side.prefix += 1 } else { side.suffix += 1 }
+            side.shared.push(span)
+        } else { side.suffix = 0 }
+        side.lines.push(span)
+    }
+    side
+}
+
+priv fn qfmt_context_range(src: [u8], mut at: u64, old: bool) -> QFmtRange fails { BadPatch } {
+    let start = at
+    let line = qfmt_line(src, mut at)
+    let bad = BadPatch { at: start, reason: "bad context hunk header" }
+    if !line.starts_with(if old { "*** " } else { "--- " }) { fail bad }
+    let p: u64 = 4
+    let range = qfmt_range(line, mut p, start)?
+    if !std.bytes.eq(line[p..], if old { " ****" } else { " ----" }) { fail bad }
+    range
+}
+
+priv fn qfmt_copy(src: [u8], mut out: Vec<u8>, mut lines: [Line], mut pos: u64, stop: u64) {
+    while pos < lines.len() && lines[pos].start < stop {
+        let line = lines[pos]
+        let start = out.len()
+        out.push_bytes(src[line.start..line.end])
+        lines[pos] = Line { start, end: out.len() }
+        if start == out.len() { out.push(0) }
+        pos += 1
+    }
+}
+
+priv fn qfmt_context(src: [u8], mut at: u64) -> Hunk fails { BadPatch } {
+    let bad = BadPatch { at, reason: "inconsistent context hunk" }
+    let heading = qfmt_line(src, mut at)
+    let old = qfmt_context_range(src, mut at, true)?
+    let base = at
+    let omit_old = src[at..].starts_with("--- ")
+    let a = if omit_old { QFmtSide {} } else { qfmt_side(src, base, mut at, old.count, '-')? }
+    let new = qfmt_context_range(src, mut at, false)?
+    let omit_new = !omit_old && !a.replaced && (a.shared.len() == new.count ||
+        (new.count == 1 && a.shared.is_empty())) && !src[at..].starts_with("+ ")
+    let b = if omit_new { QFmtSide {} } else { qfmt_side(src, base, mut at, new.count, '+')? }
+    let text: Vec<u8> = []
+    // Context diffs omit a half containing only unchanged lines.
+    if omit_old {
+        if b.replaced || (b.shared.len() != old.count && !(old.count == 1 && b.shared.is_empty())) { fail bad }
+        a.lines = move b.shared
+        a.prefix = b.prefix
+        a.suffix = b.suffix
+    } else if omit_new {
+        b.lines = move a.shared
+    } else {
+        if a.shared.len() != b.shared.len() { fail bad }
+        // Merge and reject generation identify context by the same ordered span on both sides.
+        let body = src[base..at]
+        let left: u64 = 0
+        let right: u64 = 0
+        for i in 0..a.shared.len() {
+            let x = a.shared[i]
+            let y = b.shared[i]
+            if !std.bytes.eq(body[x.start..x.end], body[y.start..y.end]) { fail bad }
+            qfmt_copy(body, mut text, mut a.lines.view_of_mut(), mut left, x.start)
+            qfmt_copy(body, mut text, mut b.lines.view_of_mut(), mut right, y.start)
+            qfmt_copy(body, mut text, mut a.lines.view_of_mut(), mut left, x.start + 1)
+            b.lines[right] = a.lines[left - 1]
+            right += 1
+        }
+        qfmt_copy(body, mut text, mut a.lines.view_of_mut(), mut left, body.len())
+        qfmt_copy(body, mut text, mut b.lines.view_of_mut(), mut right, body.len())
+        a.prefix = std.num.min(a.prefix, b.prefix)
+        a.suffix = std.num.min(a.suffix, b.suffix)
+    }
+    if a.lines.len() == a.prefix + a.suffix && b.lines.len() == a.prefix + a.suffix { fail bad }
+    if omit_old || omit_new { text = bytes(src[base..at]) }
+    let h = Hunk {
+        old_line: if a.lines.is_empty() { old.first } else { sub_floor(old.first, 1) },
+        new_line: if b.lines.is_empty() { new.first } else { sub_floor(new.first, 1) },
+        text: move text, before: move a.lines, after: move b.lines,
+        prefix: a.prefix, suffix: a.suffix,
+    }
+    if heading.starts_with("*************** ") { h.function = bytes(heading[16..]) }
+    h
+}
+
+priv fn qfmt_normal(src: [u8], mut at: u64) -> Hunk fails { BadPatch } {
+    let start = at
+    let bad = BadPatch { at, reason: "bad normal diff command" }
+    let line = qfmt_line(src, mut at)
+    let p: u64 = 0
+    let old = qfmt_range(line, mut p, start)?
+    if p == line.len() { fail bad }
+    let op = line[p]
+    p += 1
+    let new = qfmt_range(line, mut p, start)?
+    if p != line.len() || (op != 'a' && op != 'c' && op != 'd') ||
+        (op == 'a' && old.count > 1) || (op == 'd' && new.count > 1) ||
+        (op != 'a' && old.count == 0) || (op != 'd' && new.count == 0) { fail bad }
+    let base = at
+    let a = qfmt_side(src, base, mut at, if op == 'a' { 0 } else { old.count }, '<')?
+    if op == 'c' && !std.bytes.eq(qfmt_line(src, mut at), "---") { fail bad }
+    let b = qfmt_side(src, base, mut at, if op == 'd' { 0 } else { new.count }, '>')?
+    Hunk {
+        old_line: if op == 'a' { old.first } else { old.first - 1 },
+        new_line: if op == 'd' { new.first } else { new.first - 1 },
+        text: bytes(src[base..at]), before: move a.lines, after: move b.lines,
+    }
+}
+
+priv fn qfmt_digit(src: [u8], at: u64) -> bool {
+    at < src.len() && src[at] >= '0' && src[at] <= '9'
+}
+
+priv fn qfmt_read(src: [u8], strip: u64) -> Patch fails { BadPatch } {
+    let patch = Patch {}
+    let at: u64 = 0
+    let header = src.len()
+    let index: Vec<u8> = []
+    while at < src.len() {
+        let start = at
+        let line = qfmt_line(src, mut at)
+        if line.starts_with("Index:") {
+            index = qfmt_name(line[6..], start, true, false)?
+            header = std.num.min(header, start)
+            continue
+        }
+        if line.starts_with("diff ") && !line.starts_with("diff --git ") {
+            header = std.num.min(header, start)
+            continue
+        }
+        if line.starts_with("diff --git ") || line.starts_with("--- ") || line.starts_with("+++ ") ||
+            (!index.is_empty() && line.starts_with("@@ -")) {
+            at = start
+            qfmt_unified(mut patch, src, mut at, index, strip)?
+        } else if line.starts_with("*** ") || (!index.is_empty() && line.starts_with("***************")) {
+            let f = FilePatch {}
+            let second = at
+            let end = at
+            let next = qfmt_line(src, mut end)
+            let named = line.starts_with("*** ")
+            if named && (!next.starts_with("--- ") || !src[end..].starts_with("***************")) { continue }
+            at = if named { end } else { start }
+            while src[at..].starts_with("***************") { f.hunks.push(qfmt_context(src, mut at)?) }
+            if named {
+                f.old = qfmt_name(line[4..], start, false, creates(f))?
+                f.new = qfmt_name(next[4..], second, false, deletes(f))?
+            } else {
+                f.old = index.clone()
+                f.new = index.clone()
+            }
+            qfmt_paths(mut f, index, strip, start)?
+            patch.files.push(move f)
+        } else if !index.is_empty() && qfmt_digit(src, start) {
+            let f = FilePatch { old: index.clone(), new: index.clone() }
+            at = start
+            while qfmt_digit(src, at) { f.hunks.push(qfmt_normal(src, mut at)?) }
+            qfmt_paths(mut f, index, strip, start)?
+            patch.files.push(move f)
+        } else { continue }
+        header = std.num.min(header, start)
+        index.clear()
+    }
+    if !patch.files.is_empty() { patch.header = bytes(src[..header]) }
+    patch
+}
+
+priv fn qparse(src: [u8], strip: u64) -> Patch fails { BadPatch } {
+    let at: u64 = 0
+    let indexed = false
+    while at < src.len() {
+        let start = at
+        let line = qfmt_line(src, mut at)
+        if line.starts_with("Index:") { indexed = true }
+        if !line.starts_with("--- ") && !line.starts_with("*** ") && !line.starts_with("diff --git ") &&
+            !(indexed && (qfmt_digit(src, start) || line.starts_with("@@ -") ||
+                line.starts_with("***************"))) { continue }
+        // A CR in the body alone belongs to the file.
+        if !src[start..at].ends_with("\r\n") { break }
+        let clean = bytes(src[..start])
+        at = start
+        while at < src.len() {
+            let end = line_end(src, at)
+            if src[at..end].ends_with("\r\n") {
+                clean.push_bytes(src[at..end - 2])
+                clean.push('\n')
+            } else { clean.push_bytes(src[at..end]) }
+            at = end
+        }
+        return qfmt_read(clean, strip)?
+    }
+    qfmt_read(src, strip)?
+}

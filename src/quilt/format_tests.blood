@@ -1,0 +1,106 @@
+namespace bquilt
+
+test "quilt preserves gap positions in both directions" {
+    let p = qparse("--- a/n\n+++ b/n\n@@ -1,0 +2 @@\n+blue\n@@ -4 +4,0 @@\n-old\n", 1)?
+    let f = p.files[0]
+    assert f.hunks[0].old_line == 1 && f.hunks[0].new_line == 1
+    assert f.hunks[1].old_line == 3 && f.hunks[1].new_line == 4
+    let a = "red\ngold\ngreen\nold\nend\n"
+    let b = "red\nblue\ngold\ngreen\nend\n"
+    assert std.bytes.eq(apply_file(f, a, true, false, 0, false).data, b)
+    assert std.bytes.eq(apply_file(f, b, true, true, 0, false).data, a)
+    let z = qparse("Index: d/n\n@@ -0,0 +1 @@\n+x\n@@ -1 +1,0 @@\n-y\n", 1)?
+    assert z.files[0].hunks[0].old_line == 0 && z.files[0].hunks[1].new_line == 1
+}
+
+test "quilt distinguishes epoch deletions from empty files" {
+    let p = qparse("--- a/gone\n+++ b/gone\t1969-12-31 16:00:00.000000000 -0800\n@@ -1 +0,0 @@\n-a\n--- a/empty\n+++ b/empty\t1970-01-02 02:00:00 +0000\n@@ -1 +0,0 @@\n-b\n", 1)?
+    assert p.files.len() == 2
+    assert apply_file(p.files[0], "a\n", true, false, 0, false).deleted
+    assert !apply_file(p.files[1], "b\n", true, false, 0, false).deleted
+    let short = qparse("--- d/f\n+++ f\n@@ -1 +0,0 @@\n-x\n", 1)?
+    assert std.bytes.eq(short.files[0].new, "f")
+    let c = qparse("*** a/made\t1970-01-01 05:30:00 +0530\n--- b/made\n***************\n*** 0 ****\n--- 1 ----\n+ hi\n", 1)?
+    assert c.files[0].old.is_empty() && c.files[0].hunks[0].old_line == 0
+    assert std.bytes.eq(apply_file(c.files[0], "", false, false, 0, false).data, "hi\n")
+}
+
+test "quilt parses byte paths and leaves header-like content alone" {
+    let p = qparse(b"note\n\nIndex: b/a b\xff\n====\n--- a/a b\xff\tstamp\n+++ \"b/a b\\377\"\tstamp\n@@ -1 +1 @@\n--- x\tref\n+++ y\tref\n@@ -3 +3 @@\n-last\n+tail\n\\ No newline at end of file", 1)?
+    assert std.bytes.eq(p.header, "note\n\n")
+    let f = p.files[0]
+    assert std.bytes.eq(f.old, b"a b\xff") && f.old == f.new
+    assert std.bytes.eq(apply_file(f, "-- x\tref\nkeep\nlast\n", true, false, 0, false).data, "++ y\tref\nkeep\ntail")
+    let g = qparse("diff --git a/name here b/name here\nold mode 100644\nnew mode 100755\n", 1)?
+    assert std.bytes.eq(g.files[0].new, "name here") && g.files[0].new_mode == 0o100755
+}
+
+test "quilt strips transport CRs while preserving CRs in file data" {
+    let p = qparse("Index: d/f\r\n--- f\r\n+++ f\r\n@@ -1 +1 @@\r\n-a\r\n+b\r\n", 1)?
+    assert std.bytes.eq(p.files[0].old, "f")
+    assert std.bytes.eq(apply_file(p.files[0], "a\n", true, false, 0, false).data, "b\n")
+    let body = qparse("--- d/f\n+++ d/f\n@@ -1 +1 @@\n-a\r\n+b\r\n", 1)?
+    assert std.bytes.eq(apply_file(body.files[0], "a\r\n", true, false, 0, false).data, "b\r\n")
+    let legacy = qparse("--- d/f\n+++ d/f\tThu Jan  1 00:00:00 1970\n@@ -1 +0,0 @@\n-x\n", 1)?
+    assert legacy.files[0].new.is_empty()
+}
+
+test "quilt context omissions reconstruct only the shared lines" {
+    let p = qparse("*** a/test\n--- b/test\n*************** near\n*** 1,2 ****\n--- 1,3 ----\n  x\n+ extra\n  y\n***************\n*** 4,6 ****\n  a\n- discard\n  b\n--- 5,6 ----\n", 1)?
+    let f = p.files[0]
+    assert f.hunks.len() == 2 && std.bytes.eq(f.hunks[0].function, "near")
+    for h in f.hunks { assert h.prefix == 1 && h.suffix == 1 }
+    let a = "x\ny\nz\na\ndiscard\nb\n"
+    let b = "x\nextra\ny\nz\na\nb\n"
+    assert std.bytes.eq(apply_file(f, a, true, false, 0, false).data, b)
+    assert std.bytes.eq(apply_file(f, b, true, true, 0, false).data, a)
+}
+
+test "quilt context replacements preserve unterminated bytes" {
+    let p = qparse(b"Index: \"d/a\\tb\"\n***************\n*** 1,3 ****\n  same\n\n! \xff\n\\ no LF\n--- 1,3 ----\n  same\n\n! \x80\n\\ no LF", 1)?
+    assert std.bytes.eq(p.files[0].old, "a\tb")
+    let result = apply_file(p.files[0], b"same\n\n\xff", true, false, 0, false)
+    assert std.bytes.eq(result.data, b"same\n\n\x80")
+    let d = qparse("*** a/t\n--- /dev/null\n***************\n*** 1 ****\n- last\n--- 0 ----\n", 1)?
+    assert apply_file(d.files[0], "last\n", true, false, 0, false).deleted
+}
+
+test "quilt reads normal commands and mixed patch formats in order" {
+    let p = qparse("Index: src/file one\n====\n1a2\n> added\n3,4d3\n< remove\n< me\n5c4,5\n< old\n\\ no LF\n---\n> split\n> end\n\\ no LF\n*** a/t\n--- b/t\n***************\n*** 4 ****\n--- 5 ----\n+ fifth\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-x\n+y\n", 1)?
+    assert p.files.len() == 3 && std.bytes.eq(p.files[0].new, "file one")
+    let f = p.files[0]
+    assert f.hunks.len() == 3 && f.hunks[0].old_line == 1 && f.hunks[1].new_line == 3
+    let a = "a\nb\nremove\nme\nold"
+    let b = "a\nadded\nb\nsplit\nend"
+    assert std.bytes.eq(apply_file(f, a, true, false, 0, false).data, b)
+    assert std.bytes.eq(apply_file(f, b, true, true, 0, false).data, a)
+    assert p.files[1].hunks[0].old_line == 4 && p.files[1].hunks[0].new_line == 4
+    assert std.bytes.eq(p.files[2].old, "f")
+}
+
+test "quilt rejects malformed ranges, truncated lines and unsafe names" {
+    assert (try qparse("Index: f\n0a1,18446744073709551615\n> x\n", 0)).is_err()
+    assert (try qparse("Index: f\n2,1c1\n< x\n---\n> y\n", 0)).is_err()
+    assert (try qparse("Index: f\n1c1\n< x\n---\n> y", 0)).is_err()
+    assert (try qparse("Index: f\n1c1\n< x\n> y\n", 0)).is_err()
+    assert (try qparse("Index: f\n***************\n*** 1 ****\n! x\n--- 1 ----\n", 0)).is_err()
+    assert (try qparse("Index: f\n***************\n*** 1,2 ****\n  x\n! old\n--- 1,2 ----\n  y\n! new\n", 0)).is_err()
+    assert (try qparse("Index: f\n***************\n*** 2,4 ****\n--- 2 ----\n+ x\n", 0)).is_err()
+    assert (try qparse("--- a/x\n+++ b/x\n@@ -18446744073709551615,0 +1 @@\n+x\n", 1)).is_err()
+    assert (try qparse("Index: a/../f\n0a1\n> x\n", 1)).is_err()
+    assert (try qparse("--- a/x\n+++ \"b/x\\000bad\"\n@@ -1 +1 @@\n-x\n+y\n", 1)).is_err()
+}
+
+test "quilt truncations return only complete spans" {
+    let src = b"*** a/f\n--- b/f\n***************\n*** 1,2 ****\n  x\n- y\n--- 1 ----\nIndex: d/a\n2c2\n< b\n---\n> a\n\\ marker\n--- a/n\n+++ b/n\n@@ -1 +1 @@\n-y\n+x\n\\ marker"
+    for cut in 0..=src.len() {
+        let p = qparse(src[..cut], 1) ?? { continue }
+        for f in p.files {
+            for h in f.hunks {
+                assert h.prefix + h.suffix <= h.before.len() && h.prefix + h.suffix <= h.after.len()
+                for span in h.before { assert span.start <= span.end && span.end <= h.text.len() }
+                for span in h.after { assert span.start <= span.end && span.end <= h.text.len() }
+            }
+        }
+    }
+}

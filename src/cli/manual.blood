@@ -1,0 +1,262 @@
+namespace bquilt
+
+priv const COMMANDS: str = "add annotate applied completions delete diff edit files fold fork graph grep header import mail man new next patches pop previous push refresh remove rename revert series setup snapshot top unapplied upgrade vi"
+
+priv fn manual_entry(cmd: str) -> (str, str, str) {
+    if cmd == "add" { return ("track files in a patch", "Save the current contents before editing. A file that does not exist yet can be added before creating it.", "add src/file.c") }
+    if cmd == "annotate" { return ("show which patch introduced each line", "Read the file history through the selected patch. The numbers next to lines refer to the patch list.", "annotate src/file.c") }
+    if cmd == "applied" { return ("list applied patches", "Print the applied prefix of the series, optionally through PATCH.", "applied") }
+    if cmd == "completions" { return ("generate shell completions", "Write a completion script to standard output. Save it as bquilt for Bash, _bquilt for Zsh or bquilt.fish for Fish in the shell completion directory.", "completions bash > bquilt.bash") }
+    if cmd == "delete" { return ("remove a patch from the series", "Default to the top patch. Restore its saved files before removing the entry. The patch file stays on disk unless requested otherwise.", "delete -n") }
+    if cmd == "diff" { return ("show changes in tracked files", "Compare the working files with their backups. By default show changes belonging to the top patch. Limit the output by naming files.", "diff -z") }
+    if cmd == "edit" || cmd == "vi" { return ("track files and open an editor", "Add files to the top patch before editing them. Run refresh to record the edits.", "$cmd src/file.c") }
+    if cmd == "files" { return ("list files touched by patches", "Default to the top patch. Use a patch name to inspect an earlier patch.", "files -al") }
+    if cmd == "fold" { return ("apply a diff to the top patch", "Read a patch from standard input. Its changes become part of the working files. Review them with diff before running refresh.", "fold -p1 < fix.patch") }
+    if cmd == "fork" { return ("work on a copy of the top patch", "Replace the top entry with a copy under a new name. Leave the original patch file available for comparison.", "fork revised.patch") }
+    if cmd == "graph" { return ("show patch dependencies", "Write a Graphviz graph of dependencies to standard output. By default dependencies reflect files modified in common.", "graph --all --reduce") }
+    if cmd == "grep" { return ("search the source tree", "Pass the pattern and options to grep. With no file operands, search the tree while excluding patch and backup directories.", "grep -n CONFIG_DEBUG") }
+    if cmd == "header" { return ("read or edit a patch header", "Print the text preceding the diff in PATCH or the top patch. Append and replace read from standard input.", "header -e") }
+    if cmd == "import" { return ("add existing patches to the series", "Copy patch files into the patch directory and insert their names after the top patch. Use push to apply them.", "import -p1 fix.patch") }
+    if cmd == "mail" { return ("prepare a patch series for email", "Select an inclusive range with FIRST and LAST. Use an mbox to inspect the messages before choosing to send them through a sendmail transport.", "mail --mbox review.mbox -m 'Build fixes'") }
+    if cmd == "man" { return ("generate manual pages", "Write a section 1 manual page in roff format to standard output. Omit COMMAND for the main manual.", "man push | man -l -") }
+    if cmd == "new" { return ("start a new patch", "Insert PATCH after the current top and make it the new top. Use add before changing files and refresh afterwards.", "new fix-build.patch") }
+    if cmd == "next" { return ("print the next patch", "Show the first unapplied entry. With PATCH, check that it is unapplied and print its name.", "next") }
+    if cmd == "patches" { return ("find patches affecting files", "List patches that touch any named file in series order.", "patches src/file.c") }
+    if cmd == "pop" { return ("remove applied patches", "Restore files from backups. By default remove one patch. A number removes that many patches. A patch name leaves that patch on top.", "pop -a") }
+    if cmd == "previous" { return ("print the preceding patch", "Show the entry immediately before PATCH or the top patch.", "previous") }
+    if cmd == "push" { return ("apply patches from the series", "Apply the next patch, a count of patches or all entries through PATCH. Quilt mode saves reversible backups and defaults to fuzz 2. Parallel mode defaults to fuzz 0 and saves backups only on failure.", "--rapid push -a --dry-run") }
+    if cmd == "refresh" { return ("record tracked edits in a patch", "Regenerate PATCH or the top patch from its backups and the tracked files. Check the changes with diff before refreshing.", "refresh --no-timestamps") }
+    if cmd == "remove" { return ("stop tracking files in a patch", "Restore the files from their backups and remove them from the patch. This discards changes made since add.", "remove src/file.c") }
+    if cmd == "rename" { return ("change the name of a patch", "Rename the patch file and its entries in the stack. Default to the top patch.", "rename revised.patch") }
+    if cmd == "revert" { return ("discard unrecorded file changes", "Reconstruct files from the backup and the recorded patch. Files stay tracked. Use diff -z to inspect edits first.", "revert src/file.c") }
+    if cmd == "series" { return ("list the patch series", "Show the series in application order, including patches that have yet to be applied.", "series -v") }
+    if cmd == "setup" { return ("prepare a source tree and patch series", "Read a series or a supported build recipe, extract its sources and prepare the patch directory. Arbitrary shell commands are refused.", "setup -d work package.spec") }
+    if cmd == "snapshot" { return ("save tracked file contents for comparison", "Save a reference copy of tracked files. Use diff --snapshot to inspect changes since the snapshot.", "snapshot") }
+    if cmd == "top" { return ("print the top patch", "Show the last applied patch. Fail if the stack has no applied patches.", "top") }
+    if cmd == "unapplied" { return ("list unapplied patches", "Print the remaining series entries, optionally starting after PATCH.", "unapplied") }
+    if cmd == "upgrade" { return ("upgrade quilt metadata", "Update the patch database to version 2. Back up the working tree before upgrading an old stack.", "upgrade") }
+    ("", "", "")
+}
+
+priv fn doc_options(cmd: str) -> Vec<(str, str)> {
+    if cmd == "" { return [
+        ("--quilt", "Use the reversible quilt workflow."),
+        ("--rapid", "Use the parallel push workflow."),
+        ("--quiltrc FILE", "Read quilt settings from FILE. A single dash disables configuration files."),
+        ("--trace", "Print the quilt command and its arguments."),
+        ("--version", "Print the version."),
+    ] }
+    if cmd == "rapid" { return [
+        ("-a --all", "Apply all remaining patches."),
+        ("-d --directory DIR", "Read the series and modify files in DIR."),
+        ("-p --patch-directory DIR", "Read patches from DIR, default patches."),
+        ("-b --backup POLICY", "Save backups always, onfail (default) or never."),
+        ("--backup-count COUNT", "Back up the last COUNT patches, default 100. Use all for the whole series."),
+        ("-F --fuzz N", "Allow up to N context lines to differ at hunk edges."),
+        ("-A --analyze ANALYSIS", "Use multiapply to report hunks with more than one possible placement."),
+        ("--color WHEN", "Choose always, auto or never."),
+        ("--dry-run", "Check the series without saving any changes."),
+        ("--threads N", "Use up to N workers."),
+        ("--stats", "Print the number and total size of files read."),
+        ("--mmap", "Map input files. Keep them unchanged during the run."),
+        ("-q --quiet", "Only report errors."),
+        ("-v --verbose", "Print progress. Repeat for more detail."),
+        ("--version", "Print the version."),
+    ] }
+    if cmd == "push" { return [
+        ("-a", "Apply all remaining patches."),
+        ("-f", "Keep successful hunks and mark a failed patch for refresh."),
+        ("-q", "Suppress patch details."),
+        ("-v", "Show additional diagnostics."),
+        ("-m --merge[=diff3]", "Merge overlapping changes. Select diff3 to include the common ancestor."),
+        ("--fuzz N", "Set the maximum fuzz factor."),
+        ("--leave-rejects", "Write failed hunks to reject files."),
+        ("--refresh", "Refresh patches after applying them."),
+        ("--color[=WHEN]", "Choose always, auto or never."),
+    ] }
+    if cmd == "pop" { return [
+        ("-a", "Remove all applied patches."),
+        ("-f", "Discard unrecorded changes."),
+        ("-R", "Cancel a preceding -f and check for local changes."),
+        ("-q", "Reduce output."), ("-v", "Request verbose output."),
+        ("--refresh", "Record edits before removing each patch."),
+    ] }
+    if cmd == "man" { return [("--list", "List the available command pages, one name per line.")] }
+    if cmd == "new" { return [("-p N", "Record the strip level for this patch.")] }
+    if cmd == "delete" { return [("-n", "Delete the next unapplied patch."), ("-r", "Also remove the patch file."), ("--backup", "Keep a backup when removing the patch file.")] }
+    if cmd == "add" || cmd == "annotate" || cmd == "remove" || cmd == "rename" || cmd == "revert" {
+        return [("-P PATCH", "Select PATCH instead of the top patch.")]
+    }
+    if cmd == "series" || cmd == "patches" { return [("-v", "Show patch status."), ("--color[=WHEN]", "Choose always, auto or never.")] }
+    if cmd == "files" { return [("-a", "Include earlier applied patches."), ("-v", "Show file status."), ("-l", "Label files by patch."), ("--combine PATCH", "Start the range at PATCH.")] }
+    if cmd == "snapshot" { return [("-d", "Delete the snapshot.")] }
+    if cmd == "import" { return [
+        ("-p N", "Strip N path components."), ("-R", "Record reverse application."),
+        ("-P NAME", "Choose the imported patch name."), ("-f", "Replace an existing patch."),
+        ("-d MODE", "Use the old header (o), both headers (a) or the new header (n)."),
+    ] }
+    if cmd == "fold" { return [("-R", "Reverse the patch."), ("-q", "Reduce output."), ("-f", "Keep successful hunks on failure."), ("-p N", "Strip N path components.")] }
+    if cmd == "diff" || cmd == "refresh" {
+        let flags: Vec<(str, str)> = [
+            ("-p LEVEL", "Choose path prefix level 0 or 1, or ab for Git paths."),
+            ("-u", "Use unified format."), ("-U N", "Use unified format with N lines of context."),
+            ("-c", "Use context format."), ("-C N", "Use context format with N lines of context."),
+            ("--no-timestamps", "Omit file timestamps."), ("--no-index", "Omit Index headers."),
+            ("--sort", "Sort paths before generating the diff."),
+        ]
+        if cmd == "diff" {
+            flags.append_move([
+                ("--combine PATCH", "Include changes starting with PATCH."), ("-z", "Show only unrecorded changes."),
+                ("-R", "Reverse the diff."), ("-P PATCH", "Select PATCH."),
+                ("--snapshot", "Compare with the last snapshot."), ("--diff TOOL", "Run a custom comparison tool."),
+                ("--color[=WHEN]", "Choose always, auto or never."),
+            ])
+        } else {
+            flags.append_move([
+                ("-z[NAME]", "Put additional changes in a new patch."), ("-f", "Allow refresh with shadowed files."),
+                ("--diffstat", "Update the diffstat in the header."), ("--backup", "Keep the old patch as a backup."),
+                ("--strip-trailing-whitespace", "Strip trailing whitespace from added lines."),
+            ])
+        }
+        return move flags
+    }
+    if cmd == "header" { return [
+        ("-a", "Append text."), ("-r", "Replace the header."), ("-e", "Open the header in an editor."),
+        ("--backup", "Keep the old patch as a backup."), ("--strip-diffstat", "Remove the diffstat."),
+        ("--strip-trailing-whitespace", "Strip trailing whitespace from the header."),
+    ] }
+    if cmd == "graph" { return [
+        ("--all", "Include all patches."), ("--reduce", "Remove transitive edges using tred."),
+        ("--lines[=N]", "Check line overlap with N context lines, default 2."),
+        ("--edge-labels LABELS", "Use files to label dependencies with file names."),
+        ("-T FORMAT", "Use ps to produce PostScript with dot."),
+    ] }
+    if cmd == "mail" { return [
+        ("--mbox FILE", "Write messages to an mbox."), ("--send", "Send the messages."),
+        ("-m TEXT", "Set the introduction."), ("-M FILE", "Read the introduction from FILE."),
+        ("--prefix PREFIX", "Set the subject prefix."), ("--subject SUBJECT", "Set the introduction subject."),
+        ("--sender ADDRESS", "Set the envelope sender."), ("--from ADDRESS", "Set the From header."),
+        ("--to ADDRESS", "Add a recipient."), ("--cc ADDRESS", "Add a copy recipient."),
+        ("--bcc ADDRESS", "Add a blind copy recipient."), ("--reply-to MAIL", "Reply to the message in MAIL."),
+        ("--charset CHARSET", "Set the character set."), ("--signature FILE", "Read a signature from FILE."),
+    ] }
+    if cmd == "setup" { return [
+        ("-d DIR", "Prepare the tree under DIR."), ("-v", "Show progress."), ("--sourcedir DIR", "Read sources from DIR."),
+        ("--fuzz N", "Set the patch fuzz macro."), ("--spec-filter FILTER", "Use the built-in obs filter."),
+        ("--slow", "Include source metadata."), ("--fast", "Omit extra source metadata."),
+    ] }
+    []
+}
+
+priv fn roff(text: str) -> str {
+    std.text.replace(text, "-", "\\-")
+}
+
+priv fn man_options(mut out: str, cmd: str) {
+    for pair in doc_options(cmd) {
+        out.push(".TP\n.B ${roff(pair.0)}\n${roff(pair.1)}\n")
+    }
+}
+
+priv fn man_page(args: [Vec<u8>]) -> str fails { Problem } {
+    if args.len() > 1 { fail Problem { message: "Usage: bquilt man [--list|COMMAND]" } }
+    let names = std.text.split_whitespace(COMMANDS)
+    if args.len() == 1 && std.bytes.eq(args[0], "--list") { return "${std.text.join(names, "\n")}\n" }
+    let cmd = ""
+    if args.len() == 1 {
+        for name in names {
+            if std.bytes.eq(args[0], name) { cmd = name.clone(); break }
+        }
+        if cmd == "" { fail Problem { message: "Unknown manual page", path: args[0].clone() } }
+    }
+    let page = if cmd == "" { "bquilt" } else { "bquilt-$cmd" }
+    let out = ".TH ${std.text.upper(page)} 1 \"\" \"bquilt $VERSION\" \"User Commands\"\n.SH NAME\n"
+    if cmd == "" {
+        out.push(r#"bquilt \- manage patch stacks and apply series in parallel
+.SH SYNOPSIS
+.B bquilt
+.RB [ \-\-quilt " | " \-\-rapid ]
+.RB [ \-\-quiltrc " FILE" ]
+.I COMMAND
+.RI [ OPTIONS ]
+.SH DESCRIPTION
+Quilt mode tracks an ordered series of patches and saves original files
+so that each change can be removed or refreshed.
+Parallel mode applies large series to independent files concurrently.
+.PP
+An explicit workflow flag takes precedence over the executable name.
+The names quilt and rapidquilt select their respective workflows.
+For bquilt push, directory options select parallel mode first.
+Quilt metadata or configured quilt paths select quilt mode.
+Otherwise a series in the current directory selects parallel mode,
+and patches/series selects quilt mode.
+.SH OPTIONS
+"#)
+        man_options(mut out, "")
+        out.push(".TP\n.B \\-h \\-\\-help\nPrint usage. Place after a command for its syntax.\n.SH COMMANDS\n")
+        for name in names {
+            let entry = manual_entry(name)
+            out.push(".TP\n.B $name\n${roff(entry.0)}. See bquilt\\-$name(1).\n")
+        }
+        out.push(r#".SH EXAMPLES
+.EX
+bquilt new fix.patch
+bquilt add Makefile
+$EDITOR Makefile
+bquilt diff
+bquilt refresh
+bquilt pop
+bquilt push
+.EE
+.PP
+Check a series without writing files:
+.EX
+bquilt \-\-rapid push \-a \-\-dry\-run
+.EE
+.SH FILES
+.TP
+.B patches/series
+Quilt patch names and per-patch options, in application order.
+.TP
+.B series
+Series for parallel push. Patch files default to the patches directory.
+.TP
+.B .pc/applied\-patches
+The applied prefix of the series. In quilt mode, .pc also holds per-patch backups.
+.SH ENVIRONMENT
+.TP
+.BR QUILT_PATCHES ", " QUILT_SERIES ", " QUILT_PC
+Customize the patch directory, series name and metadata directory.
+.TP
+.BR QUILTRC ", " QUILT_PATCH_OPTS ", " QUILT_ COMMAND _ARGS
+Choose a configuration file, patch options and defaults for a command.
+Configuration files support assignments and variable expansion.
+Shell commands are not executed.
+.TP
+.B EDITOR
+Editor for tracked files and patch headers.
+.TP
+.BR RAPIDQUILT_THREADS ", " RAPIDQUILT_WRITE_BUFFER_SIZE
+Set the worker count and write buffer size in bytes for parallel push.
+"#)
+    } else {
+        let (summary, detail, example) = manual_entry(cmd)
+        out.push("${roff(page)} \\- ${roff(summary)}\n.SH SYNOPSIS\n.B bquilt $cmd\n${roff(qsyntax(cmd))}\n")
+        if cmd == "push" {
+            out.push(".br\n.B bquilt \\-\\-rapid push\n[OPTIONS] [N|PATCH]\n")
+        }
+        out.push(".SH DESCRIPTION\n${roff(detail)}\n.SH OPTIONS\n")
+        out.push(".TP\n.B \\-h, \\-\\-help\nPrint command syntax.\n")
+        if cmd == "push" { out.push(".SS Quilt\n") }
+        man_options(mut out, cmd)
+        if cmd == "push" {
+            out.push(".SS Parallel push\n")
+            man_options(mut out, "rapid")
+            out.push(".SH FAILURES\nA failed hunk leaves the successful prefix applied. Parallel push writes reject files and records the last successful patch. Use quilt mode from the start for a reversible stack.\n")
+        }
+        out.push(".SH EXAMPLE\n.EX\nbquilt ${roff(example)}\n.EE\n")
+    }
+    out.push(".SH EXIT STATUS\nZero on success. A nonzero status indicates failure or an unsatisfied query.\n.SH SEE ALSO\n")
+    out.push(if cmd == "" { ".BR bquilt\\-push (1),\n.BR bquilt\\-pop (1),\n.BR bquilt\\-refresh (1)\n" } else { ".BR bquilt (1)\n" })
+    out
+}

@@ -1,0 +1,887 @@
+namespace bquilt
+
+priv struct QDiffOptions {
+    refresh: bool = false,
+    patch: Vec<u8> = [],
+    first: Vec<u8> = [],
+    files: Vec<Vec<u8>> = [],
+    strip: Vec<u8> = [],
+    format: Vec<u8> = b"-u",
+    relative: bool = false,
+    fork: Vec<u8> = [],
+    snapshot: bool = false,
+    reverse: bool = false,
+    sort: bool = false,
+    index: bool = true,
+    timestamps: bool = true,
+    color: bool = false,
+    utility: Vec<Vec<u8>> = [],
+    force: bool = false,
+    backup: bool = false,
+    diffstat: bool = false,
+    trim: bool = false,
+}
+
+priv fn qd_words(mut argv: Vec<Vec<u8>>, line: [u8]) {
+    let at: u64 = 0
+    while at < line.len() {
+        let word = next_word(line, mut at)
+        if word.len() != 0 { argv.push(bytes(word)) }
+    }
+}
+
+priv fn qd_options(args: [Vec<u8>], refresh: bool) -> QDiffOptions
+    needs { std.sys.Env, Posix } fails { Problem }
+{
+    let o = QDiffOptions {
+        refresh, index: qenv("QUILT_NO_DIFF_INDEX").is_empty(),
+        timestamps: qenv("QUILT_NO_DIFF_TIMESTAMPS").is_empty(),
+        backup: !qenv("QUILT_BACKUP").is_empty(),
+    }
+    let positional = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if positional || arg.len() < 2 || arg[0] != '-' {
+            if !refresh { o.files.push(arg.clone()) }
+            else if o.patch.is_empty() { o.patch = arg.clone() }
+            else { fail Problem { message: "Expected at most one patch" } }
+            continue
+        }
+        if std.bytes.eq(arg, "--") { positional = true; continue }
+        if arg[1] == '-' {
+            if std.bytes.eq(arg, "--sort") { o.sort = true }
+            else if std.bytes.eq(arg, "--no-index") { o.index = false }
+            else if std.bytes.eq(arg, "--no-timestamps") { o.timestamps = false }
+            else if refresh && std.bytes.eq(arg, "--backup") { o.backup = true }
+            else if refresh && std.bytes.eq(arg, "--diffstat") { o.diffstat = true }
+            else if refresh && std.bytes.eq(arg, "--strip-trailing-whitespace") { o.trim = true }
+            else if !refresh && std.bytes.eq(arg, "--snapshot") { o.snapshot = true }
+            else if !refresh && (std.bytes.eq(arg, "--color") || std.bytes.starts_with(arg, "--color=")) {
+                let value = arg[std.num.min(8, arg.len())..]
+                if value.len() == 0 || std.bytes.eq(value, "always") { o.color = true }
+                else if std.bytes.eq(value, "never") { o.color = false }
+                else if std.bytes.eq(value, "auto") || std.bytes.eq(value, "tty") { o.color = Posix.tty(1) != 0 }
+                else { fail Problem { message: "Invalid color mode", path: bytes(value) } }
+            } else {
+                let split = arg.view_of().find_byte(0, arg.len(), '=')
+                let key = arg[..split]
+                if refresh || (!std.bytes.eq(key, "--diff") && !std.bytes.eq(key, "--combine")) {
+                    fail Problem { message: "Unknown option", path: arg.clone() }
+                }
+                let value = if split < arg.len() { arg[split + 1..] } else {
+                    if i == args.len() { fail Problem { message: "Missing argument", path: arg.clone() } }
+                    i += 1
+                    args[i - 1].view_of()
+                }
+                if std.bytes.eq(key, "--diff") {
+                    o.utility.clear()
+                    qd_words(mut o.utility, value)
+                } else { o.first = bytes(value) }
+            }
+            continue
+        }
+        let j: u64 = 1
+        while j < arg.len() {
+            let key = arg[j]
+            j += 1
+            if key == 'z' {
+                o.relative = true
+                if refresh { o.fork = bytes(arg[j..]); break }
+            } else if key == 'f' && refresh { o.force = true }
+            else if key == 'R' && !refresh { o.reverse = true }
+            else if key == 'c' || key == 'u' { o.format = ['-', key] }
+            else if key == 'p' || key == 'U' || key == 'C' || (key == 'P' && !refresh) {
+                let value = if j < arg.len() { arg[j..] } else {
+                    if i == args.len() { fail Problem { message: "Missing argument", path: arg.clone() } }
+                    i += 1
+                    args[i - 1].view_of()
+                }
+                if key == 'p' { o.strip = bytes(value) }
+                else if key == 'P' { o.patch = bytes(value) }
+                else {
+                    if number(value).is_none() { fail Problem { message: "Invalid context", path: bytes(value) } }
+                    o.format = qcat("-", [key], value)
+                }
+                break
+            } else { fail Problem { message: "Unknown option", path: ['-', key] } }
+        }
+    }
+    if (o.snapshot && o.relative) || (!o.first.is_empty() && (o.snapshot || o.relative)) {
+        fail Problem { message: "Options `--combine', `--snapshot', and `-z' cannot be combined." }
+    }
+    if refresh && o.relative && !o.patch.is_empty() {
+        fail Problem { message: "Can only refresh the topmost patch with -z currently" }
+    }
+    o
+}
+
+priv fn qd_next_name(name: [u8]) -> Vec<u8> fails { Problem } {
+    let end = name.len()
+    for ext in [".gz", ".bz2", ".xz", ".lzma", ".lz", ".zst"] {
+        if name.ends_with(ext) { end -= ext.len(); break }
+    }
+    for ext in [".patch", ".diff", ".dif"] {
+        if name[..end].ends_with(ext) { end -= ext.len(); break }
+    }
+    let i = end
+    while i > 0 && name[i - 1] >= '0' && name[i - 1] <= '9' { i -= 1 }
+    if i == 0 || i == end || name[i - 1] != '-' { return qcat(name[..end], "-2", name[end..]) }
+    let n = number(name[i..end]) ?? std.u64.MAX
+    if n == std.u64.MAX { fail Problem { message: "Patch number too large", path: bytes(name) } }
+    qcat(name[..i], "${n + 1}", name[end..])
+}
+
+priv fn qd_header_line(line: [u8], prefix: [u8]) -> bool {
+    line.len() > prefix.len() + 1 && line.starts_with(prefix) &&
+        (line[prefix.len()] == ' ' || line[prefix.len()] == '\t') && !space(line[prefix.len() + 1])
+}
+
+priv fn qd_header(data: [u8]) -> Vec<u8> {
+    let at: u64 = 0
+    while at < data.len() {
+        let end = line_end(data, at)
+        let line = data[at..end]
+        if qd_header_line(line, "Index:") || line.starts_with("diff -") ||
+           (qd_header_line(line, "---") && qd_header_line(data[end..], "+++")) ||
+           (qd_header_line(line, "***") && qd_header_line(data[end..], "---")) { break }
+        at = end
+    }
+    let out = bytes(data[..at])
+    if at != 0 && data[at - 1] != '\n' { out.push('\n') }
+    out
+}
+
+priv struct QDiffPart {
+    old: Vec<u8>,
+    new: Vec<u8>,
+    start: u64,
+    context: bool,
+}
+
+priv fn qd_parts(data: [u8], strip: u64) -> Vec<QDiffPart> {
+    let parts: Vec<QDiffPart> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let start = at
+        at = line_end(data, at)
+        let a = data[start..at]
+        let context = qd_header_line(a, "***")
+        if !context && !qd_header_line(a, "---") { continue }
+        let end = line_end(data, at)
+        let b = data[at..end]
+        if context {
+            if !qd_header_line(b, "---") || !data[end..].starts_with("***************") { continue }
+        } else if !qd_header_line(b, "+++") || !data[end..].starts_with("@@ -") { continue }
+        let p: u64 = 4
+        let old = strip_path(filename(a, mut p), strip)
+        p = 4
+        let new = strip_path(filename(b, mut p), strip)
+        parts.push(QDiffPart { old, new, start: end, context })
+        at = end
+    }
+    parts
+}
+
+priv fn qd_order(move files: Vec<Vec<u8>>, parts: [QDiffPart]) -> Vec<Vec<u8>>
+    needs { std.sys.Random } fails { std.sys.IoError }
+{
+    files.sort_by { a, b => std.bytes.cmp(a, b) }
+    if parts.len() == 0 { return files }
+    let remaining = std.SecureMap.new<Vec<u8>, u64>()?
+    for i in 0..files.len() { remaining.insert(files[i].clone(), i) }
+    let ordered: Vec<Vec<u8>> = []
+    for part in parts {
+        if remaining.remove(part.old) is .Some(i) { ordered.push(files.take(i) ?? []) }
+        if remaining.remove(part.new) is .Some(i) { ordered.push(files.take(i) ?? []) }
+    }
+    for file in files {
+        if !file.is_empty() { ordered.push(file.clone()) }
+    }
+    ordered
+}
+
+priv struct QDiffPair {
+    file: Vec<u8>,
+    old: Vec<u8>,
+    new: Vec<u8> = [],
+}
+
+priv fn qd_pairs(root: std.os.DirFd, q: Q, o: QDiffOptions, first: u64, last: u64, parts: [QDiffPart]) -> Vec<QDiffPair>
+    needs { std.os.Libc, Posix, std.sys.Process, std.sys.Random }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let wanted: Vec<Vec<u8>> = []
+    for arg in o.files { wanted.push(qpath(q, arg)?) }
+    let pairs: Vec<QDiffPair> = []
+    let names = std.SecureMap.new<Vec<u8>, u64>()?
+    for i in first..last + 2 {
+        let snap = i == first
+        if snap && !o.snapshot { continue }
+        let patch = if snap { bytes(".snap") } else { q.applied[i - 1].clone() }
+        let files = qfiles(root, q, patch)?
+        if !o.sort {
+            if snap { files = qd_order(move files, [])? }
+            else if i == last + 1 { files = qd_order(move files, parts)? }
+            else {
+                let source = qread_patch(root, q, qpatch(q, patch))?
+                files = qd_order(move files, qd_parts(source, qentry(q, patch).strip))?
+            }
+        }
+        for file in files {
+            if !wanted.is_empty() && !wanted.contains(file) { continue }
+            if names.contains(file) { continue }
+            if !safe_path(file) || file == q.pc || std.bytes.starts_with(file, qcat(q.pc, "/", "")) ||
+                (o.trim && (file == q.series || std.bytes.starts_with(file, qcat(q.patches, "/", "")))) {
+                fail Problem { message: "Unsafe path", path: file.clone() }
+            }
+            names.insert(file.clone(), pairs.len())
+            pairs.push(QDiffPair { file: file.clone(), old: qbackup(q, patch, file) })
+        }
+    }
+    if o.sort { pairs.sort_by { a, b => std.bytes.cmp(a.file, b.file) } }
+    for pair in mut pairs {
+        pair.new = pair.file.clone()
+        for i in last + 1..q.applied.len() {
+            let next = qbackup(q, q.applied[i], pair.file)
+            if qexists(root, next) { pair.new = move next; break }
+        }
+    }
+    pairs
+}
+
+priv fn qd_temp(root: std.os.DirFd) -> Vec<u8> needs { std.os.Libc } fails { std.os.Errno } {
+    for i in 0..128u64 {
+        let path = bytes(".bquilt.diff.${std.os.current_pid()}.$i")
+        root.mkdir_at_bytes(path, 0o700) catch {
+            std.os.Errno { code } if code == std.os.EEXIST => { continue },
+            _ => ?,
+        }
+        return path
+    }
+    fail std.os.Errno { code: std.os.EEXIST }
+}
+
+priv fn qd_relative(root: std.os.DirFd, q: Q, move entry: Entry, data: [u8], parts: [QDiffPart],
+                    stage: [u8], mut pairs: Vec<QDiffPair>)
+    needs { std.os.Libc, Posix, std.sys.Env }
+    fails { Problem, std.os.Errno }
+{
+    let forced = qexists(root, qcat(join_path(q.pc, entry.name), "~refresh", ""))
+    let opt = QPush {}
+    let index = qindex(q.names, entry.name)
+    qseries_options(q, index, mut opt, mut entry)?
+    if parts.len() == 0 && qd_header(data).len() < data.len() {
+        fail Problem { message: "Failed to patch temporary files" }
+    }
+    let patch = qparse(data, entry.strip) catch {
+        BadPatch { at, .. } => {
+            let context = false
+            for part in parts {
+                if part.start > at { break }
+                context = part.context
+            }
+            fail Problem { message: if context { "Invalid context diff" } else { "Invalid unified diff" } }
+        },
+    }
+    for pair in mut pairs {
+        let image = read_image(root, pair.old, false)?
+        if image.mode & 0o170000 != 0o100000 { fail Problem { message: "Invalid backup", path: pair.old.clone() } }
+        for file in patch.files {
+            if file.hunks.is_empty() || (file.old != pair.file && file.new != pair.file) { continue }
+            let result = qapply_file(file, image, entry.reverse, opt)
+            if result.failed && !forced { fail Problem { message: "Failed to patch temporary files" } }
+            image.data = move result.data
+        }
+        pair.old = join_path(stage, pair.file)
+        save(root, pair.old, image, true, 65536, 0)?
+    }
+}
+
+priv fn qd_color(config: [u8], key: str, fallback: str) -> Vec<u8> {
+    let value = bytes(fallback)
+    let at: u64 = 0
+    while at < config.len() {
+        let end = config.find_byte(at, config.len(), ':')
+        let eq = config.find_byte(at, end, '=')
+        if eq < end && std.bytes.eq(config[at..eq], key) { value = bytes(config[eq + 1..end]) }
+        at = end + 1
+    }
+    qcat("\x1b[", value, "m")
+}
+
+priv fn qd_paint(data: [u8], config: [u8]) -> Vec<u8> {
+    let colors = [
+        qd_color(config, "diff_hdr", "32"), qd_color(config, "diff_add", "36"),
+        qd_color(config, "diff_rem", "35"), qd_color(config, "diff_mod", "35"),
+        qd_color(config, "diff_hunk", "33"), qd_color(config, "diff_ctx", "35"),
+        qd_color(config, "diff_cctx", "33"),
+    ]
+    let clear = qd_color(config, "clear", "00")
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let end = data.find_byte(at, data.len(), '\n')
+        let line = data[at..end]
+        let color: u64 = if line.starts_with("Index: ") || line.starts_with("--- ") ||
+            line.starts_with("+++ ") || line.starts_with("*** ") { 0 }
+            else if line.starts_with("+") { 1 } else if line.starts_with("-") { 2 }
+            else if line.starts_with("!") { 3 } else if line.starts_with("@@ -") { 4 }
+            else if line.starts_with("***************") { 6 } else { colors.len() }
+        if color < colors.len() { out.push_bytes(colors[color]) }
+        let pos: u64 = 0
+        if color == 4 {
+            let stop = std.bytes.find(line, 3, line.len(), " @@")
+            if stop < line.len() {
+                pos = stop + 3
+                out.push_bytes(line[..pos])
+                out.push_bytes(clear)
+                while pos < line.len() && (line[pos] == ' ' || line[pos] == '\t') {
+                    out.push(line[pos])
+                    pos += 1
+                }
+                out.push_bytes(colors[5])
+            }
+        }
+        out.push_bytes(line[pos..])
+        if color < colors.len() { out.push_bytes(clear) }
+        if end < data.len() { out.push('\n') }
+        at = end + 1
+    }
+    out
+}
+
+priv fn qd_size(root: std.os.DirFd, path: [u8]) -> i64
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let dir = parent_dir(root, path, false)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let st = dir.fstatat_bytes(path[leaf_start(path)..], std.os.AT_SYMLINK_NOFOLLOW)?
+    if std.sys.stat_mode(st) & 0o170000 != 0o100000 { fail std.os.Errno { code: std.os.EINVAL } }
+    std.sys.stat_size(st)
+}
+
+priv fn qd_input(root: std.os.DirFd, path: [u8], empty_is_missing: bool) -> Vec<u8>
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let size = qd_size(root, path) catch {
+        std.os.Errno { code } if code == std.os.ENOENT => { return bytes("/dev/null") },
+        _ => ?,
+    }
+    if size == 0 && empty_is_missing { return bytes("/dev/null") }
+    if path.starts_with("-") { return qcat("./", path, "") }
+    bytes(path)
+}
+
+priv fn qd_quote(label: [u8], index: bool) -> Vec<u8> {
+    let quote = for c in label {
+        if c == '\n' || c == '\r' || (!index && (space(c) || c == '"' || c == '\\')) { break true }
+    } else { false }
+    if !quote { return bytes(label) }
+    let out: Vec<u8> = ['"']
+    for c in label {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\\' | '"' => { out.push('\\'); out.push(c) },
+            _ => out.push(c),
+        }
+    }
+    out.push('"')
+    out
+}
+
+priv fn qd_label(label: [u8], path: [u8], timestamps: bool) -> Vec<u8>
+    needs { std.os.Libc, std.sys.Process } fails { Problem, std.sys.IoError }
+{
+    if std.bytes.eq(path, "/dev/null") {
+        let out = bytes("/dev/null")
+        if timestamps { out.push_str("\t1970-01-01 00:00:00.000000000 +0000") }
+        return out
+    }
+    let out = qd_quote(label, false)
+    if timestamps {
+        let date = qexec([b"date", b"+%Y-%m-%d %H:%M:%S.%N %z", b"-r", bytes(path)], "")?
+        if date.code != 0 || date.out.is_empty() { fail Problem { message: "Cannot read timestamp", path: bytes(path) } }
+        out.push('\t')
+        out.push_bytes(date.out[..date.out.len() - 1])
+    }
+    out
+}
+
+priv fn qd_base() -> Vec<u8> needs { std.os.Libc, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let pwd = qexec([b"pwd", b"-P"], "")?
+    if pwd.code != 0 || pwd.out.is_empty() { fail Problem { message: "Cannot determine working directory" } }
+    let path = pwd.out[..pwd.out.len() - 1]
+    bytes(path[leaf_start(path)..])
+}
+
+priv fn qd_diff(root: std.os.DirFd, o: QDiffOptions, base: [u8], pair: QDiffPair) -> QResult
+    needs { std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Env }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let old = qd_input(root, if o.reverse { pair.new } else { pair.old }, true)?
+    let new = qd_input(root, if o.reverse { pair.old } else { pair.new }, !o.utility.is_empty())?
+    if !o.utility.is_empty() {
+        let check = qexec([b"diff", b"-q", b"--", old.clone(), new.clone()], "")?
+        if check.code > 1 { qerr(check.err)?; return QResult { code: 1 } }
+        if check.code == 1 {
+            let argv = o.utility.clone()
+            argv.push(move old)
+            argv.push(move new)
+            let _ = qspawn(argv)?
+        }
+        return QResult {}
+    }
+    let zero = std.bytes.eq(o.strip, "0")
+    let ab = std.bytes.eq(o.strip, "ab")
+    let index = if zero { pair.file.clone() }
+        else if ab { join_path("b", pair.file) } else { join_path(base, pair.file) }
+    let orig = if ab { join_path("a", pair.file) }
+        else if !zero { qcat(base, ".orig/", pair.file) }
+        else if std.bytes.eq(new, "/dev/null") { pair.file.clone() } else { qcat(pair.file, ".orig", "") }
+    let argv: Vec<Vec<u8>> = [b"diff"]
+    qd_words(mut argv, qenv("QUILT_DIFF_OPTS"))
+    argv.push(o.format.clone())
+    argv.push(b"--label")
+    argv.push(qd_label(orig, old, o.timestamps)?)
+    argv.push(b"--label")
+    argv.push(qd_label(index, new, o.timestamps)?)
+    argv.push(b"--")
+    argv.push(move old)
+    argv.push(new.clone())
+    let result = qexec(argv, "")?
+    if !result.err.is_empty() { qerr(result.err)? }
+    let line = result.out[..line_end(result.out, 0)]
+    let binary = (line.starts_with("Binary files ") || line.starts_with("Files ")) && line.ends_with(" differ\n")
+    let invalid = o.refresh && !result.out.is_empty() && !line.starts_with("--- ") && !line.starts_with("*** ")
+    if result.code > 1 || binary || invalid {
+        if binary && !o.refresh { qout(result.out)? }
+        qerr(qcat("Diff failed on file '", new, "', aborting\n"))?
+        return QResult { code: 1 }
+    }
+    if result.out.is_empty() { return QResult {} }
+    let out: Vec<u8> = []
+    if o.index {
+        out.push_str("Index: ")
+        out.push_bytes(qd_quote(index, true))
+        out.push_str("\n===================================================================\n")
+    }
+    out.push_bytes(result.out)
+    if o.color { out = qd_paint(out, qenv("QUILT_COLORS")) }
+    QResult { out }
+}
+
+priv struct QDiffWhitespace {
+    file: Vec<u8>,
+    lines: Vec<u64> = [],
+}
+
+priv fn qd_trim_end(line: [u8], limit: u64) -> u64 {
+    let end = line.len()
+    while end > limit && (line[end - 1] == ' ' || line[end - 1] == '\t') { end -= 1 }
+    end
+}
+
+priv fn qd_whitespace(mut body: Vec<u8>, mut ws: QDiffWhitespace, data: [u8], trim: bool) {
+    let at: u64 = 0
+    let line_no: u64 = 0
+    let context = false
+    while at < data.len() {
+        let end = data.find_byte(at, data.len(), '\n')
+        let line = data[at..end]
+        let len = line.len()
+        if line.starts_with("@@ -") {
+            let plus = line.find_byte(4, line.len(), '+')
+            let p = plus + 1
+            line_no = decimal(line, mut p) ?? 0
+            context = false
+        } else if line.starts_with("***************") {
+            context = true
+            line_no = 0
+        } else if context && line.starts_with("--- ") && line.ends_with(" ----") {
+            let p: u64 = 4
+            line_no = decimal(line, mut p) ?? 0
+        } else if line_no > 0 && !line.starts_with("\\") && !line.starts_with("-") {
+            if line.starts_with("+") || (context && line.starts_with("! ")) {
+                let clean = qd_trim_end(line, if context { 2 } else { 1 })
+                if clean != len {
+                    ws.lines.push(line_no)
+                    if trim { len = clean }
+                }
+            }
+            if line_no < std.u64.MAX { line_no += 1 }
+        }
+        body.push_bytes(line[..len])
+        if end < data.len() { body.push('\n') }
+        at = end + 1
+    }
+}
+
+priv fn qd_ws_message(ws: QDiffWhitespace, trim: bool) -> Vec<u8> {
+    let msg = if trim { bytes("Removing trailing whitespace from line") }
+        else { bytes("Warning: trailing whitespace in line") }
+    if ws.lines.len() > 1 { msg.push('s') }
+    for i in 0..ws.lines.len() {
+        msg.push(if i == 0 { ' ' } else { ',' })
+        msg.push_str("${ws.lines[i]}")
+    }
+    msg.push_str(" of ")
+    msg.push_bytes(ws.file)
+    msg.push('\n')
+    msg
+}
+
+priv fn qd_clean(data: [u8], lines: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    let n: u64 = 1
+    let i: u64 = 0
+    while at < data.len() && i < lines.len() {
+        let end = data.find_byte(at, data.len(), '\n')
+        let line = data[at..end]
+        if lines[i] == n {
+            out.push_bytes(line[..qd_trim_end(line, 0)])
+            i += 1
+        } else { out.push_bytes(line) }
+        if end < data.len() { out.push('\n') }
+        at = end + 1
+        n += 1
+    }
+    if at < data.len() { out.push_bytes(data[at..]) }
+    out
+}
+
+priv fn qd_add_stat(mut out: Vec<u8>, stat: [u8], comment: bool) {
+    let at: u64 = 0
+    while at < stat.len() {
+        let end = line_end(stat, at)
+        if comment { out.push('#') }
+        out.push_bytes(stat[at..end])
+        at = end
+    }
+}
+
+priv fn qd_stat_header(header: [u8], stat: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    let pending: u64 = 0
+    let comment = false
+    let replaced = false
+    while at < header.len() {
+        let end = line_end(header, at)
+        comment = header[at] == '#'
+        let line = header[if comment { at + 1 } else { at }..end]
+        at = end
+        if line.starts_with(" ") {
+            let bar = std.bytes.find(line, 0, line.len(), " |")
+            if bar < line.len() {
+                let p = bar + 2
+                if number(next_word(line, mut p)).is_some() { continue }
+            }
+            let p: u64 = 1
+            if decimal(line, mut p).is_some() &&
+                (line[p..].starts_with(" file changed") || line[p..].starts_with(" files changed")) {
+                qd_add_stat(mut out, stat, comment)
+                replaced = true
+                pending = end
+                continue
+            }
+        }
+        out.push_bytes(header[pending..end])
+        pending = end
+    }
+    out.push_bytes(header[pending..])
+    if !replaced {
+        out.push_str("---\n")
+        qd_add_stat(mut out, stat, comment)
+        if comment { out.push('#') }
+        out.push('\n')
+    }
+    out
+}
+
+priv fn qd_with_stat(header: [u8], data: [u8], zero: bool) -> Vec<u8>
+    needs { std.os.Libc, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem, std.sys.IoError }
+{
+    let args: Vec<Vec<u8>> = [b"diffstat"]
+    qd_words(mut args, qenv("QUILT_DIFFSTAT_OPTS"))
+    args.push(if zero { bytes("-p0") } else { bytes("-p1") })
+    let stat = qexec(args, data)?
+    if !stat.err.is_empty() { qerr(stat.err)? }
+    if stat.code != 0 { fail Problem { message: "Failed to generate diffstat" } }
+    qd_stat_header(header, stat.out)
+}
+
+priv fn qd_series(q: Q, name: [u8], fork: [u8], zero: bool) -> Vec<u8> fails { Problem } {
+    let at: u64 = 0
+    while at < q.raw.len() {
+        let start = at
+        at = line_end(q.raw, at)
+        let line = q.raw[start..at]
+        let p: u64 = 0
+        if !std.bytes.eq(next_word(line, mut p), name) { continue }
+        let result = if fork.len() == 0 { bytes(line[..p]) } else { bytes(fork) }
+        if zero { result.push_str(" -p0") }
+        let changed = false
+        while p < line.len() {
+            let before = p
+            let arg = next_word(line, mut p)
+            if arg.len() == 0 || arg[0] == '#' {
+                if fork.len() == 0 { result.push_bytes(line[before..]) }
+                break
+            }
+            if arg.starts_with("-p") || arg.starts_with("--strip=") || std.bytes.eq(arg, "--strip") ||
+               std.bytes.eq(arg, "-R") || std.bytes.eq(arg, "--reverse") {
+                changed = true
+                if std.bytes.eq(arg, "-p") || std.bytes.eq(arg, "--strip") { let _ = next_word(line, mut p) }
+            } else { result.push_bytes(line[before..p]) }
+        }
+        if fork.len() != 0 {
+            let id = qindex(q.names, name) + 1
+            if id < q.names.len() { return qinsert(q, result, q.names[id]) }
+            return qinsert(q, result, "")
+        }
+        if !zero && !changed { return q.raw.clone() }
+        if !std.bytes.ends_with(result, "\n") { result.push('\n') }
+        return qcat(q.raw[..start], result, q.raw[at..])
+    }
+    fail Problem { message: "Patch is not in series", path: bytes(name) }
+}
+
+priv struct QDiffSaved {
+    path: Vec<u8>,
+    link: Vec<u8> = [],
+}
+
+// Keep the inode until every replacement (including series and applied-patches) succeeds.
+priv fn qd_keep(root: std.os.DirFd, mut saved: Vec<QDiffSaved>, path: [u8])
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let dir = parent_dir(root, path, true)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let leaf = path[leaf_start(path)..]
+    let st = dir.fstatat_bytes(leaf, std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } if code == std.os.ENOENT => {
+            saved.push(QDiffSaved { path: bytes(path) })
+            return
+        },
+        _ => ?,
+    }
+    let kind = std.sys.stat_mode(st) & 0o170000
+    if kind != 0o100000 && kind != 0o120000 { fail std.os.Errno { code: std.os.EINVAL } }
+    for i in 0..128u64 {
+        let link = bytes(".bquilt.refresh.${std.os.current_pid()}.${saved.len()}.$i")
+        dir.link_at_bytes(leaf, dir, link, 0) catch {
+            std.os.Errno { code } if code == std.os.EEXIST => { continue },
+            _ => ?,
+        }
+        saved.push(QDiffSaved { path: bytes(path), link })
+        return
+    }
+    fail std.os.Errno { code: std.os.EEXIST }
+}
+
+priv fn qd_release(root: std.os.DirFd, saved: [QDiffSaved], success: bool)
+    needs { std.os.Libc }
+{
+    let i = saved.len()
+    while i != 0 {
+        i -= 1
+        let item = saved[i]
+        let dir = parent_dir(root, item.path, false) ?? { continue }
+        defer std.os.DirFd.close_quiet(move dir)
+        let name = item.path[leaf_start(item.path)..]
+        if item.link.is_empty() {
+            if !success { discard_temp(dir, name) }
+        } else {
+            if !success { dir.rename_at_bytes(item.link, dir, name) ?? { continue } }
+            discard_temp(dir, item.link)
+        }
+    }
+}
+
+priv fn qd_install(root: std.os.DirFd, q: Q, o: QDiffOptions, name: [u8], stage: [u8],
+                   data: [u8], changed: bool, series_data: [u8], warnings: [QDiffWhitespace]) -> bool
+    needs { std.os.Libc, Posix, std.sys.Stdio, std.sys.Process }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let path = qpatch(q, name)
+    let saved: Vec<QDiffSaved> = []
+    let success = false
+    defer qd_release(root, saved, success)
+    if changed {
+        let target = qio_resolve(root, path, .Write)?
+        if target.path == q.series || std.bytes.starts_with(target.path, qcat(q.pc, "/", "")) {
+            fail Problem { message: "Unsafe patch destination", path: move target.path }
+        }
+        if o.backup && qexists(root, path) {
+            try {
+                qd_keep(root, mut saved, qcat(path, "~", ""))?
+                qio_backup(root, path)?
+            } catch {
+                std.os.Errno { code } if code == std.os.EACCES => {
+                    qerr(qcat("mv: cannot move '", path, "' to '"))?
+                    qerr(qcat(path, "~': Permission denied\n", ""))?
+                    return false
+                },
+                _ => ?,
+            }
+        }
+        qd_keep(root, mut saved, target.path)?
+        qwrite(root, path, data)?
+    }
+    if !std.bytes.eq(series_data, q.raw) {
+        qd_keep(root, mut saved, q.series)?
+        qput(root, q.series, series_data)?
+    }
+    if o.trim {
+        for ws in warnings {
+            let file = read_image(root, ws.file, false)?
+            file.data = qd_clean(file.data, ws.lines)
+            qd_keep(root, mut saved, ws.file)?
+            save(root, ws.file, file, false, 65536, 0)?
+        }
+    }
+    let dir = join_path(q.pc, name)
+    let marker = qcat(dir, "~refresh", "")
+    if qexists(root, marker) {
+        qd_keep(root, mut saved, marker)?
+        qunlink(root, marker)?
+    }
+    if o.relative {
+        qput(root, join_path(stage, ".timestamp"), "")?
+        let applied = q.applied.clone()
+        applied.push(bytes(name))
+        qd_keep(root, mut saved, join_path(q.pc, "applied-patches"))?
+        qlog(root, q, applied)?
+        let parent = parent_dir(root, dir, true)?
+        defer std.os.DirFd.close_quiet(move parent)
+        let src = bytes(stage)
+        src.push(0)
+        let dst = bytes(dir[leaf_start(dir)..])
+        dst.push(0)
+        let _ = Posix.exchange(root.raw_fd(), src, parent.raw_fd(), dst, std.os.RENAME_NOREPLACE)?
+    } else if changed {
+        let stamp = join_path(dir, ".timestamp")
+        qd_keep(root, mut saved, stamp)?
+        qput(root, stamp, "")?
+    }
+    success = true
+    true
+}
+
+priv fn qd_refresh(root: std.os.DirFd, q: Q, o: QDiffOptions, original: [u8], patch: [u8],
+                   stage: [u8], body: [u8], mut warnings: Vec<QDiffWhitespace>) -> u8
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Process }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let name = if o.relative { o.fork.clone() } else { bytes(original) }
+    let display = qdisplay(q, name)
+    if o.relative && body.len() == 0 {
+        qerr(qcat("Nothing in patch ", display, "\n"))?
+        return 1
+    }
+    warnings.sort_by { a, b => std.bytes.cmp(a.file, b.file) }
+    for ws in warnings { qerr(qd_ws_message(ws, o.trim))? }
+    let zero = std.bytes.eq(o.strip, "0")
+    let data = if o.relative { [] } else { qd_header(patch) }
+    if o.diffstat { data = qd_with_stat(data, body, zero)? }
+    data.push_bytes(body)
+    let changed = o.relative || !std.bytes.eq(data, patch) || !qexists(root, qpatch(q, name))
+    let series_data = qd_series(q, original, o.fork, zero)?
+    if !qd_install(root, q, o, name, stage, data, changed, series_data, warnings)? { return 1 }
+    if !changed { qout(qcat("Patch ", display, " is unchanged\n"))? }
+    else if o.relative {
+        qout(qcat("Fork of patch ", qdisplay(q, original), " created as "))?
+        qout(qcat(display, "\n", ""))?
+    } else if body.len() == 0 { qout(qcat("Nothing in patch ", display, "\n"))? }
+    else { qout(qcat("Refreshed patch ", display, "\n"))? }
+    0
+}
+
+priv fn qd_run(root: std.os.DirFd, q: Q, args: [Vec<u8>], refresh: bool) -> u8
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let o = qd_options(args, refresh)?
+    if !o.first.is_empty() && !std.bytes.eq(o.first, "-") { o.first = qfind(q, o.first, true)? }
+    let name = qfind(q, o.patch, true)?
+    let last = qindex(q.applied, name)
+    if last == q.applied.len() { fail Problem { message: "Patch is not applied", path: move name } }
+    let first = if o.snapshot || std.bytes.eq(o.first, "-") { 0u64 }
+        else if o.first.is_empty() { last } else { qindex(q.applied, o.first) }
+    if first > last {
+        qerr(qcat("Patch ", qdisplay(q, o.first), " not applied before patch "))?
+        qerr(qcat(qdisplay(q, name), "\n", ""))?
+        return 1
+    }
+    if o.snapshot && !qdir(root, join_path(q.pc, ".snap")) { fail Problem { message: "No snapshot to diff against" } }
+    if refresh && o.relative {
+        if o.fork.is_empty() { o.fork = qd_next_name(name)? }
+        let pos: u64 = 0
+        if !safe_path(o.fork) || o.fork[0] == '#' || !std.bytes.eq(next_word(o.fork, mut pos), o.fork) {
+            fail Problem { message: "Invalid patch name", path: move o.fork }
+        }
+        if q.names.contains(o.fork) || qexists(root, qpatch(q, o.fork)) || qexists(root, join_path(q.pc, o.fork)) {
+            qerr(qcat("Patch ", qdisplay(q, o.fork), " exists already\n"))?
+            return 1
+        }
+    }
+    let entry = qentry(q, name)
+    if o.strip.is_empty() {
+        o.strip = if o.fork.is_empty() { bytes("${entry.strip}") } else { bytes("1") }
+    }
+    if !std.bytes.eq(o.strip, "0") && !std.bytes.eq(o.strip, "1") && !std.bytes.eq(o.strip, "ab") {
+        let prefix = if refresh { "Cannot refresh patches with -p" } else { "Cannot diff patches with -p" }
+        qerr(qcat(prefix, o.strip, ", please specify -p0, -p1, or -pab instead\n"))?
+        return 1
+    }
+    let patch = qread_patch(root, q, qpatch(q, name))?
+    let parts = qd_parts(patch, entry.strip)
+    let pairs = qd_pairs(root, q, o, first, last, parts)?
+    let stage = if o.relative { qd_temp(root)? } else { [] }
+    defer { if !stage.is_empty() { root.remove_tree_at_bytes(stage) ?? {} } }
+    if o.relative { qd_relative(root, q, move entry, patch, parts, stage, mut pairs)? }
+    let base = if std.bytes.eq(o.strip, "1") { qd_base()? } else { [] }
+    let shadowed = false
+    let body: Vec<u8> = []
+    let warnings: Vec<QDiffWhitespace> = []
+    for pair in pairs {
+        if pair.new != pair.file { shadowed = true }
+        if refresh && shadowed {
+            if !o.force {
+                qerr(qcat("More recent patches modify files in patch ", qdisplay(q, name), ". Enforce refresh with -f.\n"))?
+                return 1
+            }
+            if o.trim { fail Problem { message: "Cannot use --strip-trailing-whitespace on a patch that has shadowed files." } }
+        }
+        let diff = qd_diff(root, o, base, pair)?
+        if diff.code != 0 { return 1 }
+        if !refresh { qout(diff.out)? }
+        else {
+            let ws = QDiffWhitespace { file: pair.file.clone() }
+            qd_whitespace(mut body, mut ws, diff.out, o.trim)
+            if !ws.lines.is_empty() { warnings.push(move ws) }
+        }
+    }
+    if refresh { return qd_refresh(root, q, o, name, patch, stage, body, mut warnings)? }
+    if shadowed { qerr(qcat("Warning: more recent patches modify files in patch ", qdisplay(q, name), "\n"))? }
+    0
+}
+
+priv fn q_diff(root: std.os.DirFd, q: Q, cmd: [u8], args: [Vec<u8>]) -> u8
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    qd_run(root, q, args, false)?
+}
+
+priv fn q_refresh(root: std.os.DirFd, q: Q, cmd: [u8], args: [Vec<u8>]) -> u8
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    qd_run(root, q, args, true)?
+}

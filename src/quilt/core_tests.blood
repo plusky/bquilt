@@ -1,0 +1,181 @@
+namespace bquilt
+
+test "invocation looks only at the final byte component" {
+    assert invocation("quilt") == .Quilt
+    assert invocation(b"/opt/\xff/rapidquilt") == .Rapid
+    assert invocation("./quilt/bquilt") == .Auto
+    assert invocation("myquilt") == .Auto
+    assert invocation("") == .Auto
+}
+
+test "patch lookup prefers exact names, removes display prefixes and rejects ambiguous stems" {
+    let q = Q {
+        names: [b"one.patch", b"one", b"two.diff.gz", b"other.diff", b"other.patch"],
+        applied: [b"one.patch"], prefix: true, down: b"../",
+    }
+    assert std.bytes.eq(qfind(q, "one", false)?, "one")
+    assert std.bytes.eq(qfind(q, "", true)?, "one.patch")
+    assert std.bytes.eq(qfind(q, "../patches/two", false)?, "two.diff.gz")
+    assert (try qfind(q, "two", true)).is_err()
+    assert (try qfind(q, "other", false)).is_err()
+    assert std.bytes.eq(qdisplay(q, "one"), "../patches/one")
+}
+
+test "series edits preserve comments, raw names and the final line" {
+    let q = Q { raw: b"# comment\nfirst -p0 # old\nnested/\xff -R -p 2" }
+    q.names = qnames(q.raw, mut q.positions)?
+    assert q.names.len() == 2
+    assert qentry(q, "first").strip == 0
+    let e = qentry(q, b"nested/\xff")
+    assert e.strip == 2 && e.reverse
+    assert std.bytes.eq(qinsert(q, "new", e.name), b"# comment\nfirst -p0 # old\nnew\nnested/\xff -R -p 2")
+    assert std.bytes.eq(qinsert(q, "new", ""), qcat(q.raw, "\nnew", "\n"))
+    assert (try qnames("foo\n../outside\n", mut q.positions)).is_err()
+    assert (try qline_entry("a -pwrong")).is_err()
+}
+
+test "paths from subdirectories cannot escape or write to stack metadata" {
+    let q = Q { subdir: b"dir/sub/", pc: b"private" }
+    assert std.bytes.eq(qpath(q, b".././another//\xff")?, b"dir/another/\xff")
+    assert (try qpath(q, "../../../file")).is_err()
+    assert (try qpath(q, "../../private/one")).is_err()
+    assert (try qtarget(q, "private/applied-patches")).is_err()
+    assert (try qtarget(q, ".timestamp")).is_err()
+    assert (try qtarget(q, "patches/series")).is_err()
+    assert (try qtarget(q, "patches/next")).is_err()
+    let flat = Q { patches: b".", series: b"list", names: [b"one"] }
+    assert (try qtarget(flat, "list")).is_err()
+    assert (try qtarget(flat, "one")).is_err()
+    qtarget(flat, "file")?
+}
+
+test "quilt push honors series options while preserving original whitespace outside edits" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let opt = qpush_args([b"--fuzz=0"])?
+        let entry = Entry { name: b"one" }
+        qpatch_options(mut opt, mut entry, "-l -E -F3")?
+        assert opt.loose && opt.empty && opt.fuzz == 0
+        let src = b"--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n keep me\n-old line\n+new   line\n"
+        qput(root, "f", "keep\tme\nold  line\n")?
+        let state = qpush_stage(root, Q {}, qparse(src, 1)?, src, false, opt)?
+        assert state.failed != 0
+        assert std.bytes.eq(state.files[0].image.data, "keep\tme\nnew   line\n")
+    }
+}
+
+test "loose matches preserve interior context in both directions" {
+    let unified = b"--- a/f\n+++ b/f\n@@ -1,3 +1,4 @@\n-a\n+A\n+extra\n shared text\n-b\n+B\n"
+    let context = b"*** a/f\n--- b/f\n***************\n*** 1,3 ****\n! a\n  shared text\n! b\n--- 1,4 ----\n! A\n! extra\n  shared text\n! B\n"
+    for src in [bytes(unified), bytes(context)] {
+        let patch = qparse(src, 0)?
+        let file = patch.files[0]
+        let old = b"a\nshared\ttext\nb\n"
+        let new = b"A\nextra\nshared\ttext\nB\n"
+        let a = qloose(file, old, true, false, 0)
+        assert !a.failed && std.bytes.eq(a.data, new)
+        let b = qloose(file, new, true, true, 0)
+        assert !b.failed && std.bytes.eq(b.data, old)
+        assert std.bytes.eq(qreject(file, [true], false), unified)
+    }
+}
+
+test "diff -z and revert replay whitespace matching from the series" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let base = qd_temp(root)?
+        defer root.remove_tree_at_bytes(base)?
+        let file = join_path(base, "f")
+        let q = Q { pc: join_path(base, ".pc"), patches: join_path(base, "patches") }
+        q.series = qpatch(q, "series")
+        qput(root, q.series, "one -l\n")?
+        qput(root, qpatch(q, "one"), qcat("--- a/", file, qcat("\n+++ b/", file,
+             "\n@@ -1,2 +1,2 @@\n keep me\n-old line\n+new   line\n")))?
+        qput(root, file, "keep\tme\nold  line\n")?
+        qload(root, mut q, "push")?
+        assert q_push(root, q, "push", [])? == 0
+        qload(root, mut q, "diff")?
+        let diff = qd_test_call(root, q, false, [b"-z"])?
+        assert diff.code == 0 && diff.out.is_empty()
+        qput(root, file, "edited\n")?
+        assert q_edit(root, q, "revert", [file.clone()])? == 0
+        assert load(root, file, false)?.data == b"keep\tme\nnew   line\n"
+        assert q_pop(root, q, "pop", [])? == 0
+        assert load(root, file, false)?.data == b"keep\tme\nold  line\n"
+    }
+}
+
+test "resuming isolates a hard-linked log and refuses nested backup names before applying" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q {}
+        qput(root, q.series, "first\nfirst/child\n")?
+        qload(root, mut q, "push")?
+        provide { std.sys.Stdio.Capture } {
+            let rejected: Option<u8> = try q_push(root, q, "push", [b"-a"])
+            assert rejected.is_none()
+            assert !qexists(root, q.pc)
+            qdb(root, q)?
+            qput(root, ".pc/applied-patches", "first")?
+            root.link_at_bytes(".pc/applied-patches", root, "original", 0)?
+            qput(root, q.series, "first\nsecond\nthird\n")?
+            qload(root, mut q, "push")?
+            assert q_push(root, q, "push", [b"-a"])? == 0
+            assert std.bytes.eq(load(root, ".pc/applied-patches", false)?.data, "first\nsecond\nthird\n")
+            assert std.bytes.eq(load(root, "original", false)?.data, "first")
+        }
+    }
+}
+
+test "a forced push keeps matched hunks and writes only the failed hunk to the reject" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "patches/series", "one\ntwo\n")?
+        qput(root, "patches/one", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-1\n+first\n@@ -3 +3 @@\n-3\n+third\n")?
+        qput(root, "f", "1\n2\nmodified\n")?
+        let q = Q {}
+        qload(root, mut q, "push")?
+        provide { std.sys.Stdio.Capture } {
+            assert q_push(root, q, "push", [])? == 1
+            assert std.bytes.eq(load(root, "f", false)?.data, "1\n2\nmodified\n")
+            assert !qexists(root, ".pc/applied-patches") && !qexists(root, "f.rej")
+            assert q_push(root, q, "push", [b"-qf"])? == 1
+            assert std.bytes.eq(load(root, "f", false)?.data, "first\n2\nmodified\n")
+            assert std.bytes.eq(load(root, ".pc/one/f", false)?.data, "1\n2\nmodified\n")
+            assert std.bytes.eq(load(root, "f.rej", false)?.data, "--- f\n+++ f\n@@ -3 +3 @@\n-3\n+third\n")
+            assert std.bytes.eq(load(root, ".pc/applied-patches", false)?.data, "one\n")
+            assert qexists(root, ".pc/one~refresh") && qexists(root, ".pc/one/.timestamp")
+            qload(root, mut q, "push")?
+            assert q_push(root, q, "push", [])? == 1
+            assert !qexists(root, ".pc/two")
+        }
+    }
+}
+
+test "an unwritable applied log rolls back staged files and newly created targets" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "a", "initial\n")?
+        qmkdir(root, ".pc/applied-patches")?
+        let q = Q { names: [b"edit"] }
+        let src = b"--- a/a\n+++ b/a\n@@ -1 +1 @@\n-initial\n+new\n--- /dev/null\n+++ b/sub/new\n@@ -0,0 +1 @@\n+new\n"
+        let state = qpush_stage(root, q, qparse(src, 1)?, src, false, QPush {})?
+        assert state.backups.len() == 2
+        assert (try qpush_commit(root, q, 0, state)).is_err()
+        assert std.bytes.eq(load(root, "a", false)?.data, "initial\n")
+        assert !qexists(root, ".pc/edit") && !qexists(root, "sub/new")
+    }
+}

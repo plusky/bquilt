@@ -1,0 +1,202 @@
+namespace bquilt
+
+priv fn qpush_backup(root: std.os.DirFd, path: [u8], backup: [u8], original: Image)
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    save(root, backup, original, true, 65536, 0)?
+    if (original.mode & 0o170000) != 0o100000 { return }
+    let st = root.fstatat_bytes(path, std.os.AT_SYMLINK_NOFOLLOW)?
+    let dir = parent_dir(root, backup, false)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let fd = dir.open_at_bytes(backup[leaf_start(backup)..], std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow() | std.os.O_NONBLOCK, 0)?
+    defer std.os.close_quiet(move fd)
+    let times = std.os.FileTimes { access: std.sys.stat_atime(st), modified: std.sys.stat_mtime(st) }
+    std.os.futimens(fd.borrow().raw_fd(), times)?
+}
+
+priv fn qpush_undo(root: std.os.DirFd, state: State, count: u64) -> bool needs { std.os.Libc, Posix } {
+    let ok = true
+    let i = count
+    while i > 0 {
+        i -= 1
+        let b = state.backups[i]
+        let f = state.files[b.file]
+        if f.existed { save(root, f.path, b.original, true, 65536, 0) ?? { ok = false } }
+        else {
+            qunlink(root, f.path) ?? { ok = false }
+            clean_dirs(root, f.path) ?? {}
+        }
+    }
+    ok
+}
+
+priv fn qpush_log(root: std.os.DirFd, q: Q, index: u64)
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    // Replace a preexisting log once to isolate hard links and normalize its last newline.
+    if index == q.applied.len() { qlog(root, q, q.names[..index + 1])?; return }
+    let path = join_path(q.pc, "applied-patches")
+    let dir = parent_dir(root, path, false)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let flags = std.os.O_WRONLY | std.os.O_APPEND | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd = dir.open_at_bytes("applied-patches", flags, 0)?
+    defer std.os.close_quiet(move fd)
+    let st = fd.fstat()?
+    if (std.sys.stat_mode(st) & 0o170000) != 0o100000 || std.sys.stat_nlink(st) != 1 {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    errdefer { std.os.ftruncate(mut fd, std.sys.stat_size(st).to_u64()) ?? {} }
+    std.os.write_all(fd, qcat(q.names[index], "\n", ""))?
+}
+
+priv fn qpush_commit(root: std.os.DirFd, q: Q, index: u64, state: State)
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    let name = q.names[index]
+    let base = join_path(q.pc, name)
+    let dir = parent_dir(root, base, true)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let leaf = base[leaf_start(base)..]
+    dir.mkdir_at_bytes(leaf, 0o755)?
+    let saved: u64 = 0
+    let marker = qcat(base, "~refresh", "")
+    let forced = state.failed == 0
+    errdefer {
+        if qpush_undo(root, state, saved) {
+            dir.remove_tree_at_bytes(leaf) ?? {}
+            if forced { qunlink(root, marker) ?? {} }
+        }
+    }
+    for b in state.backups {
+        let path = state.files[b.file].path
+        qpush_backup(root, path, join_path(base, path), b.original)?
+    }
+    for b in state.backups {
+        let f = state.files[b.file]
+        if f.image.exists { save(root, f.path, f.image, true, 65536, 0)? }
+        else { qunlink(root, f.path)? }
+        saved += 1
+    }
+    if !state.backups.is_empty() { qput(root, join_path(base, ".timestamp"), "")? }
+    if forced { qput(root, marker, "")? } else { qunlink(root, marker)? }
+    qpush_log(root, q, index)?
+}
+
+priv fn qpush_restore_messages(state: State) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for b in state.backups {
+        let f = state.files[b.file]
+        qout(qcat(if f.existed { "Restoring " } else { "Removing " }, f.path, "\n"))?
+    }
+}
+
+priv fn qpush_one(root: std.os.DirFd, q: Q, index: u64, defaults: QPush) -> bool
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Process }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let pos = q.positions[index]
+    let line = q.raw[pos..line_end(q.raw, pos)]
+    let entry = qline_entry(line)?
+    let opt = defaults.clone()
+    qseries_options(q, index, mut opt, mut entry)?
+    let path = qpatch(q, entry.name)
+    let label = qdisplay(q, entry.name)
+    qout(qcat("Applying patch ", label, "\n"))?
+    let src = qread_patch(root, q, path)?
+    let patch = qparse(src, entry.strip) catch {
+        BadPatch { at, reason } => fail Problem { message: "$reason at byte $at", path: path.clone() },
+    }
+    if patch.files.is_empty() && !src.is_empty() {
+        qout("patch: **** Only garbage was found in the patch input.\n")?
+        qout(qcat("Patch ", label, " does not apply (enforce with -f)\n"))?
+        return false
+    }
+    let state = qpush_stage(root, q, patch, src, entry.reverse, opt)?
+    qout(state.messages)?
+    for reject in state.rejects {
+        qtarget(q, reject.path)?
+        for f in state.files {
+            if f.path == reject.path { fail Problem { message: "Reject would overwrite a target", path: f.path.clone() } }
+        }
+        qput(root, reject.path, reject.data)?
+    }
+    if state.failed == 0 && !opt.force {
+        if opt.verbose { qpush_restore_messages(state)? }
+        let reversed = qpush_stage(root, q, patch, src, !entry.reverse, opt)?
+        if reversed.failed != 0 { qout(qcat("Patch ", label, " can be reverse-applied\n"))? }
+        else { qout(qcat("Patch ", label, " does not apply (enforce with -f)\n"))? }
+        if opt.verbose { qpush_restore_messages(reversed)? }
+        return false
+    }
+    qpush_commit(root, q, index, state)?
+    if !qexists(root, path) { qout(qcat("Patch ", label, " does not exist; applied empty patch\n"))? }
+    else if state.backups.is_empty() { qout(qcat("Patch ", label, " appears to be empty; applied\n"))? }
+    else if state.failed == 0 { qout(qcat("Applied patch ", label, " (forced; needs refresh)\n"))? }
+    state.failed != 0
+}
+
+priv fn q_push(root: std.os.DirFd, q: Q, cmd: [u8], args: [Vec<u8>]) -> u8
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let opt = qpush_args(args)?
+    if opt.force && opt.refresh { qout("Options -f and --refresh are mutually exclusive\n")?; return 1 }
+    let start = q.applied.len()
+    let last = q.names.len()
+    if !opt.all {
+        if opt.goal.is_empty() { last = std.num.min(start + 1, last) }
+        else if number(opt.goal) is .Some(n) { last = start + std.num.min(n, last - start) }
+        else {
+            let name = qfind(q, opt.goal, false)?
+            last = qindex(q.names, name) + 1
+            if last <= start {
+                qerr(qcat("Patch ", qdisplay(q, name), " is currently applied\n"))?
+                return 2
+            }
+        }
+    }
+    if q.names.is_empty() { qerr("No patches in series\n")?; return 2 }
+    if start > 0 {
+        let top = q.applied[start - 1]
+        if start == q.names.len() {
+            qerr(qcat("File series fully applied, ends at patch ", qdisplay(q, top), "\n"))?
+            return 2
+        }
+        if qexists(root, qcat(join_path(q.pc, top), "~refresh", "")) {
+            qout(qcat("The topmost patch ", qdisplay(q, top), " needs to be refreshed first.\n"))?
+            return 1
+        }
+    }
+    if start == last { qerr("No patch applied\n")?; return 2 }
+    let ids: std.SecureMap<Vec<u8>, u64> = std.SecureMap.new()?
+    for i in 0..last {
+        let name = q.names[i]
+        if ids.index_of_slice_opt(name) is .Some(_) {
+            qout(qcat("Patch ", qdisplay(q, name), " is already applied; check your series file\n"))?
+            return 1
+        }
+        ids.insert(name.clone(), i)
+    }
+    for i in 0..last {
+        let name = q.names[i].view_of()
+        if !stack_valid(q, name) { fail Problem { message: "Invalid patch name", path: bytes(name) } }
+        let pos = name.find_byte(0, name.len(), '/')
+        while pos < name.len() {
+            if ids.index_of_slice_opt(name[..pos]) is .Some(_) {
+                fail Problem { message: "Overlapping backup directories", path: bytes(name) }
+            }
+            pos = name.find_byte(pos + 1, name.len(), '/')
+        }
+    }
+    qdb(root, q)?
+    for i in start..last {
+        if !qpush_one(root, q, i, opt)? { return 1 }
+        if opt.refresh {
+            let active = q.clone()
+            for j in start..=i { active.applied.push(q.names[j].clone()) }
+            if q_refresh(root, active, "refresh", qargs("refresh", []))? != 0 { return 1 }
+        }
+        if !opt.quiet { qout("\n")? }
+    }
+    qout(qcat("Now at patch ", qdisplay(q, q.names[last - 1]), "\n"))?
+    0
+}

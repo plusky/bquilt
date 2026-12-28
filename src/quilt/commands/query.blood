@@ -1,0 +1,388 @@
+namespace bquilt
+
+priv struct QueryArgs {
+    verbose: bool = false,
+    color: bool = false,
+    labels: bool = false,
+    all: bool = false,
+    first: Vec<u8> = [],
+    operands: Vec<Vec<u8>> = [],
+}
+
+priv fn query_args(cmd: [u8], args: [Vec<u8>]) -> Option<QueryArgs>
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    let files = std.bytes.eq(cmd, "files")
+    let patches = std.bytes.eq(cmd, "patches")
+    let series_cmd = std.bytes.eq(cmd, "series")
+    let opt = QueryArgs {}
+    let positional = false
+    let valid = true
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].view_of()
+        i += 1
+        if positional || arg.len() < 2 || arg[0] != '-' {
+            opt.operands.push(bytes(arg))
+        } else if std.bytes.eq(arg, "--") {
+            positional = true
+        } else if arg[1] == '-' {
+            let sep = arg.find_byte(2, arg.len(), '=')
+            let key = arg[2..sep]
+            if files && key.len() != 0 && std.bytes.starts_with("combine", key) {
+                opt.all = true
+                let first = if sep < arg.len() { arg[sep + 1..] } else if i < args.len() {
+                    i += 1
+                    args[i - 1].view_of()
+                } else {
+                    qerr("getopt: option '--combine' requires an argument\n")?
+                    return .None
+                }
+                if !std.bytes.eq(first, "-") { opt.first = bytes(first) }
+            } else if (series_cmd || patches) && key.len() != 0 && std.bytes.starts_with("color", key) {
+                let value = if sep < arg.len() { arg[sep + 1..] } else { arg[sep..] }
+                if value.len() == 0 || std.bytes.eq(value, "always") { opt.color = true }
+                else if std.bytes.eq(value, "never") { opt.color = false }
+                else if std.bytes.eq(value, "auto") || std.bytes.eq(value, "tty") {
+                    opt.color = std.sys.Stdio.is_tty(1)
+                } else { valid = false }
+            } else {
+                qerr(qcat("getopt: unrecognized option '", arg, "'\n"))?
+                valid = false
+            }
+        } else {
+            for j in 1..arg.len() {
+                match arg[j] {
+                    'v' if files || patches || series_cmd => { opt.verbose = true },
+                    'l' if files => { opt.labels = true },
+                    'a' if files => { opt.all = true },
+                    _ => {
+                        qerr(qcat("getopt: invalid option -- '", arg[j..j + 1], "'\n"))?
+                        valid = false
+                    },
+                }
+            }
+        }
+    }
+    let n = opt.operands.len()
+    if !valid || (patches && n == 0) || (!patches && n > 1)
+        || ((series_cmd || std.bytes.eq(cmd, "top")) && n != 0) { return .None }
+    .Some(move opt)
+}
+
+priv fn query_usage(cmd: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let tail = if std.bytes.eq(cmd, "series") { " [--color[=always|auto|never]] [-v]\n" }
+        else if std.bytes.eq(cmd, "patches") { " [-v] [--color[=always|auto|never]] {file} [files...]\n" }
+        else if std.bytes.eq(cmd, "files") { " [-v] [-a] [-l] [--combine patch] [patch]\n" }
+        else if std.bytes.eq(cmd, "top") { "\n" }
+        else { " [patch]\n" }
+    qout(qcat("Usage: quilt ", cmd, tail))?
+}
+
+@derive(Copy)
+priv struct QueryRange {
+    start: u64 = 0,
+    end: u64 = 0,
+    code: u8 = 0,
+}
+
+priv fn query_index(q: Q, name: [u8]) -> u64
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    if name.len() == 0 {
+        if !q.applied.is_empty() { return q.applied.len() - 1 }
+        qerr("No patches applied\n")?
+    } else {
+        if (try qfind(q, name, false)) is .Ok(found) { return qindex(q.names, found) }
+        qerr(qcat("Patch ", name, " is not in series\n"))?
+    }
+    q.names.len()
+}
+
+priv fn query_range(q: Q, cmd: [u8], opt: QueryArgs) -> QueryRange
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    let n = q.names.len()
+    let applied = std.num.min(n, q.applied.len())
+    if std.bytes.eq(cmd, "series") || std.bytes.eq(cmd, "patches") { return QueryRange { end: n } }
+    let next = std.bytes.eq(cmd, "next")
+    let top = std.bytes.eq(cmd, "top")
+    let unapplied = std.bytes.eq(cmd, "unapplied")
+    let name: [u8] = if opt.operands.is_empty() { b"" } else { opt.operands[0].view_of() }
+    if n == 0 {
+        qerr("No patches in series\n")?
+        return QueryRange { code: if top || (next && name.len() == 0) { 2 } else { 1 } }
+    }
+    if (next && name.len() == 0) || (unapplied && opt.operands.is_empty()) {
+        if applied == n {
+            qerr(qcat("File series fully applied, ends at patch ", qdisplay(q, q.names[n - 1]), "\n"))?
+            return QueryRange { code: if next { 2 } else { 1 } }
+        }
+        return QueryRange { start: applied, end: if next { applied + 1 } else { n } }
+    }
+    let first = if opt.first.is_empty() {
+        if applied == 0 { n } else { 0 }
+    } else {
+        let idx = query_index(q, opt.first)?
+        if idx >= n { return QueryRange { code: 1 } }
+        idx
+    }
+    let i = query_index(q, name)?
+    if i >= n { return QueryRange { code: if top { 2 } else { 1 } } }
+    if std.bytes.eq(cmd, "applied") {
+        if i >= applied {
+            qerr(qcat("Patch ", qdisplay(q, q.names[i]), " is not applied\n"))?
+            return QueryRange { code: 1 }
+        }
+        return QueryRange { end: i + 1 }
+    }
+    if unapplied { return QueryRange { start: i + 1, end: n } }
+    if next && i < applied {
+        qerr(qcat("Patch ", qdisplay(q, q.names[i]), " is currently applied\n"))?
+        return QueryRange { code: 2 }
+    }
+    if std.bytes.eq(cmd, "previous") {
+        let end = std.num.min(i, applied)
+        if end == 0 { return QueryRange { code: 2 } }
+        return QueryRange { start: end - 1, end }
+    }
+    if opt.all && first > i {
+        let before = if first == n { qdisplay(q, "") } else { qdisplay(q, q.names[first]) }
+        let error = qcat("Patch ", before, " not applied before patch ")
+        qerr(qcat(error, qdisplay(q, q.names[i]), "\n"))?
+        return QueryRange { code: 1 }
+    }
+    QueryRange { start: if opt.all { first } else { i }, end: i + 1 }
+}
+
+priv struct QueryStyle {
+    applied: Vec<u8> = [],
+    top: Vec<u8> = [],
+    pending: Vec<u8> = [],
+    clear: Vec<u8> = [],
+}
+
+priv fn query_style(opt: QueryArgs, colors: [u8]) -> QueryStyle {
+    let style = QueryStyle {}
+    if opt.color {
+        style.applied = b"\x1b[32m"
+        style.top = b"\x1b[33m"
+        style.pending = b"\x1b[00m"
+        style.clear = b"\x1b[00m"
+        let pos: u64 = 0
+        while pos < colors.len() {
+            let end = colors.find_byte(pos, colors.len(), ':')
+            let sep = colors.find_byte(pos, end, '=')
+            let key = colors[pos..sep]
+            pos = end + 1
+            if sep == end { continue }
+            let value = colors[sep + 1..end]
+            let code = qcat("\x1b[", value, "m")
+            if std.bytes.eq(key, "series_app") { style.applied = move code }
+            else if std.bytes.eq(key, "series_top") { style.top = move code }
+            else if std.bytes.eq(key, "series_una") { style.pending = move code }
+            else if std.bytes.eq(key, "clear") { style.clear = move code }
+        }
+    }
+    if opt.verbose {
+        style.applied.push_bytes("+ ")
+        style.top.push_bytes("= ")
+        style.pending.push_bytes("  ")
+    }
+    style
+}
+
+// Advance through the series once, even when every pending patch needs its strip level.
+priv fn query_strip(raw: [u8], mut at: u64, name: [u8]) -> u64 {
+    while at < raw.len() {
+        let start = at
+        at = line_end(raw, at)
+        let line = raw[start..at]
+        let p: u64 = 0
+        if !std.bytes.eq(next_word(line, mut p), name) { continue }
+        while p < line.len() {
+            let arg = next_word(line, mut p)
+            if arg.len() == 0 || arg[0] == '#' { break }
+            if std.bytes.eq(arg, "-p") || std.bytes.eq(arg, "--strip") {
+                return number(next_word(line, mut p)) ?? 1
+            }
+            if arg.starts_with("-p") { return number(arg[2..]) ?? 1 }
+            if arg.starts_with("--strip=") { return number(arg[8..]) ?? 1 }
+        }
+        break
+    }
+    1
+}
+
+// Quilt lists both sides of unified and context headers, even in incomplete patches.
+priv fn query_header(data: [u8], mut at: u64, strip: u64) -> [u8] from { data } {
+    while at < data.len() {
+        let end = data.find_byte(at, data.len(), '\n')
+        let line = data[at..end]
+        at = end + 1
+        if !line.starts_with("+++ ") {
+            if !line.starts_with("--- ") && !line.starts_with("*** ") { continue }
+            let p: u64 = 4
+            let _ = next_word(line, mut p)
+            let third = next_word(line, mut p)
+            if (line[0] == '-' && std.bytes.eq(third, "----"))
+                || (line[0] == '*' && std.bytes.eq(third, "****")) { continue }
+        }
+        let start: u64 = 4
+        let stop = line.len()
+        if start < stop && line[start] == '"' {
+            start += 1
+            stop = line.find_byte(start, line.len(), '"')
+            while stop + 1 < line.len() && line[stop + 1] != '\t' {
+                stop = line.find_byte(stop + 1, line.len(), '"')
+            }
+        } else { stop = line.find_byte(start, stop, '\t') }
+        if std.bytes.eq(line[start..stop], "/dev/null") { continue }
+        for i in 0..strip {
+            let slash = line.find_byte(start, stop, '/')
+            if slash == stop || slash == start { break }
+            start = slash + 1
+        }
+        if start < stop { return line[start..stop] }
+    }
+    data[0..0]
+}
+
+priv fn query_size(root: std.os.DirFd, path: [u8]) -> i64 needs { std.os.Libc } {
+    let dir = parent_dir(root, path, false) ?? { return -1 }
+    defer std.os.DirFd.close_quiet(move dir)
+    let st = dir.fstatat_bytes(path[leaf_start(path)..], std.os.AT_SYMLINK_NOFOLLOW) ?? { return -1 }
+    if (std.sys.stat_mode(st) & 0o170000) != 0o100000 { return -1 }
+    std.sys.stat_size(st)
+}
+
+priv fn query_status(root: std.os.DirFd, q: Q, name: [u8], file: [u8]) -> u8 needs { std.os.Libc } {
+    // A -p0 header may include ./; the listing retains the literal spelling.
+    let normalized: Vec<u8> = if safe_path(file) { [] } else { qpath(Q {}, file) ?? { return ' ' } }
+    let path = if normalized.is_empty() { file } else { normalized.view_of() }
+    let before = query_size(root, qbackup(q, name, path)) > 0
+    let after = query_size(root, path) > 0
+    if before == after { ' ' } else if before { '-' } else { '+' }
+}
+
+priv fn query_files(root: std.os.DirFd, q: Q, opt: QueryArgs, range: QueryRange)
+    needs { std.os.Libc, Posix, std.sys.Process, std.sys.Stdio }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let out: Vec<u8> = []
+    let cursor: u64 = 0
+    for i in range.start..range.end {
+        let name = q.names[i].view_of()
+        let files = if i < q.applied.len() {
+            qfiles(root, q, name)?
+        } else {
+            let data = qread_patch(root, q, qpatch(q, name))?
+            let strip = query_strip(q.raw, mut cursor, name)
+            let list: Vec<Vec<u8>> = []
+            let at: u64 = 0
+            while at < data.len() {
+                let file = query_header(data, mut at, strip)
+                if file.len() != 0 { list.push(bytes(file)) }
+            }
+            move list
+        }
+        files.sort_by { a, b => std.bytes.cmp(a, b) }
+        if opt.all && opt.verbose && !opt.labels {
+            out.push_bytes(name)
+            out.push('\n')
+            if out.len() >= 65536 { qout(out)?; out.clear() }
+        }
+        for j in 0..files.len() {
+            if j != 0 && files[j] == files[j - 1] { continue }
+            let file = files[j].view_of()
+            if opt.labels {
+                if opt.verbose { out.push('[') }
+                out.push_bytes(name)
+                if opt.verbose { out.push(']') }
+                out.push(' ')
+            } else if opt.verbose {
+                out.push(query_status(root, q, name, file))
+                out.push(' ')
+            }
+            out.push_bytes(file)
+            out.push('\n')
+            if out.len() >= 65536 { qout(out)?; out.clear() }
+        }
+    }
+    if !out.is_empty() { qout(out)? }
+}
+
+priv fn query_contains(files: [Vec<u8>], file: [u8]) -> bool {
+    (try files.binary_search_by { key => std.bytes.cmp(key, file) }).is_ok()
+}
+
+priv fn query_match(root: std.os.DirFd, q: Q, i: u64, files: [Vec<u8>], paths: [Vec<u8>], mut cursor: u64) -> bool
+    needs { std.os.Libc, Posix, std.sys.Process }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let name = q.names[i].view_of()
+    if i < q.applied.len() {
+        // A long argument list otherwise reopens the same backup directories for every file.
+        if paths.len() > 4 {
+            for file in qfiles(root, q, name)? {
+                if query_contains(paths, file) && query_size(root, qbackup(q, name, file)) >= 0 { return true }
+            }
+            return query_contains(paths, ".timestamp") && query_size(root, qbackup(q, name, ".timestamp")) >= 0
+        } else {
+            for file in paths {
+                if query_size(root, qbackup(q, name, file)) >= 0 { return true }
+            }
+        }
+        return false
+    }
+    let data = qread_patch(root, q, qpatch(q, name))?
+    let strip = query_strip(q.raw, mut cursor, name)
+    let at: u64 = 0
+    while at < data.len() {
+        let file = query_header(data, mut at, strip)
+        if file.len() == 0 { break }
+        if query_contains(files, file) { return true }
+    }
+    false
+}
+
+priv fn q_query(root: std.os.DirFd, q: Q, cmd: [u8], args: [Vec<u8>]) -> u8
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Process }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let .Some(opt) = query_args(cmd, args)? else { query_usage(cmd)?; return 1 }
+    let range = query_range(q, cmd, opt)?
+    if range.start >= range.end { return range.code }
+    if std.bytes.eq(cmd, "files") {
+        query_files(root, q, opt, range)?
+        return 0
+    }
+    let style = if opt.color { query_style(opt, qenv("QUILT_COLORS")) } else { query_style(opt, "") }
+    let prefix = qdisplay(q, "")
+    let files: Vec<Vec<u8>> = []
+    let paths: Vec<Vec<u8>> = []
+    if std.bytes.eq(cmd, "patches") {
+        for file in opt.operands {
+            // Header matching is literal; applied patches use filesystem paths.
+            files.push(qcat(q.subdir, file, ""))
+            if (try qpath(q, file)) is .Ok(path) { paths.push(move path) }
+        }
+        files.sort_by { a, b => std.bytes.cmp(a, b) }
+        paths.sort_by { a, b => std.bytes.cmp(a, b) }
+    }
+    let out: Vec<u8> = []
+    let cursor: u64 = 0
+    for i in range.start..range.end {
+        if !files.is_empty() && !query_match(root, q, i, files, paths, mut cursor)? { continue }
+        if i >= q.applied.len() { out.push_bytes(style.pending) }
+        else if i + 1 == q.applied.len() { out.push_bytes(style.top) }
+        else { out.push_bytes(style.applied) }
+        out.push_bytes(prefix)
+        out.push_bytes(q.names[i])
+        out.push_bytes(style.clear)
+        out.push('\n')
+        if out.len() >= 65536 { qout(out)?; out.clear() }
+    }
+    if !out.is_empty() { qout(out)? }
+    0
+}

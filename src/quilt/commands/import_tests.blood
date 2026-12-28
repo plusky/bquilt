@@ -1,0 +1,264 @@
+namespace bquilt
+
+test "header recognizes paired file markers, Index and git diffs but leaves separators alone" {
+    let intro = bytes("A subject\n---\n---  not a filename\n*** maybe\nordinary text\n")
+    let bodies: Vec<Vec<u8>> = [
+        b"---\told\n+++ new\n", b"*** base\n--- target\n", b"Index: path\n", b"diff --git a/x b/x\n",
+    ]
+    for body in bodies {
+        let data = qcat(intro, body, "")
+        let parts = qimport_split(data)
+        assert parts.head == intro.len()
+        assert parts.body == intro.len()
+    }
+    let malformed = qimport_split("text\n--- unfinished")
+    assert malformed.head == 5 && malformed.body == 19
+    let header = bytes("note  \n test | keep\n\n# src | 2 +-\n# 1 file changed, 1 insertion(+)\n\nlast\t")
+    assert std.bytes.eq(qimport_filter(header, true, true), "note\n test | keep\n\n\nlast\n")
+}
+
+test "header reads the top patch, appends byte input and backs up the raw file" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-header-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { patches: b"stack", prefix: true, down: b"../", names: [b"topic"], applied: [b"topic"] }
+        let data = bytes("Subject  \n src | 1 +\n 1 file changed\ndiff -u base target\n+line  ")
+        qput(root, "stack/topic", data)?
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            assert q_import(root, q, "header", [b"--strip-diffstat", b"--strip-trailing-whitespace"])? == 0
+            assert std.bytes.eq(std.sys.Stdio.Capture.stdout_bytes(), "Subject\n")
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.feed([0xff, '\t'])
+            std.sys.Env.Test.set("QUILT_BACKUP", "1")
+            assert q_import(root, q, "header", [b"-a", b"--strip-diffstat", b"--strip-trailing-whitespace"])? == 0
+            assert std.bytes.eq(std.sys.Stdio.Capture.stdout_bytes(), "Appended text to header of patch ../stack/topic\n")
+        }
+        assert read_image(root, "stack/topic~", false)?.data == data
+        let expected = qcat("Subject\n", [0xff], "\ndiff -u base target\n+line  \n")
+        assert read_image(root, "stack/topic", false)?.data == expected
+    }
+}
+
+test "header creates a missing listed patch and commits only successful editor changes" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-header-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { names: [b"draft"] }
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            assert q_import(root, q, "header", [b"draft"])? == 0
+            assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+            std.sys.Stdio.Capture.feed("initial")
+            assert q_import(root, q, "header", [b"draft", b"-r", b"--backup"])? == 0
+            assert !qexists(root, "patches/draft~")
+            std.sys.Env.Test.set("EDITOR", "false")
+            assert q_import(root, q, "header", [b"-e", b"--backup", b"draft"])? == 1
+            assert !qexists(root, "patches/draft~")
+            assert std.bytes.eq(read_image(root, "patches/draft", false)?.data, "initial\n")
+            std.sys.Env.Test.set("EDITOR", "sed -i s/initial/revised/")
+            assert q_import(root, q, "header", [b"-e", b"draft"])? == 0
+            assert std.bytes.eq(read_image(root, "patches/draft", false)?.data, "revised\n")
+        }
+        let current = root.open_dir_at_bytes(".")?
+        defer std.os.DirFd.close_quiet(move current)
+        assert current.list_dir()?.len() == 1
+    }
+}
+
+test "import reads absolute and parent-relative sources, keeps order and clears stale backups" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-import-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let parent = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move parent)
+        qmkdir(parent, "work/sub")?
+        qput(parent, "first", "one")?
+        qput(parent, "second", "two")?
+        let root = parent.open_dir_at_bytes("work")?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { pc: b"db", patches: b"stack", series: b"stack/custom list", subdir: b"sub/",
+                    down: b"../", prefix: true, raw: b"# preserve\n" }
+        qput(root, "db/first/sub/file", "old")?
+        let second = join_path(tmp.path(), "second")
+        provide { std.sys.Stdio.Capture } {
+            assert q_import(root, q, "import", [b"../../first", b"-Rp0", second.clone(), b"missing"])? == 1
+            let expected = qcat("Importing patch ../../first (stored as ../stack/first)\nImporting patch ", second,
+                                " (stored as ../stack/second)\n")
+            assert std.sys.Stdio.Capture.stdout_bytes() == expected
+            assert std.bytes.eq(std.sys.Stdio.Capture.stderr_bytes(), "Patch missing does not exist\n")
+        }
+        assert std.bytes.eq(read_image(root, q.series, false)?.data, "# preserve\nfirst -p0 -R\nsecond -p0 -R\n")
+        assert std.bytes.eq(read_image(root, "stack/first", false)?.data, "one")
+        assert std.bytes.eq(read_image(root, "stack/second", false)?.data, "two")
+        assert !qexists(root, "db/first")
+        assert !qexists(root, "db/applied-patches")
+    }
+}
+
+test "import inserts before the next unapplied patch and detects duplicates in the same request" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-import-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { raw: b"first\n# next\nlater -p3", names: [b"first", b"later"], positions: [0, 13], applied: [b"first"] }
+        let raw: Vec<u8> = [0xfe, '.', 'p']
+        qput(root, q.series, q.raw)?
+        qput(root, raw, [0xff, 0])?
+        qput(root, "-literal", "second")?
+        provide { std.sys.Stdio.Capture } {
+            assert q_import(root, q, "import", [b"-p", b"1", b"--", raw.clone(), b"-literal", raw.clone()])? == 1
+            assert std.sys.Stdio.Capture.stderr_bytes() == qcat("Patch ", raw, " exists. Replace with -f.\n")
+        }
+        let expected = qcat("first\n# next\n", raw, " -p1\n-literal -p1\nlater -p3\n")
+        assert read_image(root, q.series, false)?.data == expected
+        assert std.bytes.eq(read_image(root, qpatch(q, raw), false)?.data, [0xff, 0])
+    }
+}
+
+test "import conflict shows a unified header diff and supports each retention policy" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-import-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { names: [b"fix"], raw: b"fix -p2 # original\n" }
+        let old = bytes("Why\n a | 1 +\n 1 file changed\nIndex: a\nold\n")
+        let incoming = bytes("Reason\nIndex: b\nnew")
+        qput(root, q.series, q.raw)?
+        qput(root, "patches/fix", old)?
+        qput(root, "fix", incoming)?
+        provide { std.sys.Stdio.Capture } {
+            assert q_import(root, q, "import", [b"-f", b"fix"])? == 1
+            assert std.bytes.eq(std.sys.Stdio.Capture.stderr_bytes(),
+                "Patch headers differ:\n@@ -1 +1 @@\n-Why\n+Reason\nPlease use -d {o|a|n} to specify which patch header(s) to keep.\n")
+            assert read_image(root, "patches/fix", false)?.data == old
+            std.sys.Stdio.Capture.clear_stderr()
+            assert q_import(root, q, "import", [b"-fdo", b"fix"])? == 0
+            assert std.bytes.eq(std.sys.Stdio.Capture.stderr_bytes(), "Replacing patch fix with new version\n")
+            assert std.bytes.eq(read_image(root, "patches/fix", false)?.data, "Why\nIndex: b\nnew\n")
+            assert q_import(root, q, "import", [b"-f", b"-d", b"a", b"fix"])? == 0
+            assert read_image(root, "patches/fix", false)?.data == qcat("Why\n---\n", incoming, "")
+            assert q_import(root, q, "import", [b"fix", b"-fdn"])? == 0
+            assert read_image(root, "patches/fix", false)?.data == incoming
+            assert q_import(root, q, "import", [b"-f", b"fix"])? == 0
+            assert read_image(root, "patches/fix", false)?.data == qcat("Reason\n", incoming, "")
+            qput(root, "patches/fix", "Index: b\n")?
+            assert q_import(root, q, "import", [b"-f", b"fix"])? == 0
+            assert read_image(root, "patches/fix", false)?.data == incoming
+            assert read_image(root, q.series, false)?.data == q.raw
+            assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        }
+    }
+}
+
+test "import preserves compressed bytes on copy, decodes for merges and backs up before editing" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-import-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qwrite(root, "start.gz", "Original\n--- old\n+++ new\n")?
+        let original = read_image(root, "start.gz", false)?.data
+        assert std.bytes.starts_with(original, [0x1f, 0x8b])
+        let q = Q { names: [b"sub/fix.gz"], raw: b"sub/fix.gz\n" }
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            assert q_import(root, Q {}, "import", [b"start.gz", b"-Ppatches/sub/fix.gz"])? == 0
+            assert read_image(root, "patches/sub/fix.gz", false)?.data == original
+            qwrite(root, "new.xz", "diff --git a/a b/a\n+new\n")?
+            assert q_import(root, q, "import", [b"-f", b"-P", b"sub/fix.gz", b"new.xz"])? == 0
+            assert std.bytes.eq(qread(root, "patches/sub/fix.gz")?, "Original\ndiff --git a/a b/a\n+new\n")
+            let merged = read_image(root, "patches/sub/fix.gz", false)?.data
+            assert std.bytes.starts_with(merged, [0x1f, 0x8b])
+            std.sys.Stdio.Capture.feed("Updated")
+            assert q_import(root, q, "header", [b"--backup", b"-r", b"sub/fix.gz"])? == 0
+            assert read_image(root, "patches/sub/fix.gz~", false)?.data == merged
+            assert std.bytes.eq(qread(root, "patches/sub/fix.gz")?, "Updated\ndiff --git a/a b/a\n+new\n")
+        }
+    }
+}
+
+test "import decodes an explicit external link and leaves the destination intact on bad input" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-import-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let parent = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move parent)
+        qwrite(parent, "incoming.gz", "Index: f\n+data\n")?
+        let input = read_image(parent, "incoming.gz", false)?.data
+        save(parent, "tree/input.gz", Image { exists: true, mode: 0o120000, data: b"../incoming.gz" }, true, 4096, 0)?
+        let root = parent.open_dir_at_bytes("tree")?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { names: [b"delta"] }
+        qput(root, "patches/delta", "Note\nIndex: f\n+old\n")?
+        provide { std.sys.Stdio.Capture } {
+            assert q_import(root, q, "import", [b"-fPdelta", b"input.gz"])? == 0
+            assert read_image(parent, "incoming.gz", false)?.data == input
+            qput(root, "broken.gz", "bad data")?
+            let result: Option<u8> = try q_import(root, q, "import", [b"-fPdelta", b"broken.gz"])
+            assert result.is_none()
+        }
+        assert std.bytes.eq(read_image(root, "patches/delta", false)?.data, "Note\nIndex: f\n+data\n")
+    }
+}
+
+test "import rejects duplicate, applied, ambiguous and malformed requests before writing" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-import-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "patches/item", "original")?
+        qput(root, "item", "replacement")?
+        let q = Q { names: [b"item"] }
+        provide { std.sys.Stdio.Capture } {
+            assert q_import(root, q, "import", [b"-P", b"name", b"a", b"b"])? == 1
+            assert q_import(root, q, "import", [b"patches/item", b"-f"])? == 1
+            assert q_import(root, q, "import", [b"item"])? == 1
+            q.applied.push(b"item")
+            assert q_import(root, q, "import", [b"-f", b"item"])? == 1
+            assert std.bytes.eq(std.sys.Stdio.Capture.stderr_bytes(),
+                "Option `-P' can only be used when importing a single patch\nPatch item already exists in series.\nPatch item exists. Replace with -f.\nPatch item is applied\n")
+            assert q_import(root, q, "header", [b"-ra"])? == 1
+            assert q_import(root, q, "header", [b"item", b"second"])? == 1
+            assert q_import(root, q, "import", [b"-d", b"unknown", b"item"])? == 1
+            assert q_import(root, q, "import", [b"-p"])? == 1
+            assert q_import(root, q, "import", [b"-p1\nother", b"item"])? == 1
+            assert q_import(root, Q {}, "import", [b"./patches/item"])? == 1
+            assert !qexists(root, q.series)
+            assert q_import(root, Q {}, "import", [b"patches/item"])? == 0
+        }
+        assert std.bytes.eq(read_image(root, "patches/item", false)?.data, "original")
+        assert std.bytes.eq(read_image(root, q.series, false)?.data, "item\n")
+    }
+}
+
+test "import rejects traversal and does not follow destination directory links" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-import-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let parent = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move parent)
+        qput(parent, "target", "unchanged")?
+        qput(parent, "tree/source", "update")?
+        let root = parent.open_dir_at_bytes("tree")?
+        defer std.os.DirFd.close_quiet(move root)
+        save(root, "patches/link", Image { exists: true, mode: 0o120000, data: b"../.." }, true, 4096, 0)?
+        provide { std.sys.Stdio.Capture } {
+            let invalid: Vec<Vec<u8>> = [b"../../target", b"/target", b"series"]
+            for name in invalid {
+                let result: Option<u8> = try q_import(root, Q {}, "import", [b"-P", name.clone(), b"source"])
+                assert result.is_none()
+            }
+            assert q_import(root, Q {}, "import", [b"-Plink/target", b"source"])? == 1
+            assert !qexists(root, "patches/series")
+            parent.link_at_bytes("target", root, "patches/hardlink", 0)?
+            assert q_import(root, Q {}, "import", [b"-Phardlink", b"source"])? == 0
+        }
+        assert std.bytes.eq(read_image(parent, "target", false)?.data, "unchanged")
+        assert std.bytes.eq(read_image(root, "patches/hardlink", false)?.data, "update")
+    }
+}

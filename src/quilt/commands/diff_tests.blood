@@ -1,0 +1,357 @@
+namespace bquilt
+
+test "diff consumes option arguments without interpreting file names as flags" {
+    provide { std.sys.Host, Posix } {
+        let o = qd_options([b"-zRP", b"earlier", b"-p", b"ab", b"-C1", b"-U", b"0", b"--color=never",
+            b"--no-index", b"--no-timestamps", b"--sort", b"--diff=viewer -s", b"--", b"-odd"], false)?
+        assert o.relative && o.reverse && o.sort && !o.index && !o.timestamps && !o.color
+        assert std.bytes.eq(o.patch, "earlier") && std.bytes.eq(o.format, "-U0") && std.bytes.eq(o.strip, "ab")
+        assert o.files.len() == 1 && std.bytes.eq(o.files[0], "-odd")
+        assert o.utility.len() == 2 && std.bytes.eq(o.utility[1], "-s")
+        assert (try qd_options([b"-z", b"--combine=-"], false)).is_err()
+        assert (try qd_options([b"--snapshot", b"-z"], false)).is_err()
+        assert (try qd_options([b"-p"], false)).is_err()
+        assert (try qd_options([b"-U-1"], false)).is_err()
+        let r = qd_options([b"-cfzpart", b"--backup", b"--diffstat", b"--strip-trailing-whitespace"], true)?
+        assert r.force && r.relative && r.backup && r.diffstat && r.trim && std.bytes.eq(r.fork, "part")
+        assert (try qd_options([b"-z", b"part"], true)).is_err()
+    }
+}
+
+test "refresh preserves series comments, normalizes reverse entries and increments fork names" {
+    let q = Q { raw: b"# example\ntopic -p2 -R -F1 # keep this\nnext -p0\n", names: [b"topic", b"next"] }
+    assert std.bytes.eq(qd_series(q, "topic", "", false)?, "# example\ntopic -F1 # keep this\nnext -p0\n")
+    assert std.bytes.eq(qd_series(q, "topic", "", true)?, "# example\ntopic -p0 -F1 # keep this\nnext -p0\n")
+    assert std.bytes.eq(qd_next_name("fix.dif")?, "fix-2.dif")
+    assert std.bytes.eq(qd_next_name("sub/fix-9.patch.zst")?, "sub/fix-10.patch.zst")
+    assert std.bytes.eq(qd_next_name("fix.1")?, "fix.1-2")
+    assert (try qd_next_name("fix-18446744073709551615.diff")).is_err()
+}
+
+test "diff orders tracked files by the saved patch then appends newly tracked names in byte order" {
+    let data = b"intro\n\n--- \"a/z z\"\tdate\n+++ \"b/z z\"\tdate\n@@ -1 +1 @@\n-old\n+new\n*** a/d\n--- /dev/null\n***************\n*** 1 ****\n- old\n--- 0 ----\n"
+    let files = provide { std.sys.Host } { qd_order([b"b", b"d", b"a", b"z z"], qd_parts(data, 1))? }
+    assert std.bytes.eq(files[0], "z z") && std.bytes.eq(files[1], "d")
+    assert std.bytes.eq(files[2], "a") && std.bytes.eq(files[3], "b")
+    assert std.bytes.eq(qd_header(data), "intro\n\n")
+    assert std.bytes.eq(qd_header("title\n---\n\nIndex: f\n===\n"), "title\n---\n\n")
+    assert std.bytes.eq(qd_header("title\ndiff --git a/t b/t\n"), "title\n")
+}
+
+test "refresh replaces a commented diffstat without consuming the surrounding header" {
+    let stat = b" now |    1 +\n 1 file changed, 1 insertion(+)\n"
+    let old = b"# title\n---\n# before |    2 --\n# 1 file changed, 2 deletions(-)\n#\nnotes\n"
+    let fresh = qd_stat_header(old, stat)
+    assert std.bytes.eq(fresh, "# title\n---\n# now |    1 +\n# 1 file changed, 1 insertion(+)\n#\nnotes\n")
+    assert qd_stat_header(fresh, stat) == fresh
+    assert std.bytes.eq(qd_stat_header("title\n", stat), "title\n---\n now |    1 +\n 1 file changed, 1 insertion(+)\n\n")
+}
+
+test "relative diff replays insertion coordinates, mixed context changes and partial applications" {
+    let ins = b"--- a/x\n+++ b/x\n@@ -1,0 +2 @@\n+mid\n"
+    let part = qparse(ins, 1)?
+    assert std.bytes.eq(qapply_text(part.files[0], "left\nright\n", true, false, 2).data, "left\nmid\nright\n")
+    assert std.bytes.eq(qapply_text(part.files[0], "left\nmid\nright\n", true, true, 2).data, "left\nright\n")
+    let ctx = b"*** a/x\n--- b/x\n***************\n*** 1,3 ****\n- first\n  keep\n  last\n--- 1,3 ----\n  keep\n  last\n+ after\n\\ No newline at end of file\n"
+    let p = qparse(ctx, 1)?
+    assert std.bytes.eq(qapply_text(p.files[0], "first\nkeep\nlast\n", true, false, 2).data, "keep\nlast\nafter")
+    let partial = b"--- a/f\n+++ b/f\n@@ -1 +1 @@\n-unknown\n+new\n@@ -3 +3 @@\n-z\n+fixed\n"
+    let pp = qparse(partial, 1)?
+    let result = qapply_text(pp.files[0], "x\ny\nz\n", true, false, 2)
+    assert result.failed && result.rejected[0] && !result.rejected[1]
+    assert std.bytes.eq(result.data, "x\ny\nfixed\n")
+    assert (try qparse(partial[..partial.len() - 3], 1)).is_err()
+}
+
+test "diff paints hunk context separately and leaves unclassified lines intact" {
+    let out = qd_paint("@@ -4 +4 @@ function\n-a\n+b\n same\n", "diff_add=1;34:clear=0")
+    assert std.bytes.eq(out, "\x1b[33m@@ -4 +4 @@\x1b[0m \x1b[35mfunction\x1b[0m\n\x1b[35m-a\x1b[0m\n\x1b[1;34m+b\x1b[0m\n same\n")
+}
+
+priv fn qd_test_tree(root: std.os.DirFd, base: [u8]) -> Q
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    let q = Q {
+        subdir: qcat(base, "/", ""), pc: join_path(base, ".pc"), patches: join_path(base, "deltas"),
+        series: join_path(base, "deltas/series"), raw: b"alpha.patch\nbeta.patch\n",
+        names: [b"alpha.patch", b"beta.patch"], applied: [b"alpha.patch"], positions: [0, 12],
+    }
+    qput(root, q.series, q.raw)?
+    qlog(root, q, q.applied)?
+    q
+}
+
+priv fn qd_test_call(root: std.os.DirFd, q: Q, refresh: bool, args: [Vec<u8>]) -> QResult
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Process, std.sys.Random }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    provide { std.sys.Stdio.Capture } {
+        let code = if refresh { q_refresh(root, q, "refresh", args)? } else { q_diff(root, q, "diff", args)? }
+        QResult { code, out: bytes(std.sys.Stdio.CaptureControl.stdout_bytes()), err: bytes(std.sys.Stdio.CaptureControl.stderr_bytes()) }
+    }
+}
+
+test "diff selects the next backup for a shadowed file and the earliest baseline for a range" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let base = qd_temp(root)?
+        defer root.remove_tree_at_bytes(base)?
+        let q = qd_test_tree(root, base)?
+        let file = join_path(base, "one")
+        q.applied.push(b"beta.patch")
+        qput(root, qbackup(q, "alpha.patch", file), "before\n")?
+        qput(root, qbackup(q, "beta.patch", file), "between\n")?
+        qput(root, qbackup(q, ".snap", file), "snapshot\n")?
+        qput(root, file, "now\n")?
+        let result = qd_test_call(root, q, false, [b"-P", b"alpha.patch", b"--no-index", b"--no-timestamps", b"-pab", b"one"])?
+        assert result.code == 0 && std.bytes.ends_with(result.out, "-before\n+between\n")
+        assert std.bytes.eq(result.err, "Warning: more recent patches modify files in patch alpha.patch\n")
+        let both = qd_test_call(root, q, false, [b"--combine=-", b"-Rp0", b"--no-timestamps"])?
+        assert both.code == 0 && std.bytes.ends_with(both.out, "-now\n+before\n")
+        let snap = qd_test_call(root, q, false, [b"--snapshot", b"-p0", b"--no-timestamps"])?
+        assert snap.code == 0 && std.bytes.ends_with(snap.out, "-snapshot\n+now\n")
+        let refused = qd_test_call(root, q, true, [b"alpha.patch", b"-p0"])?
+        assert refused.code == 1 && !qexists(root, qpatch(q, "alpha.patch"))
+        let ok = qd_test_call(root, q, true, [b"-f", b"alpha.patch", b"-pab", b"--no-timestamps"])?
+        assert ok.code == 0 && std.bytes.ends_with(qread(root, qpatch(q, "alpha.patch"))?, "-before\n+between\n")
+        let relative = qd_test_call(root, q, false, [b"-zPalpha.patch", b"-pab", b"--no-timestamps"])?
+        assert relative.code == 0 && relative.out.is_empty() && relative.err == result.err
+    }
+}
+
+test "refresh -z inserts before pending patches and saves the replayed state, including quoted paths" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let base = qd_temp(root)?
+        defer root.remove_tree_at_bytes(base)?
+        let q = qd_test_tree(root, base)?
+        let file = join_path(base, "file name")
+        qput(root, qbackup(q, "alpha.patch", file), "")?
+        qput(root, file, "added\n")?
+        let init = qd_test_call(root, q, true, [b"-p", b"ab", b"--no-index", b"--no-timestamps"])?
+        assert init.code == 0
+        let prev = qread(root, qpatch(q, "alpha.patch"))?
+        assert std.bytes.starts_with(prev, "--- /dev/null\n+++ \"b/")
+        let empty = qd_test_call(root, q, true, [b"-z", b"-pab", b"--no-timestamps"])?
+        assert empty.code == 1 && !qexists(root, qpatch(q, "alpha-2.patch"))
+        qput(root, file, "added\nlater\n")?
+        let delta = qd_test_call(root, q, false, [b"-z", b"-pab", b"--no-timestamps"])?
+        assert std.bytes.ends_with(delta.out, " added\n+later\n")
+        let fork = qd_test_call(root, q, true, [b"-z", b"-pab", b"--no-timestamps"])?
+        assert fork.code == 0 && std.bytes.eq(fork.out, "Fork of patch alpha.patch created as alpha-2.patch\n")
+        assert qread(root, qpatch(q, "alpha-2.patch"))? == delta.out
+        assert qread(root, qpatch(q, "alpha.patch"))? == prev
+        assert std.bytes.eq(read_image(root, qbackup(q, "alpha-2.patch", file), false)?.data, "added\n")
+        assert std.bytes.eq(read_image(root, q.series, false)?.data, "alpha.patch\nalpha-2.patch\nbeta.patch\n")
+        assert std.bytes.eq(read_image(root, join_path(q.pc, "applied-patches"), false)?.data, "alpha.patch\nalpha-2.patch\n")
+        assert qexists(root, qbackup(q, "alpha-2.patch", ".timestamp"))
+    }
+}
+
+test "diff -z and refresh -z replay successful hunks only on a forced patch" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let base = qd_temp(root)?
+        defer root.remove_tree_at_bytes(base)?
+        let q = qd_test_tree(root, base)?
+        let file = join_path(base, "draft")
+        let patch = qcat("--- a/", file, qcat("\n+++ b/", file, "\n@@ -1 +1 @@\n-missing\n+bad\n@@ -3 +3 @@\n-old\n+applied\n"))
+        qput(root, qpatch(q, "alpha.patch"), patch)?
+        qput(root, qbackup(q, "alpha.patch", file), "first\nmiddle\nold\n")?
+        qput(root, file, "edited\nmiddle\napplied\n")?
+        let args: Vec<Vec<u8>> = [b"-z", b"-pab", b"-U0", b"--no-index", b"--no-timestamps"]
+        let refused = try {
+            let _ = qd_test_call(root, q, false, args)?
+            false
+        } catch {
+            Problem { message, .. } => message == "Failed to patch temporary files",
+            _ => ?,
+        }
+        assert refused
+        qput(root, join_path(q.pc, "alpha.patch~refresh"), "")?
+        let delta = qd_test_call(root, q, false, args)?
+        assert delta.code == 0 && std.bytes.ends_with(delta.out, "\n@@ -1 +1 @@\n-first\n+edited\n")
+        assert qd_test_call(root, q, true, args)?.code == 0
+        assert qread(root, qpatch(q, "alpha-2.patch"))? == delta.out
+        assert std.bytes.eq(read_image(root, qbackup(q, "alpha-2.patch", file), false)?.data, "first\nmiddle\napplied\n")
+    }
+}
+
+test "relative diff replays zero-context insertions and deletions in both formats" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let base = qd_temp(root)?
+        defer root.remove_tree_at_bytes(base)?
+        let q = qd_test_tree(root, base)?
+        let file = join_path(base, "draft")
+        qput(root, qbackup(q, "alpha.patch", file), "start\nsame\nremove\nend\n")?
+        qput(root, file, "start\ninsert\nsame\nend\n")?
+        for format in [b"-U0", b"-C0"] {
+            assert qd_test_call(root, q, true, [bytes(format), b"-pab", b"--no-index", b"--no-timestamps"])?.code == 0
+            let result = qd_test_call(root, q, false, [b"-z", b"-pab", b"--no-timestamps"])?
+            assert result.code == 0 && result.out.is_empty()
+        }
+    }
+}
+
+test "a forced refresh -z still rejects damaged hunk headers and inconsistent context" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let base = qd_temp(root)?
+        defer root.remove_tree_at_bytes(base)?
+        let q = qd_test_tree(root, base)?
+        let file = join_path(base, "draft")
+        qput(root, qbackup(q, "alpha.patch", file), "left\nold\nright\n")?
+        qput(root, file, "left\nedited\nright\n")?
+        qput(root, join_path(q.pc, "alpha.patch~refresh"), "")?
+        let broken = qcat("--- a/", file, qcat("\n+++ b/", file, "\n@@ bad @@\n-left\n+bad\n@@ -2 +2 @@\n-old\n+new\n"))
+        let mismatch = qcat("*** a/", file, qcat("\n--- b/", file, "\n***************\n*** 1,3 ****\n  left\n! old\n  right\n--- 1,3 ----\n  wrong\n! new\n  right\n"))
+        for data in [broken, mismatch] {
+            qput(root, qpatch(q, "alpha.patch"), data)?
+            let refused = try {
+                let _ = qd_test_call(root, q, true, [b"-z", b"-pab", b"--no-timestamps"])?
+                false
+            } catch {
+                Problem { .. } => true,
+                _ => ?,
+            }
+            assert refused && !qexists(root, qpatch(q, "alpha-2.patch"))
+            assert read_image(root, q.series, false)?.data == q.raw
+        }
+    }
+}
+
+test "refresh strips only changed lines and retains headers and a raw backup" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let base = qd_temp(root)?
+        defer root.remove_tree_at_bytes(base)?
+        let q = qd_test_tree(root, base)?
+        let file = join_path(base, "raw")
+        let patch = qpatch(q, "alpha.patch")
+        qput(root, patch, "title\n\n")?
+        qput(root, qbackup(q, "alpha.patch", file), "keep  \nbase\n")?
+        qput(root, file, "keep  \nchanged \t\nlast ")?
+        let res = qd_test_call(root, q, true, [b"--no-timestamps", b"--no-index", b"-p0", b"--backup", b"-c", b"--strip-trailing-whitespace"])?
+        assert res.code == 0 && std.bytes.starts_with(res.err, "Removing trailing whitespace from lines 2,3 of ")
+        assert std.bytes.eq(read_image(root, file, false)?.data, "keep  \nchanged\nlast")
+        assert std.bytes.eq(read_image(root, qcat(patch, "~", ""), false)?.data, "title\n\n")
+        assert std.bytes.starts_with(qread(root, patch)?, "title\n\n*** ")
+        assert std.bytes.eq(read_image(root, q.series, false)?.data, "alpha.patch -p0\nbeta.patch\n")
+        q.raw = read_image(root, q.series, false)?.data
+        let clean = qd_test_call(root, q, false, [b"-z", b"--no-timestamps"])?
+        assert clean.code == 0 && clean.out.is_empty()
+    }
+}
+
+test "refresh rolls back edits, backup, series and marker if the timestamp cannot be installed" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let base = qd_temp(root)?
+        defer root.remove_tree_at_bytes(base)?
+        let q = qd_test_tree(root, base)?
+        let file = join_path(base, "target")
+        let patch = qpatch(q, "alpha.patch")
+        let backup = qcat(patch, "~", "")
+        let marker = join_path(q.pc, "alpha.patch~refresh")
+        qput(root, patch, "original\n")?
+        qput(root, backup, "saved\n")?
+        qput(root, marker, "")?
+        qput(root, qbackup(q, "alpha.patch", file), "old\n")?
+        qput(root, file, "changed \n")?
+        qmkdir(root, qbackup(q, "alpha.patch", ".timestamp"))?
+        let failed = try {
+            let _ = qd_test_call(root, q, true, [b"--no-timestamps", b"-p0", b"--backup", b"--strip-trailing-whitespace"])?
+            false
+        } catch {
+            std.os.Errno { code } => code == std.os.EINVAL,
+            _ => ?,
+        }
+        assert failed
+        assert std.bytes.eq(read_image(root, file, false)?.data, "changed \n")
+        assert std.bytes.eq(read_image(root, patch, false)?.data, "original\n")
+        assert std.bytes.eq(read_image(root, backup, false)?.data, "saved\n")
+        assert read_image(root, q.series, false)?.data == q.raw && qexists(root, marker)
+    }
+}
+
+test "diff preserves byte paths and uses a fixed UTC timestamp only for the null device" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let base = qd_temp(root)?
+        defer root.remove_tree_at_bytes(base)?
+        let q = qd_test_tree(root, base)?
+        let file = join_path(base, b"x\xff")
+        qput(root, file, "before\n")?
+        qput(root, qbackup(q, "alpha.patch", file), "")?
+        let date = qd_label(file, file, true)?
+        assert std.bytes.starts_with(date, file) && date[file.len()] == '\t' && date.len() == file.len() + 36
+        assert std.bytes.eq(qd_label("x", "/dev/null", true)?, "/dev/null\t1970-01-01 00:00:00.000000000 +0000")
+        let raw = qd_test_call(root, q, false, [b"-pab", b"--no-index", b"--no-timestamps"])?
+        assert raw.code == 0 && std.bytes.starts_with(raw.out, qcat("--- /dev/null\n+++ b/", file, "\n"))
+        qput(root, file, b"binary\x00data")?
+        let bad = qd_test_call(root, q, true, [b"-pab", b"--no-timestamps"])?
+        assert bad.code == 1 && std.bytes.starts_with(bad.err, "Diff failed on file '")
+        assert !qexists(root, qpatch(q, "alpha.patch"))
+    }
+}
+
+test "diff -p0 distinguishes deletion from truncation and sort overrides patch order" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let base = qd_temp(root)?
+        defer root.remove_tree_at_bytes(base)?
+        let q = qd_test_tree(root, base)?
+        let removed = join_path(base, "last")
+        let empty = join_path(base, "first")
+        qput(root, qbackup(q, "alpha.patch", removed), "removed\n")?
+        assert qd_test_call(root, q, true, [b"-pab", b"--no-timestamps"])?.code == 0
+        qput(root, qbackup(q, "alpha.patch", empty), "emptied\n")?
+        qput(root, empty, "")?
+        let normal = qd_test_call(root, q, false, [b"-p0", b"--no-index", b"--no-timestamps"])?
+        assert std.bytes.starts_with(normal.out, qcat("--- ", removed, "\n+++ /dev/null\n"))
+        let sorted = qd_test_call(root, q, false, [b"-p0", b"--no-index", b"--no-timestamps", b"--sort"])?
+        assert std.bytes.starts_with(sorted.out, qcat("--- ", empty, qcat(".orig\n+++ ", empty, "\n")))
+        assert std.bytes.ends_with(sorted.out, "-removed\n")
+    }
+}
+
+test "refresh preserves a safe patch link, backs up its contents and rejects escaping forks" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let base = qd_temp(root)?
+        defer root.remove_tree_at_bytes(base)?
+        let q = qd_test_tree(root, base)?
+        let file = join_path(base, "target")
+        let real = join_path(base, "source")
+        let patch = qpatch(q, "alpha.patch")
+        qput(root, qbackup(q, "alpha.patch", file), "old\n")?
+        qput(root, file, "new\n")?
+        qput(root, real, "# preserved\n")?
+        save(root, patch, Image { exists: true, mode: 0o120000, data: b"../source" }, true, 65536, 0)?
+        let out = qd_test_call(root, q, true, [b"--backup", b"-pab", b"--no-timestamps"])?
+        assert out.code == 0 && std.bytes.eq(read_image(root, patch, false)?.data, "../source")
+        assert std.bytes.ends_with(read_image(root, real, false)?.data, "-old\n+new\n")
+        assert std.bytes.eq(read_image(root, qcat(patch, "~", ""), false)?.data, "# preserved\n")
+        qput(root, file, "another\n")?
+        let refused = try {
+            let _ = qd_test_call(root, q, true, [b"-z../source", b"-pab", b"--no-timestamps"])?
+            false
+        } catch {
+            Problem { .. } => true,
+            _ => ?,
+        }
+        assert refused && std.bytes.ends_with(read_image(root, real, false)?.data, "-old\n+new\n")
+        assert read_image(root, q.series, false)?.data == q.raw
+    }
+}

@@ -1,0 +1,806 @@
+namespace bquilt
+
+priv struct MailOptions {
+    send: bool = false,
+    mbox: Vec<u8> = [],
+    message: Vec<u8> = [],
+    message_file: Vec<u8> = [],
+    signature: Vec<u8> = [],
+    reply: Vec<u8> = [],
+    prefix: Vec<u8> = b"patch",
+    subject: Vec<u8> = [],
+    sender: Vec<u8> = [],
+    from: Vec<u8> = [],
+    to: Vec<u8> = [],
+    cc: Vec<u8> = [],
+    bcc: Vec<u8> = [],
+    charset: Vec<u8> = [],
+    range: Vec<Vec<u8>> = [],
+}
+
+priv fn mail_append(mut dst: Vec<u8>, sep: [u8], value: [u8]) {
+    if !dst.is_empty() { dst.push_bytes(sep) }
+    dst.push_bytes(value)
+}
+
+priv fn mail_safe_value(value: [u8]) -> bool {
+    for c in value {
+        if (c < 32 && c != '\t') || c == 127 { return false }
+    }
+    true
+}
+
+priv fn mail_options(args: [Vec<u8>]) -> MailOptions fails { Problem } {
+    let opt = MailOptions {}
+    let pos: u64 = 0
+    let flags = true
+    let intro = false
+    while pos < args.len() {
+        let arg = args[pos].view_of()
+        pos += 1
+        if !flags || !arg.starts_with("-") || arg.len() == 1 {
+            opt.range.push(bytes(arg))
+            continue
+        }
+        if std.bytes.eq(arg, "--") { flags = false; continue }
+        if std.bytes.eq(arg, "--send") { opt.send = true; continue }
+        let long = arg.starts_with("--")
+        let end = if long { arg.find_byte(2, arg.len(), '=') } else { 2u64 }
+        let key = arg[..end]
+        let value = if end < arg.len() {
+            if long { bytes(arg[end + 1..]) } else { bytes(arg[end..]) }
+        } else {
+            if pos == args.len() { fail Problem { message: "Missing mail option argument", path: bytes(key) } }
+            pos += 1
+            args[pos - 1].clone()
+        }
+        if std.bytes.eq(key, "-m") || std.bytes.eq(key, "-M") {
+            if intro { fail Problem { message: "Introduction message already specified" } }
+            intro = true
+            if key[1] == 'M' { opt.message_file = move value } else { opt.message = move value }
+        } else if std.bytes.eq(key, "--mbox") {
+            if value.is_empty() { fail Problem { message: "Missing mailbox filename" } }
+            opt.mbox = move value
+        }
+        else if std.bytes.eq(key, "--reply-to") { opt.reply = move value }
+        else if std.bytes.eq(key, "--signature") { opt.signature = move value }
+        else if !mail_safe_value(value) { fail Problem { message: "Invalid mail header", path: bytes(key) } }
+        else if std.bytes.eq(key, "--subject") { opt.subject = move value }
+        else if std.bytes.eq(key, "--prefix") { opt.prefix = move value }
+        else if std.bytes.eq(key, "--charset") { opt.charset = move value }
+        else if std.bytes.eq(key, "--sender") { opt.sender = move value }
+        else if std.bytes.eq(key, "--from") { opt.from = move value }
+        else if std.bytes.eq(key, "--to") { mail_append(mut opt.to, ",", value) }
+        else if std.bytes.eq(key, "--cc") { mail_append(mut opt.cc, ",", value) }
+        else if std.bytes.eq(key, "--bcc") { mail_append(mut opt.bcc, ",", value) }
+        else { fail Problem { message: "Unknown mail option", path: bytes(key) } }
+    }
+    if opt.range.len() > 2 || opt.send != opt.mbox.is_empty() {
+        fail Problem { message: "Usage: bquilt mail (--mbox FILE | --send) [options] [first [last]]" }
+    }
+    opt
+}
+
+priv fn mail_index(q: Q, name: [u8], last: bool) -> u64 fails { Problem } {
+    if std.bytes.eq(name, "-") {
+        if q.names.is_empty() { fail Problem { message: "No patches in series" } }
+        return if last { q.names.len() - 1 } else { 0 }
+    }
+    let i = qindex(q.names, qfind(q, name, false)?)
+    if i == q.names.len() { fail Problem { message: "Patch not in series", path: bytes(name) } }
+    i
+}
+
+priv fn mail_line(src: [u8], mut at: u64) -> [u8] from { src } {
+    let start = at
+    let end = std.bytes.next_line(src, mut at)
+    src[start..end]
+}
+
+priv fn mail_flat(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < src.len() {
+        let word = next_word(src, mut at)
+        if word.len() > 0 { mail_append(mut out, " ", word) }
+    }
+    out
+}
+
+priv fn mail_is(name: [u8], expected: str) -> bool {
+    std.bytes.eq_ignore_ascii_case(name, 0, name.len(), expected)
+}
+
+priv struct MailField {
+    name: Vec<u8>,
+    value: Vec<u8>,
+}
+
+priv fn mail_field(name: [u8], value: [u8]) -> MailField {
+    MailField { name: bytes(name), value: bytes(value) }
+}
+
+priv fn mail_value(fields: [MailField], name: str) -> Vec<u8> {
+    for field in fields {
+        if mail_is(field.name, name) { return field.value.clone() }
+    }
+    []
+}
+
+// Patch trailers can occur after blank lines; message headers cannot.
+priv fn mail_fields(src: [u8], mut at: u64, trailers: bool) -> Vec<MailField> fails { Problem } {
+    let fields: Vec<MailField> = []
+    while at < src.len() {
+        let first = at == 0
+        let line = mail_line(src, mut at)
+        if !trailers && line.len() == 0 { break }
+        if first && line.starts_with("From ") { continue }
+        let colon = line.find_byte(0, line.len(), ':')
+        if colon == 0 || colon == line.len() || space(line[0]) { continue }
+        if trailers {
+            let key = line[..colon]
+            if !mail_is(key, "Subject") && !mail_is(key, "To") && !mail_cc(key) { continue }
+        } else {
+            for c in line[..colon] {
+                if c < 33 || c > 126 { fail Problem { message: "Invalid mail header name" } }
+            }
+        }
+        let field = mail_field(line[..colon], std.bytes.trim_ascii_start(line[colon + 1..]))
+        while at < src.len() && (src[at] == ' ' || src[at] == '\t') {
+            let more = mail_line(src, mut at)
+            if !mail_safe_value(more) { fail Problem { message: "Invalid mail header" } }
+            field.value.push('\n')
+            field.value.push_bytes(more)
+        }
+        if !mail_safe_value(line) { fail Problem { message: "Invalid mail header" } }
+        fields.push(move field)
+    }
+    fields
+}
+
+priv fn mail_header(mut dst: Vec<u8>, name: [u8], value: [u8]) {
+    dst.push_bytes(name)
+    dst.push_bytes(": ")
+    dst.push_bytes(value)
+    dst.push('\n')
+}
+
+priv fn mail_skip_prefix(src: [u8], reply: bool) -> Vec<u8> {
+    let pos: u64 = 0
+    loop {
+        while pos < src.len() && (src[pos] == ' ' || src[pos] == '\t') { pos += 1 }
+        if pos + 3 <= src.len() && mail_is(src[pos..pos + 3], "re:") { pos += 3; continue }
+        if reply || pos == src.len() { break }
+        if src[pos] == '[' {
+            let end = src.find_byte(pos, src.len(), ']')
+            if end == src.len() { break }
+            pos = end + 1
+        } else if pos + 4 <= src.len() && mail_is(src[pos..pos + 4], "fwd:") {
+            pos += 4
+        } else if pos + 3 <= src.len() && (mail_is(src[pos..pos + 3], "fw:") ||
+            mail_is(src[pos..pos + 3], "aw:") || mail_is(src[pos..pos + 3], "tr:")) {
+            pos += 3
+        } else { break }
+    }
+    bytes(src[pos..])
+}
+
+priv fn mail_marker(line: [u8], mark: [u8]) -> bool {
+    let n = mark.len()
+    line.starts_with(mark) && line.len() > n + 1 && (line[n] == ' ' || line[n] == '\t') && !space(line[n + 1])
+}
+
+priv fn mail_head_end(src: [u8]) -> u64 {
+    let pos: u64 = 0
+    while pos < src.len() {
+        let start = pos
+        let line = mail_line(src, mut pos)
+        if line.starts_with("diff -") || mail_marker(line, "Index:") { return start }
+        if pos == src.len() { break }
+        let next = src[pos..]
+        if (mail_marker(line, "---") && mail_marker(next, "+++")) ||
+            (mail_marker(line, "***") && mail_marker(next, "---")) { return start }
+    }
+    src.len()
+}
+
+priv struct MailPatch {
+    name: Vec<u8> = [],
+    subject: Vec<u8> = [],
+    body: Vec<u8> = [],
+    to: Vec<Vec<u8>> = [],
+    cc: Vec<Vec<u8>> = [],
+}
+
+priv fn mail_cc(key: [u8]) -> bool {
+    mail_is(key, "Cc") || mail_is(key, "Signed-off-by") || mail_is(key, "Acked-by") ||
+    mail_is(key, "Suggested-by") || mail_is(key, "Reviewed-by") || mail_is(key, "Requested-by") ||
+    mail_is(key, "Reported-by") || mail_is(key, "Tested-by")
+}
+
+priv fn mail_extract(name: [u8], src: [u8]) -> MailPatch fails { Problem } {
+    let patch = MailPatch { name: bytes(name) }
+    let head = src[..mail_head_end(src)]
+    let at: u64 = 0
+    let fields = mail_fields(head, mut at, true)?
+    for field in fields {
+        let key = field.name.view_of()
+        if mail_is(key, "Subject") && patch.subject.is_empty() { patch.subject = field.value.clone() }
+        if !field.value.contains('@') { continue }
+        if mail_is(key, "To") {
+            patch.to.push(mail_flat(field.value))
+        } else if mail_cc(key) {
+            patch.cc.push(mail_flat(field.value))
+        }
+    }
+    let body = head.len()
+    let paragraph = head.len()
+    let desc = head.len()
+    let after_desc = head.len()
+    let end_desc = head.len()
+    at = 0
+    while at < head.len() {
+        let start = at
+        let line = mail_line(head, mut at)
+        if paragraph == head.len() && std.bytes.trim_ascii(line).len() == 0 {
+            paragraph = start
+            body = at
+        }
+        if line.starts_with("DESC") && desc == head.len() {
+            desc = start
+            after_desc = at
+        }
+        if line.starts_with("EDESC") && desc != head.len() {
+            end_desc = start
+            break
+        }
+    }
+    if patch.subject.is_empty() && end_desc > after_desc {
+        patch.subject = mail_flat(head[after_desc..end_desc])
+        if !patch.subject.is_empty() {
+            patch.body = bytes(src[..desc])
+            body = at
+        }
+    }
+    if patch.subject.is_empty() {
+        let para = std.bytes.trim_ascii_end(head[..paragraph])
+        if para.len() < 150 { patch.subject = mail_flat(para) }
+    }
+    if patch.subject.contains(0) { fail Problem { message: "Invalid mail subject", path: bytes(name) } }
+    patch.subject = mail_skip_prefix(patch.subject, false)
+    patch.body.push_bytes(src[body..])
+    if !patch.body.is_empty() && !patch.body.view_of().ends_with("\n") { patch.body.push('\n') }
+    patch.body.push('\n')
+    patch
+}
+
+priv fn mail_duplicates(q: Q, patches: [MailPatch]) -> Vec<u8> {
+    let order: Vec<u64> = []
+    let subjects: Vec<Vec<u8>> = []
+    for i in 0..patches.len() {
+        order.push(i)
+        subjects.push(mail_flat(patches[i].subject))
+    }
+    order.sort_by { i, j =>
+        let cmp = std.bytes.cmp(subjects[i], subjects[j])
+        if cmp == .Equal { std.bytes.cmp(patches[i].name, patches[j].name) } else { cmp }
+    }
+    let names: Vec<u8> = []
+    for n in 0..order.len() {
+        let i = order[n]
+        if (n > 0 && subjects[order[n - 1]] == subjects[i]) ||
+            (n + 1 < order.len() && subjects[order[n + 1]] == subjects[i]) {
+            mail_append(mut names, ", ", qdisplay(q, patches[i].name))
+        }
+    }
+    names
+}
+
+priv fn mail_valid_address(addr: [u8]) -> bool {
+    let at = addr.find_byte(0, addr.len(), '@')
+    if at == 0 || at + 1 >= addr.len() || addr[0] == '-' || addr[0] == '/' || addr[0] == '|' { return false }
+    let special: [u8] = "()<>[]:;@\\,\""
+    let literal = addr[at + 1] == '[' && addr[addr.len() - 1] == ']'
+    for i in 0..addr.len() {
+        if i == at || (literal && (i == at + 1 || i == addr.len() - 1)) { continue }
+        let c = addr[i]
+        if c < 33 || c > 126 || special.find_byte(0, special.len(), c) < special.len() { return false }
+        if i > at && c == '.' && (i == at + 1 || i + 1 == addr.len() || addr[i - 1] == '.') { return false }
+    }
+    !literal || addr.len() > at + 3
+}
+
+priv fn mail_display(name: [u8], charset: [u8]) -> Option<Vec<u8>> {
+    let quoted = name.len() >= 2 && name[0] == '"' && name[name.len() - 1] == '"'
+    let raw = if quoted { name[1..name.len() - 1] } else { name }
+    let special: [u8] = "()<>[]:;@\\,\"."
+    let quote = false
+    let encode = false
+    let depth: u64 = 0
+    for c in raw {
+        if !quoted && c == '(' { depth += 1 }
+        if !quoted && c == ')' {
+            if depth == 0 { return .None }
+            depth -= 1
+        }
+        if c > 126 || (c < 32 && c != '\t') { encode = true }
+        if special.find_byte(0, special.len(), c) < special.len() { quote = true }
+    }
+    if depth != 0 { return .None }
+    if encode {
+        let out = qcat("=?", charset, "?q?")
+        for c in raw {
+            if c >= 33 && c <= 126 && c != '?' && c != '_' && c != '=' { out.push(c) }
+            else { out.push('='); out.push_hex(c.to_u64(), 2, .Upper) }
+        }
+        out.push_bytes("?=")
+        return .Some(move out)
+    }
+    if quote && !quoted { return .Some(qcat("\"", raw, "\"")) }
+    .Some(bytes(name))
+}
+
+priv struct MailAddress {
+    address: Vec<u8> = [],
+    label: Vec<u8> = [],
+    error: Vec<u8> = [],
+}
+
+priv fn mail_address(raw: [u8], charset: [u8]) -> MailAddress {
+    let src = std.bytes.trim_ascii(raw)
+    let angle = src.find_byte(0, src.len(), '<')
+    let paren = src.find_byte(0, src.len(), '(')
+    let bracketed = angle < src.len() && src.ends_with(">")
+    let comment = !bracketed && paren < src.len() && src.ends_with(")")
+    let addr = if bracketed { src[angle + 1..src.len() - 1] }
+        else if comment { std.bytes.trim_ascii_end(src[..paren]) } else { src }
+    if !mail_valid_address(addr) {
+        return MailAddress { error: qcat("Delivery address `", addr, "' is invalid") }
+    }
+    let name = if bracketed { std.bytes.trim_ascii_end(src[..angle]) }
+        else if comment { src[paren + 1..src.len() - 1] } else { src[..0] }
+    let .Some(display) = mail_display(name, charset) else {
+        return MailAddress { error: qcat("Display name `", name, "' contains unpaired parentheses") }
+    }
+    let label = if bracketed { qcat(display, " <", qcat(addr, ">", "")) }
+        else if comment { qcat(addr, " (", qcat(display, ")", "")) } else { bytes(addr) }
+    MailAddress { address: bytes(addr), label: move label }
+}
+
+priv fn mail_add_recipients(mut labels: Vec<u8>, mut recipients: Vec<Vec<u8>>, src: [u8],
+                           charset: [u8], patch: [u8], login: [u8])
+    needs { std.sys.Stdio } fails { Problem, std.sys.IoError }
+{
+    let implicit = patch.len() > 0
+    let pos: u64 = 0
+    while pos < src.len() {
+        let start = pos
+        let quoted = false
+        let address = false
+        while pos < src.len() {
+            let c = src[pos]
+            if c == '@' { address = true }
+            // A trailer may use an unquoted "last, first <address>".
+            if c == ',' && !quoted && (!implicit || address) { break }
+            if c == '"' { quoted = !quoted }
+            if c == '\\' && quoted && pos + 1 < src.len() { pos += 1 }
+            pos += 1
+        }
+        let raw = std.bytes.trim_ascii(src[start..pos])
+        pos += 1
+        if raw.len() == 0 { continue }
+        let entry = mail_address(raw, charset)
+        if !entry.error.is_empty() {
+            if !implicit { fail Problem { message: "Invalid mail recipient", path: bytes(raw) } }
+            qerr(qcat(patch, ": ", qcat(entry.error, "; skipping\n", "")))?
+            continue
+        }
+        let at = entry.address.view_of().find_byte(0, entry.address.len(), '@')
+        if implicit && std.bytes.eq(entry.address[..at], login) { continue }
+        if recipients.contains(entry.address) { continue }
+        recipients.push(move entry.address)
+        mail_append(mut labels, ",\n ", entry.label)
+    }
+}
+
+priv fn mail_references(fields: [MailField]) -> Vec<u8> {
+    let refs = mail_value(fields, "References")
+    if refs.is_empty() {
+        let parent = mail_value(fields, "In-Reply-To")
+        if std.bytes.count_byte(parent, '@') <= 1 { refs = move parent }
+    }
+    let id = mail_value(fields, "Message-ID")
+    if !id.is_empty() { mail_append(mut refs, "\n ", id) }
+    refs
+}
+
+priv fn mail_prefix(template: [u8], n: u64, total: u64) -> Vec<u8> {
+    let index = bytes("$n")
+    let count = bytes("$total")
+    let out: Vec<u8> = []
+    let pos: u64 = 0
+    while pos < template.len() {
+        if template[pos..].starts_with("@num@") {
+            for i in index.len()..count.len() { out.push('0') }
+            out.push_bytes(index)
+            pos += 5
+        } else if template[pos..].starts_with("@total@") {
+            out.push_bytes(count)
+            pos += 7
+        } else {
+            out.push(template[pos])
+            pos += 1
+        }
+    }
+    if !out.is_empty() { out.push(' ') }
+    out
+}
+
+priv struct MailStamp {
+    seconds: u64,
+    date: Vec<u8>,
+    when: Vec<u8>,
+    id: Vec<u8>,
+}
+
+priv fn mail_stamp(sender: [u8], date: [u8]) -> MailStamp
+    needs { std.os.Libc, std.sys.Process, std.sys.Random } fails { std.sys.IoError, std.os.Errno, Problem }
+{
+    let cmd: Vec<Vec<u8>> = [b"env", b"LC_ALL=C", b"date",
+        b"+%s%n%a, %d %b %Y %H:%M:%S %z%n%a %b %e %H:%M:%S %Y%n%Y%m%d%H%M%S"]
+    if date.len() != 0 { cmd.push(qcat("--date=", date, "")) }
+    let result = qexec(cmd, "")?
+    let at: u64 = 0
+    let parts: Vec<Vec<u8>> = []
+    while at < result.out.len() { parts.push(bytes(mail_line(result.out, mut at))) }
+    if result.code != 0 || parts.len() != 4 { fail Problem { message: "Cannot determine mail date", path: bytes(date) } }
+    let .Some(seconds) = number(parts[0]) else { fail Problem { message: "Invalid mail timestamp" } }
+    let domain = sender.find_byte(0, sender.len(), '@')
+    let id = qcat("<", parts[3], ".")
+    let random = std.sys.Random.bytes(9)?
+    for b in random { id.push('0' + b % 10) }
+    id.push_bytes(sender[domain..])
+    id.push('>')
+    MailStamp { seconds, date: parts[1].clone(), when: parts[2].clone(), id: move id }
+}
+
+priv fn mail_template(opt: MailOptions, stamp: MailStamp, reply: [MailField], signature: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    mail_header(mut out, "Message-ID", stamp.id)
+    mail_header(mut out, "User-Agent", "quilt/0.69")
+    mail_header(mut out, "Date", stamp.date)
+    mail_header(mut out, "From", opt.from)
+    mail_header(mut out, "To", opt.to)
+    mail_header(mut out, "Cc", opt.cc)
+    mail_header(mut out, "Bcc", opt.bcc)
+    let id = mail_value(reply, "Message-ID")
+    let references = mail_references(reply)
+    if !id.is_empty() { mail_header(mut out, "In-Reply-To", id) }
+    if !references.is_empty() { mail_header(mut out, "References", references) }
+    mail_header(mut out, "Subject-Prefix", qcat("[", opt.prefix, " @num@/@total@]"))
+    if opt.subject.is_empty() && !opt.reply.is_empty() {
+        mail_header(mut out, "Subject", qcat("Re: ", mail_skip_prefix(mail_value(reply, "Subject"), true), ""))
+    } else {
+        mail_header(mut out, "Subject", opt.subject)
+    }
+    out.push('\n')
+    if !opt.message.is_empty() { out.push_bytes(opt.message); out.push_bytes("\n\n") }
+    if signature.len() != 0 { out.push_bytes("-- \n"); out.push_bytes(signature); out.push('\n') }
+    out
+}
+
+priv struct MailMessage {
+    recipients: Vec<Vec<u8>> = [],
+    data: Vec<u8> = [],
+}
+
+priv fn mail_render(opt: MailOptions, header: [MailField], patch: MailPatch, stamp: MailStamp,
+                    n: u64, total: u64, login: [u8]) -> MailMessage
+    needs { std.sys.Stdio } fails { Problem, std.sys.IoError }
+{
+    let out = MailMessage {}
+    let prefix = mail_prefix(mail_flat(mail_value(header, "Subject-Prefix")), n, total)
+    let added_to = false
+    let added_cc = false
+    let subject = false
+    if n > 0 { mail_header(mut out.data, "Message-ID", stamp.id) }
+    for field in header {
+        let key = field.name.view_of()
+        if mail_is(key, "Subject-Prefix") { continue }
+        if n > 0 && (mail_is(key, "Message-ID") || mail_is(key, "References") ||
+            mail_is(key, "In-Reply-To") || mail_is(key, "MIME-Version") || mail_is(key, "Content-Type")) { continue }
+        if mail_is(key, "Subject") {
+            if subject { continue }
+            subject = true
+            let text = if n == 0 { field.value.view_of() } else { patch.subject.view_of() }
+            mail_header(mut out.data, key, qcat(prefix, text, ""))
+        } else if mail_is(key, "Date") && n > 0 {
+            mail_header(mut out.data, key, stamp.date)
+        } else if mail_is(key, "To") || mail_is(key, "Cc") || mail_is(key, "Bcc") {
+            let labels: Vec<u8> = []
+            mail_add_recipients(mut labels, mut out.recipients, field.value, opt.charset, "", login)?
+            if mail_is(key, "To") && !added_to {
+                added_to = true
+                for src in patch.to { mail_add_recipients(mut labels, mut out.recipients, src, opt.charset, patch.name, login)? }
+            }
+            if mail_is(key, "Cc") && !added_cc {
+                added_cc = true
+                for src in patch.cc { mail_add_recipients(mut labels, mut out.recipients, src, opt.charset, patch.name, login)? }
+            }
+            if !labels.is_empty() && !(opt.send && mail_is(key, "Bcc")) { mail_header(mut out.data, key, labels) }
+        } else if !field.value.is_empty() && !(opt.send && mail_is(key, "Resent-Bcc")) {
+            mail_header(mut out.data, key, field.value)
+        }
+    }
+    if n > 0 {
+        let refs = mail_references(header)
+        if !refs.is_empty() { mail_header(mut out.data, "References", refs) }
+        mail_header(mut out.data, "MIME-Version", "1.0")
+        mail_header(mut out.data, "Content-Type", qcat("text/plain; charset=", opt.charset, ""))
+    }
+    out.data.push('\n')
+    out.data.push_bytes(patch.body)
+    out
+}
+
+priv fn mail_mbox(mut box: Vec<u8>, sender: [u8], when: [u8], message: [u8]) {
+    box.push_bytes("From ")
+    box.push_bytes(sender)
+    box.push(' ')
+    box.push_bytes(when)
+    box.push('\n')
+    let pos: u64 = 0
+    while pos < message.len() {
+        let end = line_end(message, pos)
+        if message[pos..end].starts_with("From ") { box.push('>') }
+        box.push_bytes(message[pos..end])
+        pos = end
+    }
+    if !message.ends_with("\n") { box.push('\n') }
+    box.push('\n')
+}
+
+priv fn mail_words(mut argv: Vec<Vec<u8>>, line: [u8]) {
+    let pos: u64 = 0
+    while pos < line.len() {
+        let arg = next_word(line, mut pos)
+        if arg.len() != 0 { argv.push(bytes(arg)) }
+    }
+}
+
+priv fn mail_transport(sender: [u8]) -> Vec<Vec<u8>> needs { std.sys.Env } {
+    let argv: Vec<Vec<u8>> = []
+    mail_words(mut argv, qenv("QUILT_SENDMAIL"))
+    if argv.is_empty() { argv.push(b"sendmail") }
+    let args = qenv("QUILT_SENDMAIL_ARGS")
+    if args.is_empty() && std.sys.Env.var_bytes("QUILT_SENDMAIL_ARGS").is_none() {
+        argv.push(b"-f")
+        argv.push(bytes(sender))
+    } else {
+        mail_words(mut argv, args)
+    }
+    argv
+}
+
+priv fn mail_send(command: [Vec<u8>], mail: MailMessage) -> u8
+    needs { std.os.Libc, std.sys.Stdio, std.sys.Process } fails { Problem, std.sys.IoError }
+{
+    if mail.recipients.is_empty() { fail Problem { message: "No mail recipients" } }
+    let argv: Vec<Vec<u8>> = []
+    for arg in command { argv.push(arg.clone()) }
+    for addr in mail.recipients { argv.push(addr.clone()) }
+    let line: Vec<u8> = []
+    for arg in argv { mail_append(mut line, " ", arg) }
+    line.push('\n')
+    qout(line)?
+    let result = qexec(argv, mail.data)?
+    if !result.out.is_empty() { qout(result.out)? }
+    if !result.err.is_empty() { qerr(result.err)? }
+    result.code
+}
+
+priv fn mail_read(root: std.os.DirFd, q: Q, name: [u8]) -> Image
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
+    let file = if name.starts_with("/") {
+        let top = std.os.DirFd.open_dir_bytes("/")?
+        defer std.os.DirFd.close_quiet(move top)
+        load(top, name[1..], false)?
+    } else {
+        load(root, qpath(q, name)?, false)?
+    }
+    if file.exists && (file.mode & 0o170000) != 0o100000 {
+        fail Problem { message: "Not a regular file", path: bytes(name) }
+    }
+    file
+}
+
+priv fn mail_chomp(src: [u8]) -> Vec<u8> {
+    let end = src.len()
+    while end > 0 && src[end - 1] == '\n' { end -= 1 }
+    bytes(src[..end])
+}
+
+priv fn mail_file(root: std.os.DirFd, q: Q, path: [u8]) -> Vec<u8>
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
+    let file = mail_read(root, q, path)?
+    if !file.exists { fail Problem { message: "File does not exist", path: bytes(path) } }
+    mail_chomp(file.data)
+}
+
+priv fn mail_signature(root: std.os.DirFd, q: Q, path: [u8]) -> Vec<u8>
+    needs { std.os.Libc, Posix, std.sys.Env } fails { Problem, std.os.Errno }
+{
+    if std.bytes.eq(path, "-") { return [] }
+    if path.len() != 0 { return mail_file(root, q, path)? }
+    let home = qenv("HOME")
+    if home.is_empty() { return [] }
+    let file = mail_read(root, q, join_path(home, ".signature")) ?? { return [] }
+    mail_chomp(file.data)
+}
+
+priv fn mail_defaults(root: std.os.DirFd, q: Q, mut opt: MailOptions) -> Vec<u8>
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Process } fails { Problem, std.sys.IoError }
+{
+    if opt.charset.is_empty() {
+        let locale = qenv("LC_ALL")
+        if locale.is_empty() { locale = qenv("LANG") }
+        opt.charset = if locale.view_of().ends_with(".UTF-8") { b"UTF-8" } else { b"ISO-8859-15" }
+    }
+    for c in opt.charset {
+        if c <= 32 || c >= 127 || c == '?' || c == ';' {
+            fail Problem { message: "Invalid mail charset", path: opt.charset.clone() }
+        }
+    }
+    let login = qenv("LOGNAME")
+    if login.is_empty() { login = mail_chomp(qexec([b"whoami"], "")?.out) }
+    if opt.sender.is_empty() {
+        let domain = mail_file(root, q, "/etc/mailname") ?? []
+        if !domain.contains('.') { domain = bytes(std.sys.Env.hostname()?) }
+        if !domain.contains('.') || login.is_empty() {
+            fail Problem { message: "Could not determine the envelope sender address. Please use --sender." }
+        }
+        opt.sender = qcat(login, "@", domain)
+    }
+    if !mail_valid_address(opt.sender) {
+        fail Problem { message: "Invalid envelope sender", path: opt.sender.clone() }
+    }
+    if opt.from.is_empty() { opt.from = opt.sender.clone() }
+    login
+}
+
+priv fn mail_edit(root: std.os.DirFd, mut template: Vec<u8>) -> Vec<u8>
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Process, std.sys.Random }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let path = bytes(".bquilt-mail-")
+    for c in std.sys.Random.bytes(12)? { path.push_hex(c.to_u64(), 2, .Lower) }
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC
+    let fd = root.open_at_bytes(path, flags, 0o600)?
+    errdefer discard_temp(root, path)
+    std.os.write_all(fd, template) catch { e => { std.os.close_quiet(move fd); fail e } }
+    std.os.close(move fd)?
+    let argv: Vec<Vec<u8>> = []
+    mail_words(mut argv, qenv("EDITOR"))
+    if argv.is_empty() { argv.push(b"vi") }
+    argv.push(path.clone())
+    if qspawn(argv)? != 0 { fail Problem { message: "Mail editor failed" } }
+    let edited = read_image(root, path, false)?
+    if (edited.mode & 0o170000) != 0o100000 { fail Problem { message: "Invalid edited introduction" } }
+    template = move edited.data
+    path
+}
+
+priv fn mail_store(root: std.os.DirFd, path: [u8], move data: Vec<u8>)
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
+    let dir = parent_dir(root, path, false)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let name = path[leaf_start(path)..]
+    let mode = 0o600u32
+    let old = try dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)
+    if old is .Ok(st) {
+        mode = std.sys.stat_mode(st).to_u32()
+        if (mode & 0o170000) != 0o100000 {
+            fail Problem { message: "Not a regular file", path: bytes(path) }
+        }
+    } else if old is .Err(err) && err.code != std.os.ENOENT { fail err }
+    replace_file(dir, name, Image { exists: true, mode, data: move data }, 65536, 0)?
+}
+
+priv fn q_mail(root: std.os.DirFd, q: Q, cmd: [u8], args: [Vec<u8>]) -> u8
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let opt = mail_options(args)?
+    let first = if opt.range.is_empty() { 0u64 } else { mail_index(q, opt.range[0], false)? }
+    let end = if opt.range.is_empty() { q.names.len() } else if opt.range.len() == 1 { first + 1 }
+        else { mail_index(q, opt.range[1], true)? + 1 }
+    if end <= first && !opt.range.is_empty() {
+        let text = qcat("Patch ", qdisplay(q, q.names[first]), " not applied before patch ")
+        qerr(qcat(text, qdisplay(q, q.names[end - 1]), "\n"))?
+        return 1
+    }
+    let login = mail_defaults(root, q, mut opt)?
+    let patches: Vec<MailPatch> = []
+    for i in first..end {
+        let name = q.names[i].view_of()
+        let path = qpatch(q, name)
+        if !safe_path(path) { fail Problem { message: "Unsafe patch path", path: move path } }
+        let data = qread_patch(root, q, path)?
+        if data.is_empty() && !qexists(root, path) {
+            qerr(qcat("Patch ", qdisplay(q, name), " does not exist\n"))?
+            return 1
+        }
+        let patch = mail_extract(name, data)?
+        if mail_flat(patch.subject).is_empty() {
+            qerr(qcat("Unable to extract a subject header from ", qdisplay(q, name), "\n"))?
+            return 1
+        }
+        patches.push(move patch)
+    }
+    let duplicates = mail_duplicates(q, patches)
+    if !duplicates.is_empty() {
+        qout(qcat("Patches ", duplicates, " have duplicate subject headers.\n"))?
+        return 1
+    }
+    let reply: Vec<MailField> = []
+    if !opt.reply.is_empty() {
+        let parent = mail_read(root, q, opt.reply)?
+        if !parent.exists {
+            qout(qcat("File ", opt.reply, " does not exist\n"))?
+            return 1
+        }
+        let at: u64 = 0
+        reply = mail_fields(parent.data, mut at, false)?
+    }
+    if !opt.message_file.is_empty() { opt.message = mail_file(root, q, opt.message_file)? }
+    let signature = mail_signature(root, q, opt.signature)?
+    let stamp = mail_stamp(opt.sender, "")?
+    let template = mail_template(opt, stamp, reply, signature)
+    let edited: Vec<u8> = []
+    if opt.message.is_empty() { edited = mail_edit(root, mut template)? }
+    errdefer { if !edited.is_empty() { qerr(qcat("Introduction saved as ", edited, "\n")) ?? {} } }
+    let at: u64 = 0
+    let fields = mail_fields(template, mut at, false)?
+    if mail_flat(mail_value(fields, "Subject")).is_empty() {
+        if edited.is_empty() { qout("Introduction has no subject header\n")? }
+        else { qerr(qcat("Introduction has no subject header (saved as ", edited, ")\n"))? }
+        return 1
+    }
+    if mail_value(fields, "Message-ID").is_empty() { fields.push(mail_field("Message-ID", stamp.id)) }
+    let date = mail_value(fields, "Date")
+    if date.is_empty() { fields.push(mail_field("Date", stamp.date)) }
+    else if date != stamp.date { stamp = mail_stamp(opt.sender, date)? }
+    // Keep patch recipients even when the editor deleted the empty fields.
+    fields.push(mail_field("To", ""))
+    fields.push(mail_field("Cc", ""))
+    let total = patches.len()
+    let cover = MailPatch { body: bytes(template[at..]) }
+    let box: Vec<u8> = []
+    let transport = if opt.send { mail_transport(opt.sender) } else { [] }
+    for n in 0..=total {
+        let message = if n == 0 { mail_render(opt, fields, cover, stamp, 0, total, login)? }
+            else {
+                if stamp.seconds > std.u64.MAX - n { fail Problem { message: "Invalid mail timestamp" } }
+                let next = mail_stamp(opt.sender, "@${stamp.seconds + n}")?
+                mail_render(opt, fields, patches[n - 1], next, n, total, login)?
+            }
+        if opt.send {
+            if mail_send(transport, message)? != 0 {
+                qerr("Mail delivery failed\n")?
+                if !edited.is_empty() { qerr(qcat("Introduction saved as ", edited, "\n"))? }
+                return 1
+            }
+        } else {
+            mail_mbox(mut box, opt.sender, stamp.when, message.data)
+        }
+    }
+    if !opt.send {
+        let path = qpath(q, opt.mbox)?
+        mail_store(root, path, move box)?
+    }
+    if !edited.is_empty() { discard_temp(root, edited) }
+    0
+}

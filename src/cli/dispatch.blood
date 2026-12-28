@@ -1,0 +1,167 @@
+namespace bquilt
+
+@derive(Copy, Eq)
+priv enum Workflow { Auto, Rapid, Quilt }
+
+priv fn invocation(name: [u8]) -> Workflow {
+    let leaf = name[leaf_start(name)..]
+    if std.bytes.eq(leaf, "quilt") { return .Quilt }
+    if std.bytes.eq(leaf, "rapidquilt") { return .Rapid }
+    .Auto
+}
+
+priv fn detect(args: [std.bytes.Bytes]) -> Workflow needs { std.os.Libc, std.sys.Env } fails { std.os.Errno } {
+    if args.len() == 0 { return .Quilt }
+    let cmd = args[0].view_of()
+    if std.bytes.eq(cmd, "--version") || std.bytes.eq(cmd, "-V") { return .Rapid }
+    if !std.bytes.eq(cmd, "push") {
+        if cmd.starts_with("-") && !cmd.starts_with("--quilt") && !cmd.starts_with("--trace")
+            && !std.bytes.eq(cmd, "-h") && !std.bytes.eq(cmd, "--help") { return .Rapid }
+        return .Quilt
+    }
+    for arg in args[1..] {
+        let s = arg.view_of()
+        if s.starts_with("-d") || s.starts_with("--directory") || s.starts_with("-p")
+            || s.starts_with("--patch-directory") { return .Rapid }
+    }
+    let here = std.os.DirFd.open_dir_bytes(".")?
+    defer std.os.DirFd.close_quiet(move here)
+    if qexists(here, ".pc/.version") || !qenv("QUILT_PC").is_empty()
+        || !qenv("QUILT_PATCHES").is_empty() || !qenv("QUILT_SERIES").is_empty() { return .Quilt }
+    if qexists(here, "series") { return .Rapid }
+    if qexists(here, "patches/series") || qdir(here, ".pc") { return .Quilt }
+    for arg in args[1..] {
+        let s = arg.view_of()
+        if s.starts_with("--threads") || s.starts_with("--dry-run") || s.starts_with("--stats")
+            || s.starts_with("--backup") || s.starts_with("--mmap") || s.starts_with("-F")
+            || s.starts_with("-b") || s.starts_with("-A") { return .Rapid }
+    }
+    .Quilt
+}
+
+priv fn qhelp(cmd: [u8]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let syntax = qsyntax(cmd)
+    if syntax == "" {
+        qout("""
+Usage: bquilt [--quilt | --rapid] [--quiltrc FILE] COMMAND [OPTIONS]
+
+Stack:   new  push  pop  top  next  previous  series  applied  unapplied
+         delete  fork  rename  import  fold  refresh  setup  upgrade
+Files:   add  remove  edit  vi  revert  snapshot  files  patches
+Review:  diff  header  annotate  graph  grep  mail
+Tools:   man  completions
+
+Use bquilt COMMAND -h for command syntax or bquilt --rapid push -h for
+parallel push. The names quilt and rapidquilt select the corresponding
+workflow. Otherwise bquilt detects the layout of the working tree.
+""")?
+        qout("\n")?
+        return if cmd.len() == 0 { 0u8 } else { 1u8 }
+    }
+    qout(qcat("Usage: bquilt ", cmd, " "))?
+    qout("$syntax\n")?
+    0
+}
+
+priv fn qsyntax(cmd: [u8]) -> str {
+    if std.bytes.eq(cmd, "man") { return "[--list|COMMAND]" }
+    if std.bytes.eq(cmd, "completions") { return "bash|zsh|fish" }
+    if std.bytes.eq(cmd, "push") { return "[-afqvm] [--merge[=diff3]] [--fuzz=N] [--refresh] [--leave-rejects] [--color[=WHEN]] [N|PATCH]" }
+    if std.bytes.eq(cmd, "pop") { return "[-afRqv] [--refresh] [N|PATCH]" }
+    if std.bytes.eq(cmd, "new") { return "[-p N] PATCH" }
+    if std.bytes.eq(cmd, "delete") { return "[-r] [--backup] [PATCH|-n]" }
+    if std.bytes.eq(cmd, "fork") { return "[NAME]" }
+    if std.bytes.eq(cmd, "rename") { return "[-P PATCH] NAME" }
+    if std.bytes.eq(cmd, "series") { return "[-v] [--color[=WHEN]]" }
+    if std.bytes.eq(cmd, "files") { return "[-val] [--combine PATCH] [PATCH]" }
+    if std.bytes.eq(cmd, "patches") { return "[-v] [--color[=WHEN]] FILE..." }
+    if std.bytes.eq(cmd, "top") || std.bytes.eq(cmd, "upgrade") { return "[-h]" }
+    if std.bytes.eq(cmd, "next") || std.bytes.eq(cmd, "previous")
+        || std.bytes.eq(cmd, "applied") || std.bytes.eq(cmd, "unapplied") { return "[PATCH]" }
+    if std.bytes.eq(cmd, "add") || std.bytes.eq(cmd, "remove") || std.bytes.eq(cmd, "revert") { return "[-P PATCH] FILE..." }
+    if std.bytes.eq(cmd, "edit") || std.bytes.eq(cmd, "vi") { return "FILE..." }
+    if std.bytes.eq(cmd, "snapshot") { return "[-d]" }
+    if std.bytes.eq(cmd, "import") { return "[-p N] [-R] [-P NAME] [-f] [-d o|a|n] FILE..." }
+    if std.bytes.eq(cmd, "fold") { return "[-Rqf] [-p N] < PATCH" }
+    if std.bytes.eq(cmd, "annotate") { return "[-P PATCH] FILE" }
+    if std.bytes.eq(cmd, "diff") { return "[-p N|ab] [-u|-U N|-c|-C N] [--combine PATCH|-z] [-R] [-P PATCH] [--snapshot] [--diff=TOOL] [--no-timestamps] [--no-index] [--sort] [--color[=WHEN]] [FILE...]" }
+    if std.bytes.eq(cmd, "refresh") { return "[-p N|ab] [-u|-U N|-c|-C N] [-z[NAME]] [-f] [--no-timestamps] [--no-index] [--diffstat] [--sort] [--backup] [--strip-trailing-whitespace] [PATCH]" }
+    if std.bytes.eq(cmd, "header") { return "[-a|-r|-e] [--backup] [--strip-diffstat] [--strip-trailing-whitespace] [PATCH]" }
+    if std.bytes.eq(cmd, "graph") { return "[--all] [--reduce] [--lines[=N]] [--edge-labels=files] [-T FORMAT] [PATCH]" }
+    if std.bytes.eq(cmd, "grep") { return "[OPTIONS] PATTERN [FILE...]" }
+    if std.bytes.eq(cmd, "mail") { return "(--mbox FILE|--send) [-m TEXT|-M FILE] [--prefix PREFIX] [--sender ADDRESS] [--from ADDRESS] [--to ADDRESS] [--cc ADDRESS] [--bcc ADDRESS] [--subject SUBJECT] [--reply-to MAIL] [--charset CHARSET] [--signature FILE] [FIRST [LAST]]" }
+    if std.bytes.eq(cmd, "setup") { return "[-d DIR] [-v] [--sourcedir DIR] [--fuzz=N] [--spec-filter FILTER] [--slow|--fast] SPEC|SERIES" }
+    ""
+}
+
+priv fn run() -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Process, std.os.Libc, Posix, std.tasks.Tasks }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let argv = std.os.args_bytes()
+    let mode = if std.os.argv0_bytes() is .Some(path) { invocation(path.view_of()) } else { Workflow.Auto }
+    let i: u64 = 0
+    if !argv.is_empty() {
+        if std.bytes.eq(argv[0], "--rapid") { mode = .Rapid; i = 1 }
+        else if std.bytes.eq(argv[0], "--quilt") { mode = .Quilt; i = 1 }
+    }
+    if mode == .Auto { mode = detect(argv)? }
+    if mode == .Rapid { return rapid(argv[i..])? }
+    let rc: Vec<u8> = []
+    let trace = false
+    while i < argv.len() {
+        let a = argv[i].view_of()
+        if std.bytes.eq(a, "--quiltrc") {
+            i += 1
+            if i == argv.len() { fail Problem { message: "Missing argument for --quiltrc" } }
+            rc = bytes(argv[i])
+        } else if a.starts_with("--quiltrc=") { rc = bytes(a[10..]) }
+        else if std.bytes.eq(a, "--trace") || std.bytes.eq(a, "--trace=verbose") { trace = true }
+        else if std.bytes.eq(a, "--version") { qout("$VERSION\n")?; return 0 }
+        else if std.bytes.eq(a, "-h") || std.bytes.eq(a, "--help") { return qhelp("")? }
+        else { break }
+        i += 1
+    }
+    if i == argv.len() { let _ = qhelp("")?; return 1 }
+    let cmd = bytes(argv[i])
+    if qsyntax(cmd) == "" { return qhelp(cmd)? }
+    let words: Vec<Vec<u8>> = []
+    let positional = false
+    for item in argv[i + 1..] {
+        let a = item.view_of()
+        if std.bytes.eq(a, "--") { positional = true }
+        if !positional && (std.bytes.eq(a, "-h") || std.bytes.eq(a, "--help")) { return qhelp(cmd)? }
+        words.push(bytes(a))
+    }
+    if std.bytes.eq(cmd, "man") { qout(man_page(words)?)?; return 0 }
+    if std.bytes.eq(cmd, "completions") { qout(completions(words)?)?; return 0 }
+    qconfig(rc)?
+    let args = qargs(cmd, words)
+    let q = Q {}
+    qprepare(mut q)?
+    let root = if std.bytes.eq(cmd, "setup") { setup_root(mut q, args)? } else { qroot(mut q)? }
+    defer std.os.DirFd.close_quiet(move root)
+    qload(root, mut q, cmd)?
+    if trace {
+        qerr(qcat("+ ", cmd, ""))?
+        for arg in args { qerr(qcat(" ", arg, ""))? }
+        qerr("\n")?
+    }
+    if std.bytes.eq(cmd, "push") { return q_push(root, q, cmd, args)? }
+    if std.bytes.eq(cmd, "pop") || std.bytes.eq(cmd, "fold") { return q_pop(root, q, cmd, args)? }
+    if std.bytes.eq(cmd, "new") || std.bytes.eq(cmd, "fork") || std.bytes.eq(cmd, "rename")
+        || std.bytes.eq(cmd, "delete") || std.bytes.eq(cmd, "upgrade") { return q_stack(root, q, cmd, args)? }
+    if std.bytes.eq(cmd, "diff") { return q_diff(root, q, cmd, args)? }
+    if std.bytes.eq(cmd, "refresh") { return q_refresh(root, q, cmd, args)? }
+    if std.bytes.eq(cmd, "import") || std.bytes.eq(cmd, "header") { return q_import(root, q, cmd, args)? }
+    if std.bytes.eq(cmd, "setup") { return q_setup(root, q, cmd, args)? }
+    if std.bytes.eq(cmd, "mail") { return q_mail(root, q, cmd, args)? }
+    if std.bytes.eq(cmd, "graph") || std.bytes.eq(cmd, "grep") || std.bytes.eq(cmd, "annotate") {
+        return q_inspect(root, q, cmd, args)?
+    }
+    if std.bytes.eq(cmd, "add") || std.bytes.eq(cmd, "remove") || std.bytes.eq(cmd, "edit")
+        || std.bytes.eq(cmd, "vi") || std.bytes.eq(cmd, "revert") || std.bytes.eq(cmd, "snapshot") {
+        return q_edit(root, q, cmd, args)?
+    }
+    q_query(root, q, cmd, args)?
+}

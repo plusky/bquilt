@@ -1,0 +1,358 @@
+namespace bquilt
+
+priv struct QPush {
+    all: bool = false,
+    goal: Vec<u8> = [],
+    quiet: bool = false,
+    verbose: bool = false,
+    force: bool = false,
+    rejects: bool = false,
+    refresh: bool = false,
+    merge: bool = false,
+    diff3: bool = false,
+    color: bool = false,
+    red: str = "",
+    yellow: str = "",
+    magenta: str = "",
+    clear: str = "",
+    fuzz: u64 = 2,
+    explicit_fuzz: bool = false,
+    empty: bool = false,
+    loose: bool = false,
+}
+
+priv fn qpush_color(colors: [u8], key: str, fallback: str) -> str {
+    let start: u64 = 0
+    let code = fallback.clone()
+    while start < colors.len() {
+        let end = colors.find_byte(start, colors.len(), ':')
+        let sep = colors.find_byte(start, end, '=')
+        if sep < end && std.bytes.eq(colors[start..sep], key) {
+            let value = colors[sep + 1..end]
+            for byte in value { if (byte < '0' || byte > '9') && byte != ';' { return "" } }
+            code = std.bytes.to_str_ascii(value) ?? fallback.clone()
+        }
+        start = end + 1
+    }
+    "\x1b[${code}m"
+}
+
+priv fn qpush_args(args: [Vec<u8>]) -> QPush needs { Posix, std.sys.Env } fails { Problem } {
+    let opt = QPush {}
+    let positional = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].view_of()
+        i += 1
+        if positional || a.len() < 2 || a[0] != '-' {
+            if !opt.goal.is_empty() { fail Problem { message: "Too many arguments" } }
+            opt.goal = bytes(a)
+        } else if std.bytes.eq(a, "--") { positional = true }
+        else if std.bytes.eq(a, "--leave-rejects") { opt.rejects = true }
+        else if std.bytes.eq(a, "--refresh") { opt.refresh = true }
+        else if std.bytes.eq(a, "--merge") || std.bytes.eq(a, "--merge=merge") { opt.merge = true; opt.diff3 = false }
+        else if std.bytes.eq(a, "--merge=diff3") { opt.merge = true; opt.diff3 = true }
+        else if std.bytes.eq(a, "--color") || std.bytes.eq(a, "--color=always") { opt.color = true }
+        else if std.bytes.eq(a, "--color=auto") || std.bytes.eq(a, "--color=tty") { opt.color = Posix.tty(1) != 0 }
+        else if std.bytes.eq(a, "--color=never") { opt.color = false }
+        else if a.starts_with("--fuzz=") || std.bytes.eq(a, "--fuzz") {
+            let value = if a.len() == 6 {
+                if i == args.len() { fail Problem { message: "Missing argument for --fuzz" } }
+                i += 1
+                args[i - 1].view_of()
+            } else { a[7..] }
+            let .Some(n) = number(value) else { fail Problem { message: "Invalid fuzz factor" } }
+            opt.fuzz = n
+            opt.explicit_fuzz = true
+        } else {
+            for j in 1..a.len() {
+                if a[j] == 'a' { opt.all = true }
+                else if a[j] == 'q' { opt.quiet = true }
+                else if a[j] == 'v' { opt.verbose = true }
+                else if a[j] == 'f' { opt.force = true; opt.rejects = true }
+                else if a[j] == 'm' {
+                    opt.merge = true
+                    opt.diff3 = std.bytes.eq(a[j + 1..], "diff3")
+                    if !opt.diff3 && j + 1 < a.len() && !std.bytes.eq(a[j + 1..], "merge") {
+                        fail Problem { message: "Unknown merge format", path: bytes(a[j + 1..]) }
+                    }
+                    break
+                } else { fail Problem { message: "Unknown push option", path: bytes(a) } }
+            }
+        }
+    }
+    if opt.all && !opt.goal.is_empty() { fail Problem { message: "Cannot specify a patch with -a" } }
+    if opt.color {
+        let colors = qenv("QUILT_COLORS")
+        opt.red = qpush_color(colors, "patch_fail", "31")
+        opt.yellow = qpush_color(colors, "patch_offs", "33")
+        opt.magenta = qpush_color(colors, "patch_fuzz", "35")
+        opt.clear = qpush_color(colors, "clear", "00")
+    }
+    opt
+}
+
+priv fn qpatch_options(mut opt: QPush, mut entry: Entry, opts: [u8]) fails { Problem } {
+    let p: u64 = 0
+    while p < opts.len() {
+        let arg = next_word(opts, mut p)
+        if arg.len() == 0 || arg[0] == '#' { break }
+        if std.bytes.eq(arg, "-E") || std.bytes.eq(arg, "--remove-empty-files") { opt.empty = true }
+        else if std.bytes.eq(arg, "-s") || std.bytes.eq(arg, "--silent") || std.bytes.eq(arg, "--quiet") { opt.quiet = true }
+        else if std.bytes.eq(arg, "-l") || std.bytes.eq(arg, "--ignore-whitespace") { opt.loose = true }
+        else if std.bytes.eq(arg, "-R") || std.bytes.eq(arg, "--reverse") { entry.reverse = true }
+        else if arg.starts_with("-F") || arg.starts_with("--fuzz=") || std.bytes.eq(arg, "--fuzz") {
+            let v = if std.bytes.eq(arg, "-F") || std.bytes.eq(arg, "--fuzz") { next_word(opts, mut p) }
+                else if arg.starts_with("-F") { arg[2..] } else { arg[7..] }
+            let .Some(n) = number(v) else { fail Problem { message: "Invalid fuzz factor" } }
+            if !opt.explicit_fuzz { opt.fuzz = n }
+        }
+    }
+}
+
+priv fn qseries_options(q: Q, i: u64, mut opt: QPush, mut entry: Entry)
+    needs { std.sys.Env } fails { Problem }
+{
+    qpatch_options(mut opt, mut entry, qenv("QUILT_PATCH_OPTS"))?
+    if i >= q.positions.len() { return }
+    let pos = q.positions[i]
+    let line = q.raw[pos..line_end(q.raw, pos)]
+    let at: u64 = 0
+    let _ = next_word(line, mut at)
+    qpatch_options(mut opt, mut entry, line[at..])?
+}
+
+priv fn qspace_line(mut out: Vec<u8>, data: [u8]) {
+    let blank = false
+    for c in data {
+        if c == '\t' || c == ' ' {
+            if !blank { out.push(' ') }
+            blank = true
+        } else { out.push(c); blank = false }
+    }
+}
+
+priv fn qloose(file: FilePatch, data: [u8], exists: bool, reverse: bool, fuzz: u64) -> Applied {
+    let normalized = FilePatch { old: file.old.clone(), new: file.new.clone(), new_file: file.new_file, deleted_file: file.deleted_file }
+    for h in file.hunks {
+        let n = Hunk { old_line: h.old_line, new_line: h.new_line, prefix: h.prefix, suffix: h.suffix, before: [], after: [] }
+        for line in h.before {
+            let start = n.text.len()
+            qspace_line(mut n.text, content(h, line))
+            n.before.push(Line { start, end: n.text.len() })
+        }
+        for line in h.after {
+            let start = n.text.len()
+            qspace_line(mut n.text, content(h, line))
+            n.after.push(Line { start, end: n.text.len() })
+        }
+        normalized.hunks.push(move n)
+    }
+    let text: Vec<u8> = []
+    qspace_line(mut text, data)
+    let result = qapply_text(normalized, text, exists, reverse, fuzz)
+    result.data = edited_data(file, reverse, data, line_offsets(data), result.places, true)
+    result
+}
+
+priv fn qapply_file(file: FilePatch, image: Image, reverse: bool, opt: QPush) -> Applied {
+    if opt.loose && !file.hunks.is_empty() {
+        return qloose(file, image.data, image.exists, reverse, opt.fuzz)
+    }
+    qapply_text(file, image.data, image.exists, reverse, opt.fuzz)
+}
+
+// Quilt can keep successful hunks on a forced push, including zero-context edits.
+priv fn qapply_text(file: FilePatch, data: [u8], exists: bool, reverse: bool, fuzz: u64) -> Applied {
+    if file.hunks.is_empty() { return apply_file(file, data, exists, reverse, fuzz, false) }
+    let create = if reverse { file.new.is_empty() || file.deleted_file } else { file.old.is_empty() || file.new_file }
+    let remove = if reverse { file.old.is_empty() || file.new_file } else { file.new.is_empty() || file.deleted_file }
+    let lines = line_offsets(data)
+    let result = Applied {}
+    let previous: i64 = 0
+    let minimum: u64 = 0
+    for h in file.hunks {
+        let before = if reverse { h.after.len() } else { h.before.len() }
+        let start = if reverse { h.new_line } else { h.old_line }
+        let p = if (create && !data.is_empty()) || (!exists && before != 0)
+            || (before == 0 && start >= lines.len() && previous == 0) { Placement {} }
+            else { locate(h, reverse, data, lines, fuzz, previous, minimum) }
+        if p.found {
+            previous = p.offset
+            minimum = p.line + before - h.suffix - p.skip
+        } else { result.failed = true }
+        result.rejected.push(!p.found)
+        result.places.push(p)
+    }
+    result.data = edited_data(file, reverse, data, lines, result.places, false)
+    if remove && !result.failed {
+        if result.data.is_empty() { result.deleted = true }
+        else { result.failed = true }
+    }
+    result
+}
+
+priv fn qreject_range(mut out: Vec<u8>, line: u64, count: u64) {
+    out.push_u64(if count == 0 { line } else { line + 1 })
+    if count != 1 { out.push(','); out.push_u64(count) }
+}
+
+priv fn qreject(file: FilePatch, failed: [bool], reverse: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let old = if reverse { file.new.view_of() } else { file.old.view_of() }
+    let new = if reverse { file.old.view_of() } else { file.new.view_of() }
+    out.push_str("--- ")
+    if old.len() == 0 { out.push_str("/dev/null") } else { out.push_bytes(old) }
+    out.push_str("\n+++ ")
+    if new.len() == 0 { out.push_str("/dev/null") } else { out.push_bytes(new) }
+    out.push('\n')
+    for i in 0..file.hunks.len() {
+        if i >= failed.len() || !failed[i] { continue }
+        let h = file.hunks[i]
+        let before = if reverse { h.after.view_of() } else { h.before.view_of() }
+        let after = if reverse { h.before.view_of() } else { h.after.view_of() }
+        out.push_str("@@ -")
+        qreject_range(mut out, if reverse { h.new_line } else { h.old_line }, before.len())
+        out.push_str(" +")
+        qreject_range(mut out, if reverse { h.old_line } else { h.new_line }, after.len())
+        out.push_str(" @@")
+        if !h.function.is_empty() { out.push(' '); out.push_bytes(h.function) }
+        out.push('\n')
+        let a: u64 = 0
+        let b: u64 = 0
+        while a < before.len() || b < after.len() {
+            if a < before.len() && b < after.len() && before[a].start == after[b].start {
+                write_line(mut out, ' ', content(h, before[a]))
+                a += 1
+                b += 1
+            } else if b == after.len() || (a < before.len() && before[a].start < after[b].start) {
+                write_line(mut out, '-', content(h, before[a]))
+                a += 1
+            } else {
+                write_line(mut out, '+', content(h, after[b]))
+                b += 1
+            }
+        }
+    }
+    out
+}
+
+priv fn qpush_missing(mut out: Vec<u8>, src: [u8], count: u64, quiet: bool) {
+    let p: u64 = 0
+    let n: u64 = 1
+    while p < src.len() && !src[p..].starts_with("@@ ") { p = line_end(src, p); n += 1 }
+    if !quiet {
+        out.push_str("can't find file to patch at input line $n\nPerhaps you used the wrong -p or --strip option?\n")
+    }
+    out.push_str("The text leading up to this was:\n--------------------------\n")
+    let i: u64 = 0
+    while i < p {
+        let end = line_end(src, i)
+        out.push('|')
+        out.push_bytes(src[i..end])
+        i = end
+    }
+    out.push_str("--------------------------\nNo file to patch.  Skipping patch.\n")
+    let unit = if count == 1 { "hunk" } else { "hunks" }
+    out.push_str("$count out of $count $unit ignored\n")
+}
+
+priv fn qpush_hunks(mut out: Vec<u8>, path: [u8], file: FilePatch, applied: Applied, reverse: bool, opt: QPush) {
+    let failed: u64 = 0
+    let clear = opt.clear
+    let red = opt.red
+    for i in 0..applied.places.len() {
+        let p = applied.places[i]
+        let h = file.hunks[i]
+        let n = i + 1
+        let at = std.num.min(if reverse { h.old_line } else { h.new_line }, std.i64.MAX.to_u64()) + 1
+        if !p.found {
+            failed += 1
+            if !opt.quiet { out.push_str("${red}Hunk #$n FAILED at $at.$clear\n") }
+        } else if !opt.quiet && (p.fuzz > 0 || p.offset != 0) {
+            let pos = if p.offset < 0 { sub_floor(at, (-p.offset).to_u64()) } else { at + p.offset.to_u64() }
+            if p.fuzz > 0 { out.push_str(opt.magenta) }
+            out.push_str("Hunk #$n succeeded at $pos")
+            if p.fuzz > 0 { out.push_str(" with fuzz ${p.fuzz}$clear") }
+            if p.offset != 0 {
+                let unit = if p.offset == 1 || p.offset == -1 { "line" } else { "lines" }
+                let yellow = opt.yellow
+                out.push_str(" (${yellow}offset ${p.offset} $unit$clear)")
+            }
+            out.push_str(".\n")
+        }
+    }
+    if failed == 0 { return }
+    let total = file.hunks.len()
+    let unit = if total == 1 { "hunk" } else { "hunks" }
+    out.push_str("$red$failed out of $total $unit FAILED")
+    if opt.rejects { out.push_bytes(qcat(" -- saving rejects to file ", path, ".rej")) }
+    else if !opt.quiet { out.push_bytes(qcat(" -- rejects in file ", path, "")) }
+    out.push_str("$clear\n")
+}
+
+priv fn qtarget(q: Q, name: [u8]) fails { Problem } {
+    if name.len() == 0 { return }
+    if !safe_path(name) || stack_contains(q.pc, name) || stack_contains(".pc", name)
+        || stack_contains(".timestamp", name) || stack_contains(q.patches, name)
+        || std.bytes.eq(name, q.series) || (q.patches == b"." && qindex(q.names, name) < q.names.len()) {
+        fail Problem { message: "Unsafe target path", path: bytes(name) }
+    }
+}
+
+priv fn qpush_stage(root: std.os.DirFd, q: Q, patch: Patch, src: [u8], reverse: bool, opt: QPush) -> State
+    needs { std.os.Libc, Posix } fails { Problem }
+{
+    let state = State {}
+    for file in patch.files {
+        qtarget(q, file.old)?
+        qtarget(q, file.new)?
+        let backwards = file.rename && reverse
+        let first = if backwards || file.old.is_empty() { track(root, mut state, file.new, false)? }
+            else { track(root, mut state, file.old, false)? }
+        let src_id = first
+        if !file.rename && !file.new.is_empty() && file.old != file.new {
+            if !state.files[first].image.exists || (file.new.len() < file.old.len() && qexists(root, file.new)) {
+                src_id = track(root, mut state, file.new, false)?
+            }
+        }
+        let dst = if !file.rename { src_id } else if backwards { track(root, mut state, file.old, false)? }
+            else { track(root, mut state, file.new, false)? }
+        let path = state.files[src_id].path.clone()
+        let old_mode = state.files[src_id].image.mode
+        let exists = state.files[src_id].image.exists
+        let expected = if reverse && file.new_mode != 0 { file.new_mode } else { file.old_mode }
+        if exists && ((old_mode & 0o170000) == 0o120000) != ((expected & 0o170000) == 0o120000) {
+            fail Problem { message: "Unexpected file type", path: move path }
+        }
+        if dst != src_id && state.files[dst].image.exists {
+            fail Problem { message: "Rename destination exists", path: state.files[dst].path.clone() }
+        }
+        if !exists && !file.hunks.is_empty() && (if reverse { !file.hunks[0].after.is_empty() } else { !file.hunks[0].before.is_empty() }) {
+            qpush_missing(mut state.messages, src, file.hunks.len(), opt.quiet)
+            state.failed = 0
+            continue
+        }
+        if !opt.quiet { state.messages.push_bytes(qcat("patching file ", path, "\n")) }
+        let merge = opt.merge && exists && !file.hunks.is_empty()
+        let result = if merge {
+            let (r, msg) = qmerge(file, state.files[src_id].image.data, reverse, opt.diff3)
+            state.messages.push_bytes(msg)
+            move r
+        } else { qapply_file(file, state.files[src_id].image, reverse, opt) }
+        if !merge { qpush_hunks(mut state.messages, path, file, result, reverse, opt) }
+        if result.failed {
+            state.failed = 0
+            if !merge && opt.rejects && !file.hunks.is_empty() {
+                state.rejects.push(Reject { file: src_id, path: qcat(path, ".rej", ""), data: qreject(file, result.rejected, reverse) })
+            }
+            if file.hunks.is_empty() || !exists || file.rename { continue }
+        }
+        let mode = if reverse { file.old_mode } else { file.new_mode }
+        if mode == 0 { mode = old_mode }
+        if src_id != dst { change(mut state, src_id, 0, Image {}, true) }
+        let deleted = result.deleted || (opt.empty && result.data.is_empty())
+        change(mut state, dst, 0, Image { exists: !deleted, mode, data: move result.data }, true)
+    }
+    state
+}

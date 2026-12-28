@@ -1,0 +1,163 @@
+namespace bquilt
+
+test "annotate keeps the origins of shifted lines and numbers insertions after a deletion" {
+    let first = inspect_ranges("@@ -0,0 +1 @@\n+head\n@@ -2 +3,2 @@\n-b\n+x\n+y\n", false)
+    let marks = inspect_trace([], first, 1)
+    let second = inspect_ranges("@@ -1 +0,0 @@\n-head\n@@ -3,0 +3 @@\n+z\n", false)
+    let updated = inspect_trace(marks, second, 2)
+    let q = Q { applied: [b"one", b"unrelated", b"two"], prefix: true, down: b"../" }
+    let listing = inspect_listing(q, "a\nx\nz\ny\nc", updated, [0, 2])
+    assert std.bytes.eq(listing, "\ta\n1\tx\n2\tz\n1\ty\n\tc\n\n1\t../patches/one\n2\t../patches/two\n")
+    assert std.bytes.eq(inspect_listing(q, "raw", [], []), "\traw")
+}
+
+test "annotate stops at the next backup across unrelated patches and counts deletions" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?, "inspect")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let absolute = bytes(tmp.path())
+        let dir = absolute[leaf_start(absolute)..]
+        let q = Q { pc: join_path(dir, ".pc"), subdir: qcat(dir, "/src/", ""),
+            names: [b"start", b"side", b"end"], applied: [b"start", b"side", b"end"] }
+        let file = qpath(q, "a b")?
+        qput(root, qbackup(q, "start", file), "old\nkept\n")?
+        qput(root, qbackup(q, "end", file), "edited\nkept\n")?
+        qput(root, file, "edited\nnow\n")?
+        provide { std.sys.Stdio.Capture } {
+            assert q_inspect(root, q, "annotate", [b"a b", b"-Pside"])? == 0
+            assert std.bytes.eq(std.sys.Stdio.Capture.stdout_bytes(), "1\tedited\n\tkept\n\n1\tstart\n")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert q_inspect(root, q, "annotate", [b"a b"])? == 0
+            assert std.bytes.eq(std.sys.Stdio.Capture.stdout_bytes(), "1\tedited\n2\tnow\n\n1\tstart\n2\tend\n")
+            std.sys.Stdio.Capture.clear_stdout()
+            qunlink(root, file)?
+            assert q_inspect(root, q, "annotate", [b"a b"])? == 0
+            assert std.bytes.eq(std.sys.Stdio.Capture.stdout_bytes(), "\n1\tstart\n2\tend\n")
+        }
+    }
+}
+
+test "annotate before the first change reads the later backup without a patch key" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("inspect")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { names: [b"first", b"second"], applied: [b"first", b"second"] }
+        let file: Vec<u8> = ['-', 254]
+        qput(root, qbackup(q, "second", file), [255, '\n', 'x'])?
+        qput(root, file, "replacement\n")?
+        provide { std.sys.Stdio.Capture } {
+            assert q_inspect(root, q, "annotate", [b"-P", b"first", b"--", file.clone()])? == 0
+            let want: Vec<u8> = ['\t', 255, '\n', '\t', 'x']
+            assert std.sys.Stdio.Capture.stdout_bytes() == want
+        }
+    }
+}
+
+test "graph groups labels by edge and filters on the selected patch's files" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let graph = InspectGraph {
+            names: [b"early", b"side", b"final"], selected: 2,
+            histories: [
+                InspectHistory { file: b"one", nodes: [0, 2] },
+                InspectHistory { file: b"other", nodes: [0, 1] },
+                InspectHistory { file: b"a\"b", nodes: [0, 2] },
+            ],
+        }
+        let edges = inspect_edges(root, Q {}, graph, .None)?
+        assert std.bytes.eq(inspect_dot(graph, edges, true),
+            "digraph dependencies {\n\tn0 [label=\"early\"];\n\tn2 [style=bold,label=\"final\"];\n\tn0 -> n2 [label=\"one\\na\\\"b\",len=\"1.61\"];\n}\n")
+        graph.selected = std.u64.MAX
+        let all = inspect_edges(root, Q {}, graph, .None)?
+        assert all.len() == 3 && all[0].newer == 1
+        assert std.bytes.eq(inspect_dot(graph, [], false), "digraph dependencies {\n}\n")
+        graph.selected = 1
+        assert std.bytes.eq(inspect_dot(graph, [], false),
+            "digraph dependencies {\n\tn1 [style=bold,color=grey,label=\"side\"];\n}\n")
+    }
+}
+
+test "graph with line ranges links to the nearest overlapping revision" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?, "inspect")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let absolute = bytes(tmp.path())
+        let dir = absolute[leaf_start(absolute)..]
+        let file = join_path(dir, "table")
+        let q = Q { pc: join_path(dir, ".pc"), applied: [b"upper", b"lower", b"again"] }
+        qput(root, qbackup(q, "upper", file), "a\nb\nc\nd\ne\nf\n")?
+        qput(root, qbackup(q, "lower", file), "1\n2\nc\nd\ne\nf\n")?
+        qput(root, qbackup(q, "again", file), "1\n2\nc\nd\n5\n6\n")?
+        qput(root, file, "A\nB\nc\nd\n5\n6\n")?
+        provide { std.sys.Stdio.Capture } {
+            assert q_inspect(root, q, "graph", [b"--all", b"--lines=0"])? == 0
+            assert std.bytes.eq(std.sys.Stdio.Capture.stdout_bytes(),
+                "digraph dependencies {\n\tn0 [label=\"upper\"];\n\tn2 [label=\"again\"];\n\tn0 -> n2 [len=\"1.61\"];\n}\n")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert q_inspect(root, q, "graph", [b"--all", b"--lines"])? == 0
+            assert std.bytes.eq(std.sys.Stdio.Capture.stdout_bytes(),
+                "digraph dependencies {\n\tn0 [label=\"upper\"];\n\tn1 [label=\"lower\"];\n\tn2 [label=\"again\"];\n\tn0 -> n1 [len=\"1.39\"];\n\tn1 -> n2 [len=\"1.39\"];\n}\n")
+        }
+    }
+}
+
+test "graph options validate numeric context and rendering format before running a child" {
+    let options = inspect_args("graph", [b"--reduce", b"--edge-labels", b"files", b"-Tps", b"--lines=8"])
+    let .Some(args) = options else { assert false; return }
+    let .Some(flags) = inspect_graph_options(args) else { assert false; return }
+    assert flags.labels && flags.ps && flags.reduce && (flags.context ?? 0) == 8
+    let .Some(bad) = inspect_args("graph", [b"--lines=1;true"]) else { assert false; return }
+    assert inspect_graph_options(bad).is_none()
+    let .Some(both) = inspect_args("graph", [b"--all", b"patch"]) else { assert false; return }
+    assert inspect_graph_options(both).is_none()
+    assert inspect_ranges("@@ -9 +9 @@\n", true).is_empty()
+    let a = inspect_ranges("@@ -1,2 +4,2 @@\n", true)
+    let b = inspect_ranges("@@ -6,2 +8,2 @@\n", true)
+    assert !inspect_overlap(a, b)
+}
+
+test "grep separates options from patterns and accepts two terminators" {
+    let .Some(args) = inspect_args("grep", [b"-ni", b"--", b"-h", b"--", b"-needle", b"folder"]) else { assert false; return }
+    let .Some(search) = inspect_grep_args(args) else { assert false; return }
+    let want: Vec<Vec<u8>> = [b"grep", b"-H", b"-n", b"-i", b"-h", b"--", b"-needle"]
+    assert search.argv == want && search.first_path == 1 && std.bytes.eq(args.operands[1], "folder")
+    let .Some(many) = inspect_args("grep", [b"-Fea", b"folder", b"--regexp=-b", b"--include", b"*.c", b"-A2"]) else { assert false; return }
+    let .Some(patterns) = inspect_grep_args(many) else { assert false; return }
+    let expected: Vec<Vec<u8>> = [b"grep", b"-H", b"-F", b"-e", b"a", b"--regexp", b"-b", b"--include", b"*.c", b"-A", b"2", b"--"]
+    assert patterns.first_path == 0 && patterns.argv == expected
+    assert inspect_args("grep", [b"-f"]).is_none()
+    assert inspect_args("grep", [b"--not-a-switch"]).is_none()
+}
+
+test "grep walks only regular files, preserves raw names and respects custom metadata paths" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("inspect")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { patches: b"store/diffs", pc: b"state" }
+        let file: Vec<u8> = ['s', 'r', 'c', '/', '-', ' ', 255]
+        qput(root, file, "find me\n")?
+        qput(root, "store/diffs/something", "hidden\n")?
+        qput(root, "state/metadata", "hidden\n")?
+        save(root, "alias", Image { exists: true, data: b"src", mode: 0o120777 }, false, 4096, 0)?
+        let all = inspect_inputs(root, q, [])?
+        assert all.len() == 1 && all[0] == file
+        let explicit = inspect_inputs(root, q, [b"./src"])?
+        assert explicit.len() == 1 && explicit[0] == qcat("./", file, "")
+        assert (try inspect_relative("../outside")).is_err()
+        let actual = join_path(tmp.path(), file)
+        let .Some(args) = inspect_args("grep", [b"-n", b"--regexp=find me", b"--color=never"]) else { assert false; return }
+        let .Some(search) = inspect_grep_args(args) else { assert false; return }
+        search.argv.push(actual.clone())
+        let result = qexec(search.argv, [])?
+        assert result.code == 0 && result.out == qcat(actual, ":1:", "find me\n")
+    }
+}

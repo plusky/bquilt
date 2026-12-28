@@ -1,0 +1,374 @@
+namespace bquilt
+
+test "delete keeps the series and applied log when a backup directory is unreadable" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = pop_test_stack(root, [b"one"])?
+        qput(root, ".pc/one/dir/f", "before\n")?
+        qput(root, "dir/f", "after\n")?
+        let backup = root.open_dir_at_bytes(".pc/one/dir")?
+        defer std.os.DirFd.close_quiet(move backup)
+        std.os.fchmod(backup.raw_fd(), 0)?
+        defer std.os.fchmod(backup.raw_fd(), 0o700)?
+        if !root.access_bytes(".pc/one/dir", 5) {
+            let failed: Option<u8> = try q_stack(root, q, "delete", [])
+            assert failed.is_none()
+            assert read_image(root, q.series, false)?.data == q.raw
+            assert read_image(root, ".pc/applied-patches", false)?.data == q.raw
+            assert read_image(root, "dir/f", false)?.data == b"after\n"
+        }
+        std.os.fchmod(backup.raw_fd(), 0o700)?
+        assert q_stack(root, q, "delete", [])? == 0
+        assert read_image(root, "dir/f", false)?.data == b"before\n"
+        assert !qexists(root, ".pc/applied-patches")
+    }
+}
+
+test "stack new validates strip levels and initializes an empty database" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { pc: b"state", patches: b"edits", series_name: b"list", series: b"edits/list" }
+        provide { std.sys.Stdio.Capture } {
+            assert q_stack(root, q, "new", [b"-p2", b"first"])? == 1
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stderr_bytes(),
+                "Cannot create patches with -p2, please specify -p0 or -p1 instead\n")
+            assert !qexists(root, q.pc) && !qexists(root, q.patches)
+            assert q_stack(root, q, "new", [b"-p", b"1", b"edits/topic/first"])? == 0
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stdout_bytes(), "Patch topic/first is now on top\n")
+        }
+        assert std.bytes.eq(read_image(root, "edits/list", false)?.data, "topic/first\n")
+        assert !qexists(root, "edits/topic/first")
+        assert qdir(root, "state/topic/first")
+        assert std.bytes.eq(read_image(root, "state/applied-patches", false)?.data, "topic/first\n")
+        assert std.bytes.eq(read_image(root, "state/.version", false)?.data, "2\n")
+        assert std.bytes.eq(read_image(root, "state/.quilt_series", false)?.data, "list\n")
+        assert std.bytes.eq(read_image(root, "state/.quilt_patches", false)?.data, "edits\n")
+    }
+}
+
+test "stack new inserts before the next patch and leaves linked series copies alone" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { raw: b"base -p1\n# note\nlater -R", names: [b"base", b"later"],
+            positions: [0, 16], applied: [b"base"] }
+        save(root, q.series, Image { exists: true, mode: 0o100640, data: q.raw.clone() }, true, 4096, 0)?
+        root.link_at_bytes(q.series, root, "original", 0)?
+        qdb(root, q)?
+        qlog(root, q, q.applied)?
+        qput(root, ".pc/base/file", "old")?
+        qput(root, ".pc/work/stale", "stale")?
+        provide { std.sys.Stdio.Capture } {
+            assert q_stack(root, q, "new", [b"base"])? == 1
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stderr_bytes(), "Patch base exists already\n")
+            assert q_stack(root, q, "new", [b"work", b"-p0"])? == 0
+        }
+        let series_file = read_image(root, q.series, false)?
+        assert std.bytes.eq(series_file.data, "base -p1\n# note\nwork -p0\nlater -R")
+        assert series_file.mode == 0o100640
+        assert read_image(root, "original", false)?.data == q.raw
+        assert std.bytes.eq(read_image(root, ".pc/applied-patches", false)?.data, "base\nwork\n")
+        assert std.bytes.eq(read_image(root, ".pc/base/file", false)?.data, "old")
+        assert qdir(root, ".pc/work") && !qexists(root, ".pc/work/stale")
+    }
+}
+
+test "stack rename moves the selected backup, timestamp and refresh marker without rewriting comments" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { raw: b"# a/f.diff\n  a/f.diff\t-p0 -R # a/f.diff\r\nlater\n", prefix: true,
+            down: b"../", names: [b"a/f.diff", b"later"], applied: [b"a/f.diff", b"later"] }
+        qput(root, q.series, q.raw)?
+        qput(root, "patches/a/f.diff", "body")?
+        qput(root, ".pc/a/f.diff/.timestamp", "")?
+        qput(root, ".pc/a/f.diff/file", "backup")?
+        qput(root, ".pc/a/f.diff~refresh", "dirty")?
+        qlog(root, q, q.applied)?
+        root.link_at_bytes(".pc/applied-patches", root, "original", 0)?
+        provide { std.sys.Stdio.Capture } {
+            assert q_stack(root, q, "rename", [b"-Pa/f", b"patches/b/w[1]"])? == 0
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stdout_bytes(),
+                "Patch ../patches/a/f.diff renamed to ../patches/b/w[1]\n")
+        }
+        assert std.bytes.eq(read_image(root, q.series, false)?.data, "# a/f.diff\n  b/w[1]\t-p0 -R # a/f.diff\r\nlater\n")
+        assert std.bytes.eq(read_image(root, "patches/b/w[1]", false)?.data, "body")
+        assert !qexists(root, "patches/a") && !qexists(root, ".pc/a")
+        assert qexists(root, ".pc/b/w[1]/.timestamp")
+        assert std.bytes.eq(read_image(root, ".pc/b/w[1]/file", false)?.data, "backup")
+        assert std.bytes.eq(read_image(root, ".pc/b/w[1]~refresh", false)?.data, "dirty")
+        assert std.bytes.eq(read_image(root, ".pc/applied-patches", false)?.data, "b/w[1]\nlater\n")
+        assert std.bytes.eq(read_image(root, "original", false)?.data, "a/f.diff\nlater\n")
+    }
+}
+
+test "stack rename of a missing unapplied patch works without creating database files" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { raw: b"a\nb\n", names: [b"a", b"b"] }
+        qput(root, q.series, q.raw)?
+        provide { std.sys.Stdio.Capture } {
+            assert q_stack(root, q, "rename", [b"-P", b"a", b"b"])? == 1
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stderr_bytes(),
+                "Patch b exists already, please choose a different name\n")
+            assert q_stack(root, q, "rename", [b"c", b"-P", b"a"])? == 0
+        }
+        assert std.bytes.eq(read_image(root, q.series, false)?.data, "c\nb\n")
+        assert !qexists(root, q.pc) && !qexists(root, "patches/c")
+    }
+}
+
+test "stack fork increments numeric suffixes and makes an independent byte-exact copy" {
+    assert std.bytes.eq(stack_fork_name("dir/f.dif.bz2"), "dir/f-2.dif.bz2")
+    assert std.bytes.eq(stack_fork_name("f-9.x"), "f-9.x-2")
+    assert std.bytes.eq(stack_fork_name("z-009.patch.zst"), "z-10.patch.zst")
+    assert std.bytes.eq(stack_fork_name("z-18446744073709551615"), "z-18446744073709551616")
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { raw: b"x-99.diff.gz -R\n", names: [b"x-99.diff.gz"], applied: [b"x-99.diff.gz"] }
+        qput(root, q.series, q.raw)?
+        qlog(root, q, q.applied)?
+        qmkdir(root, ".pc/x-99.diff.gz")?
+        let image = Image { exists: true, mode: 0o100640, data: b"\x1f\x8b\xff\x00" }
+        save(root, "patches/x-99.diff.gz", image, true, 4096, 0)?
+        provide { std.sys.Stdio.Capture } {
+            assert q_stack(root, q, "fork", [])? == 0
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stdout_bytes(),
+                "Fork of patch x-99.diff.gz created as x-100.diff.gz\n")
+        }
+        let copy = read_image(root, "patches/x-100.diff.gz", false)?
+        assert copy.mode == image.mode && copy.data == image.data
+        let a = root.fstatat_bytes("patches/x-99.diff.gz", 0)?
+        let b = root.fstatat_bytes("patches/x-100.diff.gz", 0)?
+        assert std.sys.stat_ino(a) != std.sys.stat_ino(b)
+        assert std.sys.stat_mtime(a).sec == std.sys.stat_mtime(b).sec
+        assert std.sys.stat_mtime(a).nsec == std.sys.stat_mtime(b).nsec
+        assert std.bytes.eq(read_image(root, q.series, false)?.data, "x-100.diff.gz -R\n")
+        assert qdir(root, ".pc/x-100.diff.gz") && !qexists(root, ".pc/x-99.diff.gz")
+    }
+}
+
+test "stack explicit fork preserves non-UTF8 patch names and handles an empty patch" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { raw: b"a\xff -p0\n", names: [b"a\xff"], applied: [b"a\xff"] }
+        qput(root, q.series, q.raw)?
+        qlog(root, q, q.applied)?
+        qmkdir(root, b".pc/a\xff")?
+        provide { std.sys.Stdio.Capture } {
+            assert q_stack(root, q, "fork", [b"sub/b\xfe"])? == 0
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stdout_bytes(), b"Fork of patch a\xff created as sub/b\xfe\n")
+        }
+        assert std.bytes.eq(read_image(root, q.series, false)?.data, b"sub/b\xfe -p0\n")
+        assert std.bytes.eq(read_image(root, ".pc/applied-patches", false)?.data, b"sub/b\xfe\n")
+        assert qdir(root, b".pc/sub/b\xfe") && !qexists(root, b"patches/sub/b\xfe")
+        root.remove_tree_at_bytes(".pc")?
+    }
+}
+
+test "stack delete next preserves comments and replaces an existing backup without writing through it" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { raw: b"# a\n a -p0 # old\n# b\nb", names: [b"a", b"b"] }
+        qput(root, q.series, q.raw)?
+        qput(root, "patches/a", "file")?
+        qput(root, "patches/a~", "previous")?
+        root.link_at_bytes("patches/a~", root, "original", 0)?
+        provide { std.sys.Stdio.Capture } {
+            assert q_stack(root, q, "delete", [b"-rn", b"--backup"])? == 0
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stdout_bytes(), "Removed patch a\n")
+        }
+        assert std.bytes.eq(read_image(root, q.series, false)?.data, "# a\n# b\nb")
+        assert std.bytes.eq(read_image(root, "original", false)?.data, "previous")
+        assert std.bytes.eq(read_image(root, "patches/a~", false)?.data, "file")
+        assert !qexists(root, "patches/a")
+    }
+}
+
+test "stack invalid delete options leave the patch untouched and plain deletion keeps the file" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { raw: b"x.patch -p0\n", names: [b"x.patch"] }
+        qput(root, q.series, q.raw)?
+        qput(root, "patches/x.patch", "patch")?
+        provide { std.sys.Stdio.Capture } {
+            assert q_stack(root, q, "delete", [b"-nr", b"x"])? == 1
+            assert read_image(root, q.series, false)?.data == q.raw
+            assert q_stack(root, q, "delete", [b"--backup", b"x"])? == 0
+        }
+        assert std.bytes.eq(read_image(root, "patches/x.patch", false)?.data, "patch")
+        assert !qexists(root, "patches/x.patch~")
+        assert read_image(root, q.series, false)?.data.is_empty()
+    }
+}
+
+test "stack delete force pops just the top patch and keeps the lower patch" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { raw: b"base\nedit\n", names: [b"base", b"edit"], applied: [b"base", b"edit"] }
+        qput(root, q.series, q.raw)?
+        qput(root, "patches/edit", "--- a/file\n+++ b/file\n@@ -1 +1 @@\n-in\n+out\n")?
+        qput(root, "file", "dirty\n")?
+        qput(root, ".pc/edit/file", "in\n")?
+        qmkdir(root, ".pc/base")?
+        qlog(root, q, q.applied)?
+        provide { std.sys.Stdio.Capture } {
+            assert q_stack(root, q, "delete", [b"base"])? == 1
+            assert q_stack(root, q, "delete", [b"-n"])? == 1
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stderr_bytes(),
+                "Patch base is currently applied\nNo next patch\n")
+            assert q_stack(root, q, "delete", [b"-r", b"--backup"])? == 0
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stdout_bytes(),
+                "Removing patch edit\nNow at patch base\nRemoved patch edit\n")
+        }
+        assert std.bytes.eq(read_image(root, q.series, false)?.data, "base\n")
+        assert std.bytes.eq(read_image(root, ".pc/applied-patches", false)?.data, "base\n")
+        assert std.bytes.eq(read_image(root, "file", false)?.data, "in\n")
+        assert qexists(root, "patches/edit~") && !qexists(root, "patches/edit")
+    }
+}
+
+test "stack failed pop and failed log update roll back files, directories and series" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { raw: b"topic\n", names: [b"topic"], applied: [b"topic"] }
+        qput(root, q.series, q.raw)?
+        qput(root, "patches/topic", "body")?
+        qput(root, "patches/topic~", "older")?
+        qmkdir(root, ".pc/applied-patches")?
+        let before = root.fstatat_bytes(q.series, 0)?
+        provide { std.sys.Stdio.Capture } {
+            assert (q_stack(root, q, "delete", [b"-r", b"--backup"]) ?? 1) == 1
+            qput(root, ".pc/topic/f", "backup")?
+            assert q_stack(root, q, "rename", [b"sub/new"])? == 1
+        }
+        assert read_image(root, q.series, false)?.data == q.raw
+        assert std.sys.stat_ino(root.fstatat_bytes(q.series, 0)?) == std.sys.stat_ino(before)
+        assert std.bytes.eq(read_image(root, "patches/topic", false)?.data, "body")
+        assert std.bytes.eq(read_image(root, "patches/topic~", false)?.data, "older")
+        assert std.bytes.eq(read_image(root, ".pc/topic/f", false)?.data, "backup")
+        assert !qexists(root, ".pc/sub") && !qexists(root, "patches/sub")
+    }
+}
+
+test "stack rejects path traversal, metadata aliases and symlink destinations" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { raw: b"x\n", names: [b"x"], applied: [b"x"] }
+        qput(root, q.series, q.raw)?
+        qput(root, "patches/x", "patch")?
+        qput(root, ".pc/x/backup", "data")?
+        qlog(root, q, q.applied)?
+        qmkdir(root, "outside")?
+        let link = Image { exists: true, mode: 0o120000, data: b"../outside" }
+        save(root, "patches/link", link, false, 4096, 0)?
+        save(root, ".pc/link", link, false, 4096, 0)?
+        provide { std.sys.Stdio.Capture } {
+            for name in ["../escape", "/x", "bad\nname", "#fake", "x/backup", ".version", "applied-patches", "series", "link/x"] {
+                let args: Vec<Vec<u8>> = [bytes(name)]
+                assert (q_stack(root, q, "new", args) ?? 1) == 1
+                assert (q_stack(root, q, "fork", args) ?? 1) == 1
+            }
+        }
+        assert read_image(root, q.series, false)?.data == q.raw
+        assert !qexists(root, "outside/x")
+        assert std.bytes.eq(read_image(root, ".pc/x/backup", false)?.data, "data")
+    }
+}
+
+test "stack upgrade converts legacy names together and leaves newer metadata untouched" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { raw: b"a.patch.gz -p0\nsub/b.dif.bz2\nc\n", names: [b"a.patch.gz", b"sub/b.dif.bz2", b"c"],
+            applied: [b"a", b"sub/b"] }
+        qput(root, q.series, q.raw)?
+        provide { std.sys.Stdio.Capture } {
+            assert q_stack(root, q, "upgrade", [])? == 0
+            assert !qexists(root, q.pc)
+            qput(root, ".pc/.version", "1\n")?
+            qput(root, ".pc/a/f", "backup")?
+            qlog(root, q, q.applied)?
+            assert q_stack(root, q, "upgrade", [])? == 1
+            assert !qexists(root, ".pc/a.patch.gz") && qexists(root, ".pc/a/f")
+            assert std.bytes.eq(read_image(root, ".pc/.version", false)?.data, "1\n")
+            assert std.bytes.eq(read_image(root, ".pc/applied-patches", false)?.data, "a\nsub/b\n")
+        }
+        qmkdir(root, ".pc/sub/b")?
+        provide { std.sys.Stdio.Capture } {
+            assert q_stack(root, q, "upgrade", [])? == 0
+            assert q_stack(root, q, "upgrade", [])? == 0
+            assert std.bytes.eq(std.sys.Stdio.CaptureControl.stdout_bytes(),
+                "Converting meta-data to version 2\nThe quilt meta-data in .pc/ are already in the version 2 format; nothing to do\n")
+        }
+        assert std.bytes.eq(read_image(root, ".pc/.version", false)?.data, "2\n")
+        assert read_image(root, q.series, false)?.data == q.raw
+        assert std.bytes.eq(read_image(root, ".pc/applied-patches", false)?.data, "a.patch.gz\nsub/b.dif.bz2\n")
+        assert qdir(root, ".pc/sub/b.dif.bz2")
+        assert std.bytes.eq(read_image(root, ".pc/a.patch.gz/f", false)?.data, "backup")
+        qput(root, ".pc/.version", "3\n")?
+        provide { std.sys.Stdio.Capture } {
+            assert q_stack(root, q, "upgrade", [])? == 1
+            assert std.bytes.eq(read_image(root, ".pc/.version", false)?.data, "3\n")
+        }
+    }
+}
+
+test "stack upgrade cannot substitute an earlier backup for a missing legacy directory" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { raw: b"a.patch\na.patch.gz\n", names: [b"a.patch", b"a.patch.gz"], applied: [b"a", b"a.patch"] }
+        qput(root, q.series, q.raw)?
+        qput(root, ".pc/a/f", "first")?
+        qlog(root, q, q.applied)?
+        provide { std.sys.Stdio.Capture } {
+            assert q_stack(root, q, "upgrade", [])? == 1
+            assert !qexists(root, ".pc/.version") && qexists(root, ".pc/a/f")
+            assert !qexists(root, ".pc/a.patch.gz") && !qexists(root, ".pc/a.patch")
+            assert std.bytes.eq(read_image(root, ".pc/applied-patches", false)?.data, "a\na.patch\n")
+            root.remove_tree_at_bytes(".pc")?
+            qmkdir(root, ".pc")?
+            assert q_stack(root, Q {}, "upgrade", [])? == 0
+            assert std.bytes.eq(read_image(root, ".pc/.version", false)?.data, "2\n")
+        }
+    }
+}

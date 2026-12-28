@@ -1,0 +1,417 @@
+namespace bquilt
+
+priv struct QImportOptions {
+    files: Vec<Vec<u8>> = [],
+    name: Vec<u8> = [],
+    strip: Vec<u8> = [],
+    reverse: bool = false,
+    force: bool = false,
+    keep: u8 = 0,
+    action: u8 = 0,
+    backup: bool = false,
+    diffstat: bool = false,
+    trim: bool = false,
+}
+
+priv fn qimport_long(mut opt: QImportOptions, arg: [u8], header: bool) -> bool
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    let end = arg.find_byte(2, arg.len(), '=')
+    let key = arg[..end]
+    if header && end > 2 {
+        let backup = std.bytes.starts_with("--backup", key)
+        let diffstat = std.bytes.starts_with("--strip-diffstat", key)
+        let trim = std.bytes.starts_with("--strip-trailing-whitespace", key)
+        if diffstat && trim {
+            qerr(qcat("getopt: option '", key, "' is ambiguous; possibilities: '--strip-trailing-whitespace' '--strip-diffstat'\n"))?
+            return false
+        }
+        if backup || diffstat || trim {
+            if end != arg.len() {
+                let full = if backup { "--backup" } else if diffstat { "--strip-diffstat" } else { "--strip-trailing-whitespace" }
+                qerr(qcat("getopt: option '", full, "' doesn't allow an argument\n"))?
+                return false
+            }
+            opt.backup = opt.backup || backup
+            opt.diffstat = opt.diffstat || diffstat
+            opt.trim = opt.trim || trim
+            return true
+        }
+    }
+    qerr(qcat("getopt: unrecognized option '", arg, "'\n"))?
+    false
+}
+
+priv fn qimport_options(header: bool, args: [Vec<u8>]) -> Option<QImportOptions>
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    let opt = QImportOptions {}
+    let positional = false
+    let invalid = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].view_of()
+        i += 1
+        if positional || arg.len() < 2 || arg[0] != '-' {
+            opt.files.push(bytes(arg))
+            continue
+        }
+        if std.bytes.eq(arg, "--") { positional = true; continue }
+        if arg[1] == '-' {
+            if !qimport_long(mut opt, arg, header)? { invalid = true }
+            continue
+        }
+        let j: u64 = 1
+        while j < arg.len() {
+            let key = arg[j]
+            j += 1
+            if header && (key == 'a' || key == 'r' || key == 'e') {
+                if opt.action != 0 && opt.action != key { return .None }
+                opt.action = key
+            } else if !header && key == 'f' { opt.force = true }
+            else if !header && key == 'R' { opt.reverse = true }
+            else if !header && (key == 'P' || key == 'p' || key == 'd') {
+                let value = if j < arg.len() { bytes(arg[j..]) }
+                else if i < args.len() {
+                    i += 1
+                    args[i - 1].clone()
+                } else {
+                    qerr(qcat("getopt: option requires an argument -- '", [key], "'\n"))?
+                    return .None
+                }
+                if key == 'P' { opt.name = move value }
+                else if key == 'p' {
+                    for c in value { if space(c) || c == 0 { return .None } }
+                    opt.strip = move value
+                } else {
+                    if value.len() != 1 || (value[0] != 'o' && value[0] != 'a' && value[0] != 'n') { return .None }
+                    opt.keep = value[0]
+                }
+                break
+            } else {
+                qerr(qcat("getopt: invalid option -- '", [key], "'\n"))?
+                invalid = true
+            }
+        }
+    }
+    if invalid || (header && opt.files.len() > 1) { return .None }
+    .Some(move opt)
+}
+
+@derive(Copy)
+priv struct QImportParts { head: u64, body: u64 }
+
+priv fn qimport_marker(line: [u8], prefix: [u8]) -> bool {
+    let n = prefix.len()
+    line.len() > n + 1 && line.starts_with(prefix) && (line[n] == ' ' || line[n] == '\t') &&
+        line[n + 1] != ' ' && line[n + 1] != '\t' && line[n + 1] != '\n'
+}
+
+priv fn qimport_split(data: [u8]) -> QImportParts {
+    let at: u64 = 0
+    while at < data.len() {
+        let next = line_end(data, at)
+        let line = data[at..next]
+        if qimport_marker(line, "Index:") || line.starts_with("diff -") { break }
+        let unified = qimport_marker(line, "---")
+        if unified || qimport_marker(line, "***") {
+            // A lone filename at EOF belongs to neither part.
+            if next == data.len() { return QImportParts { head: at, body: next } }
+            let end = line_end(data, next)
+            let second = data[next..end]
+            if qimport_marker(second, if unified { "+++" } else { "---" }) { break }
+            if qimport_marker(second, "Index:") || second.starts_with("diff -") { at = next; break }
+            at = end
+        } else { at = next }
+    }
+    QImportParts { head: at, body: at }
+}
+
+priv fn qimport_filter(data: [u8], strip: bool, trim: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    let confirmed: u64 = 0
+    while at < data.len() {
+        let start = at
+        at = line_end(data, start)
+        let end = if data[at - 1] == '\n' { at - 1 } else { at }
+        let line = data[start..end]
+        let pending = false
+        if strip {
+            let first = line.find_byte(0, line.len(), ' ')
+            pending = first < line.len() && line.find(first + 1, line.len(), " | ") < line.len()
+            if !pending && (line.starts_with(" ") || line.starts_with("# ")) &&
+                (line.find(first + 1, line.len(), " file changed") < line.len() ||
+                 line.find(first + 1, line.len(), " files changed") < line.len()) {
+                out.truncate(confirmed)
+                continue
+            }
+        }
+        if trim {
+            while end > start && (data[end - 1] == ' ' || data[end - 1] == '\t') { end -= 1 }
+        }
+        out.push_bytes(data[start..end])
+        out.push('\n')
+        if !pending { confirmed = out.len() }
+    }
+    out.truncate(confirmed)
+    out
+}
+
+priv fn qimport_append_lines(mut dst: Vec<u8>, data: [u8]) {
+    dst.push_bytes(data)
+    if data.len() > 0 && !data.ends_with("\n") { dst.push('\n') }
+}
+
+priv fn qimport_temp(root: std.os.DirFd, data: [u8], mode: u32) -> Vec<u8>
+    needs { std.os.Libc, std.sys.Random } fails { std.os.Errno }
+{
+    let name = bytes(".bquilt-import.${std.rand.below(std.u64.MAX)?}")
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC
+    let fd = root.open_at_bytes(name, flags, mode)?
+    errdefer discard_temp(root, name)
+    defer std.os.close(move fd)?
+    std.os.write_all(fd, data)?
+    name.clone()
+}
+
+priv fn qimport_temp_arg(root: std.os.DirFd, name: [u8]) -> Vec<u8> needs { std.os.Libc } {
+    if std.os.target() is .Linux {
+        return qcat("/proc/${std.os.current_pid()}/fd/${root.raw_fd()}/", name, "")
+    }
+    bytes(name)
+}
+
+priv fn qimport_edit(root: std.os.DirFd, data: [u8]) -> Option<Vec<u8>>
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Process, std.sys.Random }
+    fails { std.os.Errno, std.sys.IoError, Problem }
+{
+    let editor = qenv("EDITOR")
+    let argv: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < editor.len() {
+        let word = next_word(editor, mut at)
+        if word.len() > 0 { argv.push(bytes(word)) }
+    }
+    if argv.is_empty() { argv.push(b"vi") }
+    let name = qimport_temp(root, data, 0o600)?
+    defer discard_temp(root, name)
+    argv.push(qimport_temp_arg(root, name))
+    if qspawn(argv)? != 0 { return .None }
+    let image = read_image(root, name, false)?
+    if (image.mode & 0o170000) != 0o100000 { fail Problem { message: "Invalid editor output" } }
+    .Some(move image.data)
+}
+
+priv fn qimport_header(root: std.os.DirFd, q: Q, opt: QImportOptions) -> u8
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let name = if opt.files.is_empty() { qfind(q, [], false)? } else { qfind(q, opt.files[0], false)? }
+    let path = qpatch(q, name)
+    let data = qread_patch(root, q, path)?
+    let parts = qimport_split(data)
+    if opt.action == 0 {
+        qout(qimport_filter(data[..parts.head], opt.diffstat, opt.trim))?
+        return 0
+    }
+    let header: Vec<u8> = []
+    if opt.action != 'r' { qimport_append_lines(mut header, data[..parts.head]) }
+    if opt.action == 'e' {
+        let .Some(edited) = qimport_edit(root, header)? else { return 1 }
+        header = move edited
+    } else {
+        let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+        header.push_bytes(input)
+    }
+    let updated = qimport_filter(header, opt.diffstat, opt.trim)
+    if !opt.diffstat && std.bytes.ends_with(header, "\r") { updated.truncate(updated.len() - 1) }
+    qimport_append_lines(mut updated, data[parts.body..])
+    if opt.backup || !qenv("QUILT_BACKUP").is_empty() { qio_backup(root, path)? }
+    qwrite(root, path, updated)?
+    let msg = if opt.action == 'a' { "Appended text to header of patch " } else { "Replaced header of patch " }
+    qout(qcat(msg, qdisplay(q, name), "\n"))?
+    0
+}
+
+priv fn qimport_conflict(root: std.os.DirFd, old: [u8], incoming: [u8])
+    needs { std.os.Libc, std.sys.Random, std.sys.Process, std.sys.Stdio }
+    fails { std.os.Errno, std.sys.IoError }
+{
+    let name = qimport_temp(root, old, 0o600)?
+    defer discard_temp(root, name)
+    let result = qexec([b"diff", b"-u", qimport_temp_arg(root, name), b"-"], incoming)?
+    qerr("Patch headers differ:\n")?
+    qerr(result.err)?
+    let start = line_end(result.out, line_end(result.out, 0))
+    qerr(result.out[start..])?
+    qerr("Please use -d {o|a|n} to specify which patch header(s) to keep.\n")?
+}
+
+priv fn qimport_merge(root: std.os.DirFd, old: [u8], move incoming: Vec<u8>, keep: u8) -> Option<Vec<u8>>
+    needs { std.os.Libc, std.sys.Random, std.sys.Process, std.sys.Stdio }
+    fails { std.os.Errno, std.sys.IoError }
+{
+    let out = qimport_filter(old[..qimport_split(old).head], true, false)
+    if keep == 0 && out.is_empty() { return .Some(move incoming) }
+    let parts = qimport_split(incoming)
+    let body_only = keep == 'o'
+    if keep == 0 {
+        let description = qimport_filter(incoming[..parts.head], true, false)
+        body_only = description.is_empty()
+        if !body_only && description != out {
+            qimport_conflict(root, out, description)?
+            return .None
+        }
+    }
+    if body_only { qimport_append_lines(mut out, incoming[parts.body..]) }
+    else {
+        // Quilt also prepends the old description when both descriptions match.
+        if keep == 'a' { out.push_bytes("---\n") }
+        out.push_bytes(incoming)
+    }
+    .Some(move out)
+}
+
+priv fn qimport_name(q: Q, opt: QImportOptions, source: [u8]) -> Vec<u8> fails { Problem } {
+    let prefix = qcat(q.patches, "/", "")
+    let name = if opt.name.is_empty() || opt.name == prefix { bytes(source[leaf_start(source)..]) }
+        else if std.bytes.starts_with(opt.name, prefix) { bytes(opt.name[prefix.len()..]) }
+        else { opt.name.clone() }
+    if !stack_valid(q, name) { fail Problem { message: "Invalid patch name", path: move name } }
+    name
+}
+
+priv fn qimport_cleanup(root: std.os.DirFd, q: Q, name: [u8])
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let backup = join_path(q.pc, name)
+    if !qdir(root, backup) { return }
+    for active in q.applied {
+        if std.bytes.starts_with(active, qcat(name, "/", "")) || name.starts_with(qcat(active, "/", "")) { return }
+    }
+    let dir = parent_dir(root, backup, false)?
+    defer std.os.DirFd.close_quiet(move dir)
+    dir.remove_tree_at_bytes(backup[leaf_start(backup)..])?
+}
+
+priv fn qimport_copy(root: std.os.DirFd, fd: std.os.Fd, source: [u8], path: [u8])
+    needs { std.os.Libc, Posix, std.sys.Stdio, std.sys.Random } fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let st = fd.fstat()?
+    let mode = std.sys.stat_mode(st).to_u32()
+    if (mode & 0o170000) == 0o040000 {
+        qerr(qcat("cp: -r not specified; omitting directory '", source, "'\n"))?
+        fail std.os.Errno { code: std.os.EISDIR }
+    }
+    let target = qio_resolve(root, path, .Write)?
+    if target.mode != 0 {
+        let dest = root.fstatat_bytes(target.path, std.os.AT_SYMLINK_NOFOLLOW)?
+        if std.sys.stat_dev(st) == std.sys.stat_dev(dest) && std.sys.stat_ino(st) == std.sys.stat_ino(dest) {
+            qerr(qcat("cp: '", source, qcat("' and '", path, "' are the same file\n")))?
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        let image = Image { exists: true, mode: target.mode, data: read_data(fd, false)? }
+        save(root, target.path, image, false, 65536, 0)?
+        return
+    }
+    // Let openat apply the umask to a new copy. save restores the exact mode.
+    let dir = parent_dir(root, target.path, true)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let tmp = qimport_temp(dir, read_data(fd, false)?, mode & 0o777)?
+    errdefer discard_temp(dir, tmp)
+    dir.rename_at_bytes(tmp, dir, target.path[leaf_start(target.path)..])?
+}
+
+priv fn qimport_one(root: std.os.DirFd, q: Q, opt: QImportOptions, original: [u8], name: [u8], listed: bool) -> bool
+    needs { std.os.Libc, Posix, std.sys.Stdio, std.sys.Process, std.sys.Random }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let source = if original.starts_with("/") { bytes(original) } else { qcat(q.subdir, original, "") }
+    let path = qpatch(q, name)
+    let display = qdisplay(q, name)
+    // Only the explicit input may be absolute or contain "..".
+    let fd = root.open_at_bytes(source, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC, 0) ?? {
+        qerr(qcat("Patch ", original, " does not exist\n"))?
+        return false
+    }
+    defer std.os.close_quiet(move fd)
+    if qindex(q.applied, name) != q.applied.len() {
+        qerr(qcat("Patch ", display, " is applied\n"))?
+        return false
+    }
+    if listed {
+        if source == path {
+            qerr(qcat("Patch ", display, " already exists in series.\n"))?
+            return false
+        }
+        if !opt.force {
+            qerr(qcat("Patch ", display, " exists. Replace with -f.\n"))?
+            return false
+        }
+        if opt.keep != 'n' {
+            let old = qread_patch(root, q, path)?
+            let raw = read_data(fd, false)?
+            let tool = qio_tool(source)
+            let incoming = if tool.is_empty() { move raw } else { qio_filter(tool, source, raw, true)? }
+            let .Some(merged) = qimport_merge(root, old, move incoming, opt.keep)? else { return false }
+            qerr(qcat("Replacing patch ", display, " with new version\n"))?
+            qwrite(root, path, merged)?
+            return true
+        }
+        qerr(qcat("Replacing patch ", display, " with new version\n"))?
+    } else if qexists(root, path) {
+        qout(qcat("Importing patch ", display, "\n"))?
+    } else {
+        qout(qcat("Importing patch ", original, qcat(" (stored as ", display, ")\n")))?
+    }
+    if source != path { qimport_copy(root, fd, source, path)? }
+    true
+}
+
+priv fn q_import(root: std.os.DirFd, q: Q, cmd: [u8], args: [Vec<u8>]) -> u8
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let header = std.bytes.eq(cmd, "header")
+    let .Some(opt) = qimport_options(header, args)? else { let _ = qhelp(cmd)?; return 1 }
+    if header { return qimport_header(root, q, opt)? }
+    if !opt.name.is_empty() && opt.files.len() > 1 {
+        qerr("Option `-P' can only be used when importing a single patch\n")?
+        return 1
+    }
+    let inserted: Vec<Vec<u8>> = []
+    let lines: Vec<u8> = []
+    let before: Vec<u8> = []
+    if q.applied.len() < q.names.len() { before = q.names[q.applied.len()].clone() }
+    for source in opt.files {
+        let name = qimport_name(q, opt, source)?
+        let listed = qindex(q.names, name) < q.names.len() || qindex(inserted, name) < inserted.len()
+        let imported = qimport_one(root, q, opt, source, name, listed) catch {
+            std.os.Errno { .. } => {
+                qerr(qcat("Failed to import patch ", qdisplay(q, name), "\n"))?
+                return 1
+            },
+            _ => ?,
+        }
+        if !imported { return 1 }
+        if !listed {
+            // qinsert uses offsets in the original series. Keep earlier successes on a later failure.
+            if !lines.is_empty() { lines.push('\n') }
+            lines.push_bytes(name)
+            if !opt.strip.is_empty() { lines.push_bytes(" -p"); lines.push_bytes(opt.strip) }
+            if opt.reverse { lines.push_bytes(" -R") }
+            let updated = qinsert(q, lines, before)
+            if !std.bytes.ends_with(updated, "\n") { updated.push('\n') }
+            qput(root, q.series, updated) catch {
+                std.os.Errno { .. } => {
+                    qerr(qcat("Failed to insert patch ", qdisplay(q, name), " into file series\n"))?
+                    return 1
+                },
+            }
+            inserted.push(name.clone())
+        }
+        qimport_cleanup(root, q, name)?
+    }
+    0
+}
