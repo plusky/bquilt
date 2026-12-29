@@ -30,7 +30,7 @@ test "refresh preserves series comments, normalizes reverse entries and incremen
 
 test "diff orders tracked files by the saved patch then appends newly tracked names in byte order" {
     let data = b"intro\n\n--- \"a/z z\"\tdate\n+++ \"b/z z\"\tdate\n@@ -1 +1 @@\n-old\n+new\n*** a/d\n--- /dev/null\n***************\n*** 1 ****\n- old\n--- 0 ----\n"
-    let files = provide { std.sys.Host } { qd_order([b"b", b"d", b"a", b"z z"], qd_parts(data, 1))? }
+    let files = provide { std.sys.Host } { qd_order([b"b", b"d", b"a", b"z z"], qd_parts(data, 1, ""))? }
     assert std.bytes.eq(files[0], "z z") && std.bytes.eq(files[1], "d")
     assert std.bytes.eq(files[2], "a") && std.bytes.eq(files[3], "b")
     assert std.bytes.eq(qd_header(data), "intro\n\n")

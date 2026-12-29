@@ -169,10 +169,12 @@ priv fn pop_backups(root: std.os.DirFd, q: Q, name: [u8], force: bool) -> PopPla
     let entry = qentry(q, name)
     let options = QPush { force }
     qseries_options(q, qindex(q.names, name), mut options, mut entry)?
+    for file in plan.files { qcheck_directory(options.directory, file.path)? }
     let raw = qread_patch(root, q, qpatch(q, name))?
     let patch = qparse(raw, entry.strip) catch {
         BadPatch { .. } => { plan.failed = true; return plan },
     }
+    qscope_patch(mut patch, options.directory)
     for file in patch.files {
         qtarget(q, file.old)?
         qtarget(q, file.new)?
@@ -293,9 +295,10 @@ priv fn pop_fold(root: std.os.DirFd, q: Q, opt: PopArgs) -> u8
         BadPatch { at, reason } => fail Problem { message: "$reason at byte $at" },
     }
     if patch.files.is_empty() && !input.is_empty() { fail Problem { message: "Invalid patch input" } }
+    let directory = qseries_directory(q, qindex(q.names, name))?
     for file in patch.files {
-        if !file.old.is_empty() { let _ = pop_target(q, file.old, true)? }
-        if !file.new.is_empty() { let _ = pop_target(q, file.new, true)? }
+        if !file.old.is_empty() { qcheck_directory(directory, pop_target(q, file.old, true)?)? }
+        if !file.new.is_empty() { qcheck_directory(directory, pop_target(q, file.new, true)?)? }
         for h in file.hunks {
             if h.old_line >= std.i64.MAX.to_u64() || h.new_line >= std.i64.MAX.to_u64() {
                 fail Problem { message: "Hunk line number out of range" }
@@ -306,7 +309,7 @@ priv fn pop_fold(root: std.os.DirFd, q: Q, opt: PopArgs) -> u8
     defer std.os.DirFd.close_quiet(move dir)
     let options = QPush { quiet: opt.quiet, force: opt.force, rejects: true }
     let entry = Entry { name: name.clone(), reverse: opt.reverse }
-    qpatch_options(mut options, mut entry, qenv("QUILT_PATCH_OPTS"))?
+    qpatch_defaults(mut options, mut entry)?
     let staged = qpush_stage(dir, q, patch, input, entry.reverse, options)?
     qout(staged.messages)?
     for reject in staged.rejects {

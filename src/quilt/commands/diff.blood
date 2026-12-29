@@ -6,6 +6,7 @@ priv struct QDiffOptions {
     first: Vec<u8> = [],
     files: Vec<Vec<u8>> = [],
     strip: Vec<u8> = [],
+    directory: Vec<u8> = [],
     format: Vec<u8> = b"-u",
     relative: bool = false,
     fork: Vec<u8> = [],
@@ -160,7 +161,7 @@ priv struct QDiffPart {
     context: bool,
 }
 
-priv fn qd_parts(data: [u8], strip: u64) -> Vec<QDiffPart> {
+priv fn qd_parts(data: [u8], strip: u64, directory: [u8]) -> Vec<QDiffPart> {
     let parts: Vec<QDiffPart> = []
     let at: u64 = 0
     while at < data.len() {
@@ -178,6 +179,10 @@ priv fn qd_parts(data: [u8], strip: u64) -> Vec<QDiffPart> {
         let old = strip_path(filename(a, mut p), strip)
         p = 4
         let new = strip_path(filename(b, mut p), strip)
+        if directory.len() != 0 {
+            if !old.is_empty() { old = qcat(directory, old, "") }
+            if !new.is_empty() { new = qcat(directory, new, "") }
+        }
         parts.push(QDiffPart { old, new, start: end, context })
         at = end
     }
@@ -226,12 +231,14 @@ priv fn qd_pairs(root: std.os.DirFd, q: Q, o: QDiffOptions, first: u64, last: u6
             else if i == last + 1 { files = qd_order(move files, parts)? }
             else {
                 let source = qread_patch(root, q, qpatch(q, patch))?
-                files = qd_order(move files, qd_parts(source, qentry(q, patch).strip))?
+                let directory = qseries_directory(q, qindex(q.names, patch))?
+                files = qd_order(move files, qd_parts(source, qentry(q, patch).strip, directory))?
             }
         }
         for file in files {
             if !wanted.is_empty() && !wanted.contains(file) { continue }
             if names.contains(file) { continue }
+            qcheck_directory(o.directory, file)?
             if !safe_path(file) || file == q.pc || std.bytes.starts_with(file, qcat(q.pc, "/", "")) ||
                 (o.trim && (file == q.series || std.bytes.starts_with(file, qcat(q.patches, "/", "")))) {
                 fail Problem { message: "Unsafe path", path: file.clone() }
@@ -285,6 +292,7 @@ priv fn qd_relative(root: std.os.DirFd, q: Q, move entry: Entry, data: [u8], par
             fail Problem { message: if context { "Invalid context diff" } else { "Invalid unified diff" } }
         },
     }
+    qscope_patch(mut patch, opt.directory)
     for pair in mut pairs {
         let image = read_image(root, pair.old, false)?
         if image.mode & 0o170000 != 0o100000 { fail Problem { message: "Invalid backup", path: pair.old.clone() } }
@@ -437,11 +445,12 @@ priv fn qd_diff(root: std.os.DirFd, o: QDiffOptions, base: [u8], pair: QDiffPair
     }
     let zero = std.bytes.eq(o.strip, "0")
     let ab = std.bytes.eq(o.strip, "ab")
-    let index = if zero { pair.file.clone() }
-        else if ab { join_path("b", pair.file) } else { join_path(base, pair.file) }
-    let orig = if ab { join_path("a", pair.file) }
-        else if !zero { qcat(base, ".orig/", pair.file) }
-        else if std.bytes.eq(new, "/dev/null") { pair.file.clone() } else { qcat(pair.file, ".orig", "") }
+    let file = pair.file[o.directory.len()..]
+    let index = if zero { bytes(file) }
+        else if ab { join_path("b", file) } else { join_path(base, file) }
+    let orig = if ab { join_path("a", file) }
+        else if !zero { qcat(base, ".orig/", file) }
+        else if std.bytes.eq(new, "/dev/null") { bytes(file) } else { qcat(file, ".orig", "") }
     let argv: Vec<Vec<u8>> = [b"diff"]
     qd_words(mut argv, qenv("QUILT_DIFF_OPTS"))
     argv.push(o.format.clone())
@@ -840,7 +849,9 @@ priv fn qd_run(root: std.os.DirFd, q: Q, args: [Vec<u8>], refresh: bool) -> u8
         return 1
     }
     let patch = qread_patch(root, q, qpatch(q, name))?
-    let parts = qd_parts(patch, entry.strip)
+    let directory = qseries_directory(q, qindex(q.names, name))?
+    let parts = qd_parts(patch, entry.strip, directory)
+    if refresh { o.directory = move directory }
     let pairs = qd_pairs(root, q, o, first, last, parts)?
     let stage = if o.relative { qd_temp(root)? } else { [] }
     defer { if !stage.is_empty() { root.remove_tree_at_bytes(stage) ?? {} } }

@@ -109,6 +109,162 @@ test "diff -z and revert replay whitespace matching from the series" {
     }
 }
 
+test "series directory scopes push, replay, refresh and pop to the same file" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let base = qd_temp(root)?
+        defer root.remove_tree_at_bytes(base)?
+        let dir = join_path(base, "sub")
+        let top = join_path(base, "f")
+        let file = join_path(dir, "f")
+        let q = Q { pc: join_path(base, ".pc"), patches: join_path(base, "patches") }
+        q.series = qpatch(q, "series")
+        let line = qcat("one -p0 -d ", dir, " # keep\n")
+        qput(root, q.series, line)?
+        qput(root, qpatch(q, "one"), "--- f.orig\n+++ f\n@@ -1 +1 @@\n-old\n+new\n")?
+        qput(root, file, "old\n")?
+        qput(root, top, "old\n")?
+        qload(root, mut q, "push")?
+        assert q_push(root, q, "push", [])? == 0
+        assert load(root, file, false)?.data == b"new\n"
+        assert load(root, qbackup(q, "one", file), false)?.data == b"old\n"
+        qload(root, mut q, "diff")?
+        let diff = qd_test_call(root, q, false, [b"-z"])?
+        assert diff.code == 0 && diff.out.is_empty()
+        qput(root, file, "edited\n")?
+        assert q_edit(root, q, "revert", [file.clone()])? == 0
+        assert load(root, file, false)?.data == b"new\n"
+        qput(root, file, "last\n")?
+        assert qd_test_call(root, q, true, [b"--no-index", b"--no-timestamps"])?.code == 0
+        assert std.bytes.eq(qread(root, qpatch(q, "one"))?, "--- f.orig\n+++ f\n@@ -1 +1 @@\n-old\n+last\n")
+        assert qread(root, q.series)? == line
+        assert q_pop(root, q, "pop", [])? == 0
+        assert load(root, file, false)?.data == b"old\n"
+        qload(root, mut q, "push")?
+        assert q_push(root, q, "push", [])? == 0
+        assert load(root, file, false)?.data == b"last\n"
+        assert load(root, top, false)?.data == b"old\n"
+    }
+}
+
+test "series directory never falls back to a matching file in the root" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q {}
+        qput(root, q.series, b"one -p0 -d sub\ntwo --directory=raw/\xff\nthree -Vnumbered # -d sub\n")?
+        qput(root, "patches/one", "--- f.orig\n+++ f\n@@ -1 +1 @@\n-old\n+new\n")?
+        qput(root, "patches/two", "--- /dev/null\n+++ b/add\n@@ -0,0 +1 @@\n+made\n")?
+        qput(root, "patches/three", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+root\n")?
+        qput(root, "f", "old\n")?
+        qput(root, "sub/f", "old\n")?
+        qmkdir(root, b"raw/\xff")?
+        qload(root, mut q, "push")?
+        assert query_expect(root, q, "files", [b"two"], 0, b"raw/\xff/add\n", "")?
+        assert query_expect(root, q, "patches", [b"sub/f"], 0, "one\n", "")?
+        assert query_expect(root, q, "patches", [b"f"], 0, "three\n", "")?
+        assert q_push(root, q, "push", [b"-a"])? == 0
+        assert load(root, "f", false)?.data == b"root\n"
+        assert load(root, "sub/f", false)?.data == b"new\n"
+        assert load(root, b"raw/\xff/add", false)?.data == b"made\n"
+        assert !qexists(root, "add") && !qexists(root, ".pc/one/f")
+        qload(root, mut q, "pop")?
+        assert q_pop(root, q, "pop", [b"-a"])? == 0
+        assert load(root, "sub/f", false)?.data == b"old\n"
+        assert load(root, "f", false)?.data == b"old\n"
+        assert !qexists(root, b"raw/\xff/add")
+    }
+}
+
+test "series directory rejects unsafe or missing directories before any push" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "sub/f", "old\n")?
+        qput(root, "f", "old\n")?
+        qput(root, "patches/one", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n")?
+        save(root, "link", Image { exists: true, mode: 0o120000, data: b"sub" }, true, 4096, 0)?
+        for arg in ["-d", "-d # comment", "--directory=", "-d /", "-d ../sub", "-d sub/..",
+                    "-dlink", "-d missing", "-d patches", "-d .pc", "-d sub -d sub", "--di=sub", "-sdsub"] {
+            let q = Q {}
+            let line = qcat("one\ntwo ", arg, "\n")
+            qput(root, q.series, line)?
+            qload(root, mut q, "push")?
+            let rejected: Option<u8> = try q_push(root, q, "push", [b"-af"])
+            assert rejected.is_none()
+            assert !qexists(root, ".pc") && qread(root, q.series)? == line
+            assert load(root, "f", false)?.data == b"old\n"
+            assert load(root, "sub/f", false)?.data == b"old\n"
+        }
+    }
+}
+
+test "series directory survives rollback and rejects out-of-scope additions as a group" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q {}
+        qmkdir(root, "sub")?
+        qput(root, q.series, "one -dsub\n")?
+        qput(root, "patches/one", "--- /dev/null\n+++ b/dir/f\n@@ -0,0 +1 @@\n+new\n")?
+        qload(root, mut q, "push")?
+        qmkdir(root, ".pc/applied-patches")?
+        let failed: Option<u8> = try q_push(root, q, "push", [])
+        assert failed.is_none()
+        assert qdir(root, "sub") && !qexists(root, "sub/dir") && !qexists(root, ".pc/one")
+        let pc = root.open_dir_at_nofollow_bytes(".pc")?
+        defer std.os.DirFd.close_quiet(move pc)
+        pc.unlink_at_bytes("applied-patches", std.os.AT_REMOVEDIR)?
+        assert q_push(root, q, "push", [])? == 0
+        qload(root, mut q, "add")?
+        let outside: Option<u8> = try q_edit(root, q, "add", [b"sub/other", b"elsewhere"])
+        assert outside.is_none()
+        assert !qexists(root, ".pc/one/sub/other") && !qexists(root, ".pc/one/elsewhere")
+        let input = b"--- a/dir/f\n+++ b/dir/f\n@@ -1 +1 @@\n-new\n+folded\n"
+        std.sys.Stdio.CaptureControl.feed(input)
+        let wrong: Option<u8> = try q_pop(root, q, "fold", [])
+        assert wrong.is_none() && !qexists(root, "dir")
+        q.subdir = b"sub/"
+        std.sys.Stdio.CaptureControl.feed(input)
+        assert q_pop(root, q, "fold", [])? == 0
+        assert qread(root, "sub/dir/f")? == b"folded\n"
+    }
+}
+
+test "series directory confines rejects and never retargets old backups" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q {}
+        qput(root, "f", "old\n")?
+        qput(root, "sub/f", "changed\n")?
+        qput(root, q.series, "one --directory ./sub/\n")?
+        qput(root, "patches/one", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n")?
+        qload(root, mut q, "push")?
+        assert q_push(root, q, "push", [b"--leave-rejects"])? == 1
+        assert qexists(root, "sub/f.rej") && !qexists(root, "f.rej")
+        assert !qexists(root, ".pc/one") && qread(root, "f")? == b"old\n"
+        qput(root, q.series, "one\n")?
+        qload(root, mut q, "push")?
+        assert q_push(root, q, "push", [])? == 0
+        qput(root, q.series, "one -d sub\n")?
+        qload(root, mut q, "pop")?
+        let failed: Option<u8> = try q_pop(root, q, "pop", [b"-f"])
+        assert failed.is_none() && qread(root, ".pc/applied-patches")? == b"one\n"
+        assert qread(root, ".pc/one/f")? == b"old\n" && qread(root, "f")? == b"new\n"
+        assert qread(root, "sub/f")? == b"changed\n"
+    }
+}
+
 test "resuming isolates a hard-linked log and refuses nested backup names before applying" {
     provide { std.sys.Host, std.os.Libc, Posix } {
         let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
@@ -174,7 +330,7 @@ test "an unwritable applied log rolls back staged files and newly created target
         let src = b"--- a/a\n+++ b/a\n@@ -1 +1 @@\n-initial\n+new\n--- /dev/null\n+++ b/sub/new\n@@ -0,0 +1 @@\n+new\n"
         let state = qpush_stage(root, q, qparse(src, 1)?, src, false, QPush {})?
         assert state.backups.len() == 2
-        assert (try qpush_commit(root, q, 0, state)).is_err()
+        assert (try qpush_commit(root, q, 0, state, "")).is_err()
         assert std.bytes.eq(load(root, "a", false)?.data, "initial\n")
         assert !qexists(root, ".pc/edit") && !qexists(root, "sub/new")
     }

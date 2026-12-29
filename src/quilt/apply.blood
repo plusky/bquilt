@@ -19,6 +19,7 @@ priv struct QPush {
     explicit_fuzz: bool = false,
     empty: bool = false,
     loose: bool = false,
+    directory: Vec<u8> = [],
 }
 
 priv fn qpush_color(colors: [u8], key: str, fallback: str) -> str {
@@ -92,8 +93,33 @@ priv fn qpush_args(args: [Vec<u8>]) -> QPush needs { Posix, std.sys.Env } fails 
     opt
 }
 
+priv fn qpatch_directory(value: [u8]) -> Vec<u8> fails { Problem } {
+    if value.len() == 0 || value[0] == '#' || value[0] == '-' {
+        fail Problem { message: "Missing patch directory" }
+    }
+    let start: u64 = 0
+    while value[start..].starts_with("./") { start += 2 }
+    let end = value.len()
+    while end > start && value[end - 1] == '/' { end -= 1 }
+    if (start != 0 && start == end) || std.bytes.eq(value[start..end], ".") { return [] }
+    if !safe_path(value[start..end]) { fail Problem { message: "Unsafe patch directory", path: bytes(value) } }
+    qcat(value[start..end], "/", "")
+}
+
+priv fn qcluster_directory(arg: [u8]) -> bool {
+    if !arg.starts_with("-") || arg.starts_with("--") { return false }
+    let required: [u8] = "pFiorDVBYzg"
+    for c in arg[1..] {
+        if c == 'd' { return true }
+        // An attached argument such as -Vnumbered ends the option cluster.
+        if required.find_byte(0, required.len(), c) < required.len() { break }
+    }
+    false
+}
+
 priv fn qpatch_options(mut opt: QPush, mut entry: Entry, opts: [u8]) fails { Problem } {
     let p: u64 = 0
+    let seen_dir = false
     while p < opts.len() {
         let arg = next_word(opts, mut p)
         if arg.len() == 0 || arg[0] == '#' { break }
@@ -101,25 +127,63 @@ priv fn qpatch_options(mut opt: QPush, mut entry: Entry, opts: [u8]) fails { Pro
         else if std.bytes.eq(arg, "-s") || std.bytes.eq(arg, "--silent") || std.bytes.eq(arg, "--quiet") { opt.quiet = true }
         else if std.bytes.eq(arg, "-l") || std.bytes.eq(arg, "--ignore-whitespace") { opt.loose = true }
         else if std.bytes.eq(arg, "-R") || std.bytes.eq(arg, "--reverse") { entry.reverse = true }
-        else if arg.starts_with("-F") || arg.starts_with("--fuzz=") || std.bytes.eq(arg, "--fuzz") {
+        else if arg.starts_with("-d") || std.bytes.eq(arg, "--directory") || arg.starts_with("--directory=") {
+            if seen_dir { fail Problem { message: "Multiple patch directories" } }
+            seen_dir = true
+            let value = if std.bytes.eq(arg, "-d") || std.bytes.eq(arg, "--directory") { next_word(opts, mut p) }
+                else if arg.starts_with("-d") { arg[2..] } else { arg[12..] }
+            opt.directory = qpatch_directory(value)?
+        } else if arg.starts_with("-F") || arg.starts_with("--fuzz=") || std.bytes.eq(arg, "--fuzz") {
             let v = if std.bytes.eq(arg, "-F") || std.bytes.eq(arg, "--fuzz") { next_word(opts, mut p) }
                 else if arg.starts_with("-F") { arg[2..] } else { arg[7..] }
             let .Some(n) = number(v) else { fail Problem { message: "Invalid fuzz factor" } }
             if !opt.explicit_fuzz { opt.fuzz = n }
+        } else if arg.starts_with("--di") || qcluster_directory(arg) {
+            fail Problem { message: "Unsupported patch directory option", path: bytes(arg) }
         }
     }
+}
+
+priv fn qpatch_defaults(mut opt: QPush, mut entry: Entry) needs { std.sys.Env } fails { Problem } {
+    qpatch_options(mut opt, mut entry, qenv("QUILT_PATCH_OPTS"))?
+    if !opt.directory.is_empty() { fail Problem { message: "Specify the patch directory in the series file" } }
 }
 
 priv fn qseries_options(q: Q, i: u64, mut opt: QPush, mut entry: Entry)
     needs { std.sys.Env } fails { Problem }
 {
-    qpatch_options(mut opt, mut entry, qenv("QUILT_PATCH_OPTS"))?
+    qpatch_defaults(mut opt, mut entry)?
+    qentry_options(q, i, mut opt, mut entry)?
+}
+
+priv fn qentry_options(q: Q, i: u64, mut opt: QPush, mut entry: Entry) fails { Problem } {
     if i >= q.positions.len() { return }
     let pos = q.positions[i]
     let line = q.raw[pos..line_end(q.raw, pos)]
     let at: u64 = 0
     let _ = next_word(line, mut at)
     qpatch_options(mut opt, mut entry, line[at..])?
+    if !opt.directory.is_empty() { qtarget(q, opt.directory[..opt.directory.len() - 1])? }
+}
+
+priv fn qseries_directory(q: Q, i: u64) -> Vec<u8> fails { Problem } {
+    let opt = QPush {}
+    let entry = Entry { name: [] }
+    qentry_options(q, i, mut opt, mut entry)?
+    move opt.directory
+}
+
+priv fn qcheck_directory(directory: [u8], file: [u8]) fails { Problem } {
+    if !file.starts_with(directory) { fail Problem { message: "File outside patch directory", path: bytes(file) } }
+}
+
+// Patch headers are directory-relative. Backups and work files are tree-relative.
+priv fn qscope_patch(mut patch: Patch, directory: [u8]) {
+    if directory.len() == 0 { return }
+    for file in mut patch.files {
+        if !file.old.is_empty() { file.old = qcat(directory, file.old, "") }
+        if !file.new.is_empty() { file.new = qcat(directory, file.new, "") }
+    }
 }
 
 priv fn qspace_line(mut out: Vec<u8>, data: [u8]) {

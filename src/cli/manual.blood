@@ -217,6 +217,10 @@ bquilt \-\-rapid push \-a \-\-dry\-run
 .TP
 .B patches/series
 Quilt patch names and per-patch options, in application order.
+Use
+.BI \-d " DIR"
+in a series entry to apply stripped paths under an existing directory
+relative to the stack root.
 .TP
 .B series
 Series for parallel push. Patch files default to the patches directory.

@@ -278,11 +278,12 @@ priv fn query_files(root: std.os.DirFd, q: Q, opt: QueryArgs, range: QueryRange)
         } else {
             let data = qread_patch(root, q, qpatch(q, name))?
             let strip = query_strip(q.raw, mut cursor, name)
+            let directory = qseries_directory(q, i)?
             let list: Vec<Vec<u8>> = []
             let at: u64 = 0
             while at < data.len() {
                 let file = query_header(data, mut at, strip)
-                if file.len() != 0 { list.push(bytes(file)) }
+                if file.len() != 0 { list.push(qcat(directory, file, "")) }
             }
             move list
         }
@@ -337,11 +338,14 @@ priv fn query_match(root: std.os.DirFd, q: Q, i: u64, files: [Vec<u8>], paths: [
     }
     let data = qread_patch(root, q, qpatch(q, name))?
     let strip = query_strip(q.raw, mut cursor, name)
+    let directory = qseries_directory(q, i)?
     let at: u64 = 0
     while at < data.len() {
         let file = query_header(data, mut at, strip)
         if file.len() == 0 { break }
-        if query_contains(files, file) { return true }
+        if directory.is_empty() {
+            if query_contains(files, file) { return true }
+        } else if query_contains(files, qcat(directory, file, "")) { return true }
     }
     false
 }

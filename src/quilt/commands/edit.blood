@@ -312,6 +312,7 @@ priv fn edit_revert(root: std.os.DirFd, q: Q, name: [u8], files: [EditFile]) -> 
     let patch = qparse(data, entry.strip) catch {
         BadPatch { .. } => fail Problem { message: "Cannot parse patch", path: qdisplay(q, name) },
     }
+    qscope_patch(mut patch, opt.directory)
     let status: u8 = 0
     for file in files {
         let image = edit_replay(root, q, entry, patch, file.path, opt)?
@@ -395,6 +396,10 @@ priv fn q_edit(root: std.os.DirFd, q: Q, cmd: [u8], args: [Vec<u8>]) -> u8
     if opt.invalid { return 1 }
     if std.bytes.eq(cmd, "snapshot") { return edit_snapshot(root, q, opt.delete)? }
     let patch = qfind(q, opt.patch, true)?
+    let directory = qseries_directory(q, qindex(q.names, patch))?
+    if !directory.is_empty() {
+        for arg in opt.files { qcheck_directory(directory, qpath(q, arg)?)? }
+    }
     let editor = std.bytes.eq(cmd, "edit") || std.bytes.eq(cmd, "vi")
     let add = editor || std.bytes.eq(cmd, "add")
     let revert = std.bytes.eq(cmd, "revert")

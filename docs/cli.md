@@ -84,6 +84,22 @@ shows the last applied patch. Use `push --leave-rejects` to inspect
 rejected hunks. With `push -f`, resolve rejects and run `refresh`
 before continuing.
 
+### Patches in a subdirectory
+
+In quilt mode, a line such as `fix.patch -p1 -d src` in `patches/series`
+applies `a/lib.c` to `src/lib.c`. The backup is `.pc/fix.patch/src/lib.c`.
+`refresh` keeps the directory option and writes paths relative to `src`.
+When adding files from the stack root, use their full paths, for example
+`bquilt add src/helper.c`.
+
+Use `-d DIR`, `-dDIR`, `--directory DIR` or `--directory=DIR` once per
+entry. The directory must exist under the stack root before `push`
+starts. Symlinks, parent traversal and stack metadata are refused.
+Putting a subdirectory in `QUILT_PATCH_OPTS` would make replay depend
+on the current environment, so bquilt rejects it. If an old stack has
+backups outside the recorded directory, even `pop -f` stops. Check the
+series against the backup paths before retrying.
+
 ### Apply a large series
 
 For a tree in `work/` with `work/series` and patch files under `patches/`:

@@ -14,7 +14,7 @@ priv fn qpush_backup(root: std.os.DirFd, path: [u8], backup: [u8], original: Ima
     std.os.futimens(fd.borrow().raw_fd(), times)?
 }
 
-priv fn qpush_undo(root: std.os.DirFd, state: State, count: u64) -> bool needs { std.os.Libc, Posix } {
+priv fn qpush_undo(root: std.os.DirFd, state: State, count: u64, directory: [u8]) -> bool needs { std.os.Libc, Posix } {
     let ok = true
     let i = count
     while i > 0 {
@@ -24,7 +24,11 @@ priv fn qpush_undo(root: std.os.DirFd, state: State, count: u64) -> bool needs {
         if f.existed { save(root, f.path, b.original, true, 65536, 0) ?? { ok = false } }
         else {
             qunlink(root, f.path) ?? { ok = false }
-            clean_dirs(root, f.path) ?? {}
+            if leaf_start(f.path) <= directory.len() { continue }
+            // A retry still needs the directory named by -d.
+            let base = parent_dir(root, qcat(directory, "x", ""), false) ?? { continue }
+            defer std.os.DirFd.close_quiet(move base)
+            clean_dirs(base, f.path[directory.len()..]) ?? {}
         }
     }
     ok
@@ -49,7 +53,7 @@ priv fn qpush_log(root: std.os.DirFd, q: Q, index: u64)
     std.os.write_all(fd, qcat(q.names[index], "\n", ""))?
 }
 
-priv fn qpush_commit(root: std.os.DirFd, q: Q, index: u64, state: State)
+priv fn qpush_commit(root: std.os.DirFd, q: Q, index: u64, state: State, directory: [u8])
     needs { std.os.Libc, Posix } fails { std.os.Errno }
 {
     let name = q.names[index]
@@ -62,7 +66,7 @@ priv fn qpush_commit(root: std.os.DirFd, q: Q, index: u64, state: State)
     let marker = qcat(base, "~refresh", "")
     let forced = state.failed == 0
     errdefer {
-        if qpush_undo(root, state, saved) {
+        if qpush_undo(root, state, saved, directory) {
             dir.remove_tree_at_bytes(leaf) ?? {}
             if forced { qunlink(root, marker) ?? {} }
         }
@@ -105,6 +109,7 @@ priv fn qpush_one(root: std.os.DirFd, q: Q, index: u64, defaults: QPush) -> bool
     let patch = qparse(src, entry.strip) catch {
         BadPatch { at, reason } => fail Problem { message: "$reason at byte $at", path: path.clone() },
     }
+    qscope_patch(mut patch, opt.directory)
     if patch.files.is_empty() && !src.is_empty() {
         qout("patch: **** Only garbage was found in the patch input.\n")?
         qout(qcat("Patch ", label, " does not apply (enforce with -f)\n"))?
@@ -127,7 +132,7 @@ priv fn qpush_one(root: std.os.DirFd, q: Q, index: u64, defaults: QPush) -> bool
         if opt.verbose { qpush_restore_messages(reversed)? }
         return false
     }
-    qpush_commit(root, q, index, state)?
+    qpush_commit(root, q, index, state, opt.directory)?
     if !qexists(root, path) { qout(qcat("Patch ", label, " does not exist; applied empty patch\n"))? }
     else if state.backups.is_empty() { qout(qcat("Patch ", label, " appears to be empty; applied\n"))? }
     else if state.failed == 0 { qout(qcat("Applied patch ", label, " (forced; needs refresh)\n"))? }
@@ -186,6 +191,17 @@ priv fn q_push(root: std.os.DirFd, q: Q, cmd: [u8], args: [Vec<u8>]) -> u8
             }
             pos = name.find_byte(pos + 1, name.len(), '/')
         }
+    }
+    for i in start..last {
+        let check = QPush {}
+        let entry = Entry { name: [] }
+        qseries_options(q, i, mut check, mut entry)?
+        let directory = move check.directory
+        if directory.is_empty() { continue }
+        let dir = parent_dir(root, qcat(directory, "x", ""), false) catch {
+            std.os.Errno { .. } => fail Problem { message: "Cannot open patch directory", path: move directory },
+        }
+        std.os.DirFd.close_quiet(move dir)
     }
     qdb(root, q)?
     for i in start..last {
