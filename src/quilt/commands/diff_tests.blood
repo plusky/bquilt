@@ -187,6 +187,53 @@ test "diff -z and refresh -z compare against the applied Git rename" {
     }
 }
 
+test "diff -z accepts a Git mode change and refresh -z keeps the applied mode" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let base = qd_temp(root)?
+        defer root.remove_tree_at_bytes(base)?
+        let q = qd_test_tree(root, base)?
+        let file = join_path(base, "tool")
+        let patch = qcat("diff --git a/", file, qcat(" b/", file, "\nold mode 100644\nnew mode 100755\n"))
+        qput(root, qpatch(q, "alpha.patch"), patch)?
+        qput(root, qbackup(q, "alpha.patch", file), "before\n")?
+        save(root, file, Image { exists: true, mode: 0o100755, data: b"before\n" }, true, 4096, 0)?
+        let clean = qd_test_call(root, q, false, [b"-z"])?
+        assert clean.code == 0 && clean.out.is_empty()
+        qput(root, file, "local\n")?
+        assert qd_test_call(root, q, true, [b"-z", b"--no-timestamps"])?.code == 0
+        let backup = read_image(root, qbackup(q, "alpha-2.patch", file), false)?
+        assert backup.mode == 0o100755 && backup.data == b"before\n"
+    }
+}
+
+test "refresh preserves the executable destination of a scoped Git rename on replay" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let base = qd_temp(root)?
+        defer root.remove_tree_at_bytes(base)?
+        let q = Q { pc: join_path(base, ".pc"), patches: join_path(base, "patches") }
+        let source = join_path(base, "f")
+        let dest = join_path(base, "h")
+        qput(root, qpatch(q, "series"), qcat("one -d ", base, "\n"))?
+        qput(root, qpatch(q, "one"), "diff --git a/f b/h\nrename from f\nrename to h\n")?
+        save(root, source, Image { exists: true, mode: 0o100751, data: b"saved\n" }, true, 4096, 0)?
+        qload(root, mut q, "push")?
+        assert q_push(root, q, "push", [])? == 0
+        qload(root, mut q, "refresh")?
+        qput(root, dest, "edited\n")?
+        assert qd_test_call(root, q, true, [b"-pab", b"--no-index", b"--no-timestamps"])?.code == 0
+        assert q_pop(root, q, "pop", [])? == 0
+        qload(root, mut q, "push")?
+        assert q_push(root, q, "push", [])? == 0
+        let restored = read_image(root, dest, false)?
+        assert restored.mode == 0o100751 && restored.data == b"edited\n"
+        assert !qexists(root, source)
+    }
+}
+
 test "diff -z and refresh -z replay successful hunks only on a forced patch" {
     provide { std.sys.Host, std.os.Libc, Posix } {
         let root = std.os.DirFd.open_dir_bytes(".")?

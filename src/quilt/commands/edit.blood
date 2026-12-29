@@ -283,6 +283,10 @@ priv fn edit_one(root: std.os.DirFd, q: Q, patch: [u8], file: EditFile, add: boo
     0
 }
 
+priv fn edit_metadata(diff: FilePatch) -> bool {
+    diff.rename || (diff.hunks.is_empty() && diff.binary.is_empty() && diff.old_mode != 0 && diff.new_mode != 0)
+}
+
 priv fn edit_replay(root: std.os.DirFd, q: Q, entry: Entry, patch: Patch, path: [u8], opt: QPush) -> Image
     needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
 {
@@ -303,9 +307,9 @@ priv fn edit_replay(root: std.os.DirFd, q: Q, entry: Entry, patch: Patch, path: 
         edits.push(i)
     }
     let image = if name.is_empty() { Image {} } else { read_image(root, qbackup(q, entry.name, name), false)? }
-    // A rename identifies a real source even when its backup has zero bytes.
-    let renamed = edits.any({ index => patch.files[index].rename })
-    if image.data.is_empty() && !renamed { image = Image {} }
+    // A rename or mode change identifies a real source even for a zero-byte backup.
+    let metadata = edits.any({ index => edit_metadata(patch.files[index]) })
+    if image.data.is_empty() && !metadata { image = Image {} }
     edits.reverse()
     for index in edits {
         let diff = patch.files[index]
@@ -317,7 +321,7 @@ priv fn edit_replay(root: std.os.DirFd, q: Q, entry: Entry, patch: Patch, path: 
         image.data = move result.data
         image.exists = !result.deleted
     }
-    if image.data.is_empty() && (!renamed || opt.empty) { image = Image {} }
+    if image.data.is_empty() && (!metadata || opt.empty) { image = Image {} }
     image
 }
 

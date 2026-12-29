@@ -288,7 +288,7 @@ priv fn qd_relative(root: std.os.DirFd, q: Q, move entry: Entry, data: [u8], par
             fail Problem { message: if context { "Invalid context diff" } else { "Invalid unified diff" } }
         },
     }
-    if parts.len() == 0 && !patch.files.any({ f => f.rename }) && qd_header(data).len() < data.len() {
+    if parts.len() == 0 && !patch.files.any({ f => edit_metadata(f) }) && qd_header(data).len() < data.len() {
         fail Problem { message: "Failed to patch temporary files" }
     }
     qscope_patch(mut patch, opt.directory)
@@ -429,6 +429,7 @@ priv fn qd_diff(root: std.os.DirFd, o: QDiffOptions, base: [u8], pair: QDiffPair
 {
     let old = qd_input(root, if o.reverse { pair.new } else { pair.old }, true)?
     let new = qd_input(root, if o.reverse { pair.old } else { pair.new }, !o.utility.is_empty())?
+    let added = o.refresh && std.bytes.eq(old, "/dev/null") && !std.bytes.eq(new, "/dev/null")
     if !o.utility.is_empty() {
         let check = qexec([b"diff", b"-q", b"--", old.clone(), new.clone()], "")?
         if check.code > 1 { qerr(check.err)?; return QResult { code: 1 } }
@@ -474,6 +475,17 @@ priv fn qd_diff(root: std.os.DirFd, o: QDiffOptions, base: [u8], pair: QDiffPair
         out.push_str("Index: ")
         out.push_bytes(qd_quote(index, true))
         out.push_str("\n===================================================================\n")
+    }
+    if added {
+        let mode = stack_regular(root, pair.new)? & 0o777
+        if (mode & 0o111) != 0 {
+            out.push_str("diff --git ")
+            out.push_bytes(qd_quote(if zero { bytes(file) } else { join_path("a", file) }, false))
+            out.push(' ')
+            out.push_bytes(qd_quote(if zero { bytes(file) } else { join_path("b", file) }, false))
+            out.push_str("\nnew file mode ")
+            write_mode(mut out, 0o100000 | mode)
+        }
     }
     out.push_bytes(result.out)
     if o.color { out = qd_paint(out, qenv("QUILT_COLORS")) }
