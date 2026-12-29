@@ -91,6 +91,41 @@ test "push keeps only the successful prefix, backups and rejected hunks" {
     }
 }
 
+test "push distinguishes saved rejects from those with a missing directory" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "patches/one", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-x\n+y\n--- a/sub/f\n+++ b/sub/f\n@@ -1 +1 @@\n-old\n+new\n")?
+        let entries = series("one\n")?
+        let log = Image {}
+        provide { std.sys.Stdio.Capture } {
+            assert !push(root, entries, mut log, Options { threads: 1 })?
+            let out = std.sys.Stdio.Capture.stdout_bytes()
+            let msg = "Bypassing reject \"sub/f.rej\" as directory doesn't exist\n"
+            assert std.bytes.find(out, 0, out.len(), msg) < out.len()
+            assert std.bytes.find(out, 0, out.len(), "Saving rejects to \"sub/f.rej\"") == out.len()
+            assert std.bytes.find(out, 0, out.len(), "Saving rejects to \"f.rej\"\n") < out.len()
+        }
+        assert std.bytes.ends_with(read_image(root, "f.rej", false)?.data, "-x\n+y\n")
+        assert !load(root, "sub/f.rej", false)?.exists
+        root.unlink_at_bytes("f.rej", 0)?
+        root.mkdir_at_bytes("f.rej", 0o700)?
+        provide { std.sys.Stdio.Capture } {
+            let code = try {
+                let _ = push(root, entries, mut log, Options { threads: 1, quiet: true })?
+                0i32
+            } catch {
+                std.os.Errno { code } => code,
+                _ => ?,
+            }
+            assert code == std.os.EISDIR
+            assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        }
+    }
+}
+
 test "a later batch sees earlier edits and backs up the right version" {
     provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
         for threads in [1u64, 4u64] {

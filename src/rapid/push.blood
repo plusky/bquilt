@@ -667,15 +667,14 @@ priv fn push(root: std.os.DirFd, entries: [Entry], mut applied: Image, opt: Opti
             if opt.dry_run { continue }
             for reject in s.rejects {
                 let image = Image { exists: true, data: reject.data.clone() }
+                let result = try save(root, reject.path, image, false, opt.buffer_size, 0)
+                let skipped = result is .Err(err) && err.code == std.os.ENOENT
                 if !opt.quiet {
-                    std.sys.Stdio.write_out("Saving rejects to \"")?
+                    std.sys.Stdio.write_out(if skipped { "Bypassing reject \"" } else { "Saving rejects to \"" })?
                     std.sys.Stdio.write_out(reject.path)?
-                    std.sys.Stdio.write_out("\"\n")?
+                    std.sys.Stdio.write_out(if skipped { "\" as directory doesn't exist\n" } else { "\"\n" })?
                 }
-                save(root, reject.path, image, false, opt.buffer_size, 0) catch {
-                    std.os.Errno { code } if code == std.os.ENOENT => { continue },
-                    _ => ?,
-                }
+                if !skipped { result? }
             }
         }
         // Replay only the successful prefix, so speculative changes never reach disk.

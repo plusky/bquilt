@@ -175,8 +175,9 @@ hunks that match in more than one place. `--threads N` overrides
 `RAPIDQUILT_THREADS`. `RAPIDQUILT_WRITE_BUFFER_SIZE` sets the write buffer
 size in bytes. See `bquilt --rapid push --help` for all options.
 
-On a hunk failure, bquilt saves changes through the last successful patch,
-writes `.rej` files and exits with status 1. `.pc/applied-patches` records
+On a hunk failure, bquilt writes `.rej` files, saves changes through the
+last successful patch and exits with status 1. It skips a reject if its
+parent directory does not yet exist. `.pc/applied-patches` records
 where to resume. By default, bquilt saves backups for the last 100 successful
 patches only on failure. Use `-b always --backup-count all` if you need to
 save the whole series. Choose quilt mode from the start for a reversible
