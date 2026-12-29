@@ -179,6 +179,15 @@ test "series directory never falls back to a matching file in the root" {
     }
 }
 
+test "attached series directory names may begin with a dash or hash" {
+    let opt = QPush {}
+    let entry = Entry { name: [] }
+    qpatch_options(mut opt, mut entry, "-d-drafts")?
+    assert opt.directory == b"-drafts/"
+    qpatch_options(mut opt, mut entry, "--directory=#build")?
+    assert opt.directory == b"#build/"
+}
+
 test "series directory rejects unsafe or missing directories before any push" {
     provide { PopTest, std.os.Libc, Posix } {
         let tmp = std.r#test.TempDir.with_prefix("bquilt-")?

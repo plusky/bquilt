@@ -225,7 +225,13 @@ priv fn qd_metadata(data: [u8], entry: Entry, directory: [u8], mut pairs: Vec<QD
         for pair in mut pairs {
             if pair.git || (pair.file != f.old && pair.file != f.new) { continue }
             pair.git = true
-            pair.existed = edit_source(f, entry.reverse) && (if entry.reverse { pair.file == f.new } else { pair.file == f.old })
+            // A later chmod may describe a file created earlier in this patch.
+            for first in patch.files {
+                if pair.file != first.old && pair.file != first.new { continue }
+                pair.existed = edit_source(first, entry.reverse) &&
+                    (if entry.reverse { pair.file == first.new } else { pair.file == first.old })
+                break
+            }
         }
     }
 }
@@ -305,7 +311,7 @@ priv fn qd_relative(root: std.os.DirFd, q: Q, move entry: Entry, data: [u8], par
             fail Problem { message: if context { "Invalid context diff" } else { "Invalid unified diff" } }
         },
     }
-    if parts.len() == 0 && !patch.files.any({ f => f.hunks.is_empty() && edit_metadata(f) }) && qd_header(data).len() < data.len() {
+    if parts.len() == 0 && !patch.files.any({ f => f.hunks.is_empty() }) && qd_header(data).len() < data.len() {
         fail Problem { message: "Failed to patch temporary files" }
     }
     qscope_patch(mut patch, opt.directory)

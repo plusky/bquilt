@@ -94,9 +94,6 @@ priv fn qpush_args(args: [Vec<u8>]) -> QPush needs { Posix, std.sys.Env } fails 
 }
 
 priv fn qpatch_directory(value: [u8]) -> Vec<u8> fails { Problem } {
-    if value.len() == 0 || value[0] == '#' || value[0] == '-' {
-        fail Problem { message: "Missing patch directory" }
-    }
     let start: u64 = 0
     while value[start..].starts_with("./") { start += 2 }
     let end = value.len()
@@ -130,8 +127,12 @@ priv fn qpatch_options(mut opt: QPush, mut entry: Entry, opts: [u8]) fails { Pro
         else if arg.starts_with("-d") || std.bytes.eq(arg, "--directory") || arg.starts_with("--directory=") {
             if seen_dir { fail Problem { message: "Multiple patch directories" } }
             seen_dir = true
-            let value = if std.bytes.eq(arg, "-d") || std.bytes.eq(arg, "--directory") { next_word(opts, mut p) }
+            let separate = std.bytes.eq(arg, "-d") || std.bytes.eq(arg, "--directory")
+            let value = if separate { next_word(opts, mut p) }
                 else if arg.starts_with("-d") { arg[2..] } else { arg[12..] }
+            if value.len() == 0 || (separate && (value[0] == '#' || value[0] == '-')) {
+                fail Problem { message: "Missing patch directory" }
+            }
             opt.directory = qpatch_directory(value)?
         } else if arg.starts_with("-F") || arg.starts_with("--fuzz=") || std.bytes.eq(arg, "--fuzz") {
             let v = if std.bytes.eq(arg, "-F") || std.bytes.eq(arg, "--fuzz") { next_word(opts, mut p) }

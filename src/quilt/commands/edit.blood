@@ -284,8 +284,8 @@ priv fn edit_one(root: std.os.DirFd, q: Q, patch: [u8], file: EditFile, add: boo
 }
 
 priv fn edit_metadata(diff: FilePatch) -> bool {
-    diff.rename || (diff.old_mode != 0 && diff.new_mode != 0) ||
-        (diff.hunks.is_empty() && diff.binary.is_empty() && (diff.new_file || diff.deleted_file))
+    diff.hunks.is_empty() || diff.rename || (diff.old_mode != 0 && diff.new_mode != 0) ||
+        (!diff.old_hash.is_empty() && (creates(diff) || deletes(diff)))
 }
 
 priv fn edit_source(diff: FilePatch, reverse: bool) -> bool {
@@ -312,7 +312,7 @@ priv fn edit_replay(root: std.os.DirFd, q: Q, entry: Entry, patch: Patch, path: 
         edits.push(i)
     }
     let image = if name.is_empty() { Image {} } else { read_image(root, qbackup(q, entry.name, name), false)? }
-    // A rename or mode change identifies a real source even for a zero-byte backup.
+    // Git metadata can distinguish a real empty file from a missing one.
     let metadata = edits.any({ index => edit_metadata(patch.files[index]) })
     edits.reverse()
     if image.data.is_empty() && (!metadata || !edit_source(patch.files[edits[0]], entry.reverse)) { image = Image {} }

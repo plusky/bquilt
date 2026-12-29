@@ -274,6 +274,78 @@ test "refresh and fork preserve Git modes and empty rename destinations through 
     }
 }
 
+test "refresh uses the original absence when a Git creation is followed by chmod" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let base = qd_temp(root)?
+        defer root.remove_tree_at_bytes(base)?
+        let q = Q { pc: join_path(base, ".pc"), patches: join_path(base, "patches") }
+        let file = join_path(base, "f")
+        qput(root, qpatch(q, "series"), qcat("one -d ", base, "\n"))?
+        qput(root, qpatch(q, "one"), qcat("diff --git a/f b/f\nnew file mode 100644\n",
+            "--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@\n+x\n",
+            "diff --git a/f b/f\nold mode 100644\nnew mode 100755\n"))?
+        qload(root, mut q, "push")?
+        assert q_push(root, q, "push", [])? == 0
+        qload(root, mut q, "refresh")?
+        assert qd_test_call(root, q, true, [b"--no-timestamps"])?.code == 0
+        assert q_pop(root, q, "pop", [])? == 0
+        assert !qexists(root, file)
+        qload(root, mut q, "push")?
+        assert q_push(root, q, "push", [])? == 0
+        let restored = read_image(root, file, false)?
+        assert restored.mode == 0o100755 && restored.data == b"x\n"
+    }
+}
+
+test "refresh preserves an empty source identified by a Git index" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let base = qd_temp(root)?
+        defer root.remove_tree_at_bytes(base)?
+        let q = Q { pc: join_path(base, ".pc"), patches: join_path(base, "patches") }
+        let file = join_path(base, "f")
+        qput(root, file, "")?
+        qput(root, qpatch(q, "series"), qcat("one -d ", base, "\n"))?
+        qput(root, qpatch(q, "one"), qcat("diff --git a/f b/f\n", "index e69de29..587be6b 100644\n",
+            "--- a/f\n+++ b/f\n@@ -0,0 +1 @@\n+x\n"))?
+        qload(root, mut q, "push")?
+        assert q_push(root, q, "push", [])? == 0
+        qload(root, mut q, "refresh")?
+        assert qd_test_call(root, q, true, [b"--no-timestamps"])?.code == 0
+        assert q_pop(root, q, "pop", [])? == 0
+        assert read_image(root, file, false)?.data.is_empty()
+    }
+}
+
+test "diff -z and revert replay a Git binary change to an empty file" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let base = qd_temp(root)?
+        defer root.remove_tree_at_bytes(base)?
+        let q = Q { pc: join_path(base, ".pc"), patches: join_path(base, "patches") }
+        let file = join_path(base, "f")
+        qput(root, file, "")?
+        qput(root, qpatch(q, "series"), qcat("one -d ", base, "\n"))?
+        qput(root, qpatch(q, "one"), qcat("diff --git a/f b/f\n",
+            "index e69de29bb2d1d6434b8b29ae775ad8c2e48c5391..be443394ae6e523b4d497af05d5a7d06c77d6abb 100644\n",
+            "GIT binary patch\nliteral 4\nLc$`a2Vn_x60}%ly\n\nliteral 0\nHc$@<O00001\n\n"))?
+        qload(root, mut q, "push")?
+        assert q_push(root, q, "push", [])? == 0
+        qload(root, mut q, "diff")?
+        let clean = qd_test_call(root, q, false, [b"-z"])?
+        assert clean.code == 0 && clean.out.is_empty()
+        qput(root, file, "local\n")?
+        assert q_edit(root, q, "revert", [file.clone()])? == 0
+        assert qread(root, file)? == b"ab\x00c"
+        assert q_pop(root, q, "pop", [])? == 0
+        assert read_image(root, file, false)?.data.is_empty()
+    }
+}
+
 test "diff -z and refresh -z replay successful hunks only on a forced patch" {
     provide { std.sys.Host, std.os.Libc, Posix } {
         let root = std.os.DirFd.open_dir_bytes(".")?

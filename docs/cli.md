@@ -93,7 +93,8 @@ When adding files from the stack root, use their full paths, for example
 `bquilt add src/helper.c`.
 
 Use `-d DIR`, `-dDIR`, `--directory DIR` or `--directory=DIR` once per
-entry. The directory must exist under the stack root before `push`
+entry. For names starting with `-` or `#`, attach the value, for example
+`--directory=-drafts`. The directory must exist under the stack root before `push`
 starts. Symlinks, parent traversal and stack metadata are refused.
 Putting a subdirectory in `QUILT_PATCH_OPTS` would make replay depend
 on the current environment, so bquilt rejects it. If an old stack has

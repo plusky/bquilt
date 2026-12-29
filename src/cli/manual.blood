@@ -234,6 +234,9 @@ Customize the patch directory, series name and metadata directory.
 .TP
 .BR QUILTRC ", " QUILT_PATCH_OPTS ", " QUILT_ COMMAND _ARGS
 Choose a configuration file, patch options and defaults for a command.
+Specify patch subdirectories with
+.BI \-d " DIR"
+in the series file so replay uses the same paths.
 Configuration files support assignments and variable expansion.
 Shell commands are not executed.
 .TP
