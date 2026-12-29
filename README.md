@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/plusky/bquilt/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/plusky/bquilt/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/plusky/bquilt)](https://github.com/plusky/bquilt/releases/latest)
+[![BloodPkg](https://bloodpkg.org/badge/plusky/bquilt.svg)](https://bloodpkg.org/pkg/plusky/bquilt/)
 
 bquilt manages patch stacks and applies large patch series in parallel.
 It implements the commands of [GNU quilt](https://savannah.nongnu.org/projects/quilt/)
