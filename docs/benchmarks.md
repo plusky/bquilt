@@ -4,7 +4,9 @@ bquilt had a lower median elapsed time in **all 40 configurations**.
 It finished first in 141 of 144 kernel pairs and all 24 synthetic pairs.
 On the kernel series, the median reduction ranged from 1.6% on eight
 x86_64 cores with Btrfs to 51.5% on ARM64 Btrfs with reflinks and 64
-unpinned workers. All three individual losses were on x86_64.
+unpinned workers. All three individual losses in that comparison were
+on x86_64. [Repeat runs](#x86_64-repeat-runs) show how often the order
+changed in those configurations.
 
 The kernel workload applies 67,062 patches to Linux 6.4. The patches
 contain 413,617,421 bytes. Both tools report loading 89,154 files
@@ -63,8 +65,8 @@ page cache. We did not flush caches or change host settings.
 - **Dry run:** `--dry-run` on a fresh hard-linked tree skips file saves,
   rejects, backups and the applied list.
 
-The kernel tests used four pairs per configuration. Within each set of
-four, rapidquilt ran first in pairs 1 and 4, bquilt in pairs 2 and 3.
+The original kernel tests used four pairs per configuration. In each
+set, rapidquilt ran first in pairs 1 and 4, bquilt in pairs 2 and 3.
 The order of configurations rotated. The synthetic tests used six pairs
 with each tool starting three times.
 
@@ -123,6 +125,43 @@ using 16 physical cores. The other two pairs that rapidquilt won were
 the fourth on tmpfs with 16 physical cores (34 ms) and the first on
 XFS with 16 SMT threads (9 ms). Across all 22 configurations, bquilt
 led by 1.6–24.6% on median elapsed time and won 85 of 88 pairs.
+
+#### x86_64 repeat runs
+
+We repeated just the three configurations where rapidquilt won a pair.
+We used the same executables, host, CPU masks and fresh hard-linked
+trees. We timed one configuration at a time without instrumentation.
+Each ran for four blocks of four pairs. In each block, rapidquilt
+started first in pairs 1 and 4, bquilt in pairs 2 and 3. These results
+are separate from the original comparison. Times are medians (ranges)
+in seconds, bquilt first.
+
+- **Btrfs, 8 workers on 8 cores:** 1.556 (1.432–1.676) vs 1.582 (1.484–1.678).
+  bquilt won 9/16 pairs.
+- **tmpfs, 16 workers on 16 cores:** 0.453 (0.406–0.552) vs 0.514 (0.473–0.649).
+  bquilt won 16/16 pairs.
+- **XFS, 16 SMT threads:** 0.507 (0.484–0.669) vs 0.596 (0.587–0.768).
+  bquilt won 12/16 pairs.
+
+On Btrfs, bquilt's median was 1.7% lower over all 16 pairs. In the
+third block of four pairs its median was 1.7% higher. A short run on
+this filesystem can put either tool first.
+
+We also [profiled](#linux-counters) eight more pairs per configuration.
+bquilt reached `Saving` first in all 24 pairs. It finished second twice,
+once on Btrfs and once on XFS. The interval from `Saving` to exit took
+bquilt 68 ms and 85 ms longer, respectively. We counted 264 thread
+samples in `xfs_buf_lock` during bquilt's slowest XFS save and 239
+during rapidquilt's. The other XFS saves had at most 51 each.
+The original timed runs had no sampler, so we cannot tell which waits
+occurred in those runs.
+
+We tested a larger write buffer on the same eight-core Btrfs workload.
+Raising `RAPIDQUILT_WRITE_BUFFER_SIZE` from `65536` to `1048576`
+reduced bquilt's `write` calls during saving from 30,651 to 24,924
+in eight instrumented pairs. In 16 separate pairs without instrumentation,
+the larger buffer won eight times. Median elapsed time was 1.606 seconds
+at 64 KiB and 1.609 seconds at 1 MiB. We kept the 64 KiB default.
 
 ### ARM64
 
@@ -545,10 +584,12 @@ taskset -c 0-63 perf stat -e cycles:u,instructions:u,branches:u,branch-misses:u 
 
 We used `perf_event_open` with inheritance enabled for the command's
 threads. The counters exclude kernel code. CPU seconds from `wait4`
-include user and system time across threads. We also sampled each
-thread's `stat`, `schedstat` and `wchan` under `/proc` about every
-15 ms, and recorded `getrusage` and `/proc/self/io` at progress
-messages. Sampling can miss short waits and short-lived threads.
+include user and system time across threads. We sampled each thread's
+`stat`, `schedstat` and `wchan` under `/proc`, waiting 15 ms between
+scans in the original comparison. For the x86_64 repeat profiles we
+ran the sampler on the other CPU socket and waited 5 ms between scans.
+We recorded `getrusage` and `/proc/self/io` at progress messages.
+Sampling can miss short waits and short-lived threads.
 The interval between the saving and arena messages includes writing
 the applied list in bquilt. rapidquilt writes it after the arena
 message. Whole-process measurements cover both.

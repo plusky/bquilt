@@ -251,13 +251,20 @@ same filesystem.
   on a virtual disk, and tmpfs.
 
 On the **67,062-patch Linux 6.4 series**, bquilt took **1.6–51.5% less
-time** by median across 36 configurations. It finished first in 141 of
-144 pairs. rapidquilt won one pair each on x86_64 Btrfs, tmpfs and XFS.
+time** by median across 36 configurations. In that comparison, it
+finished first in 141 of 144 pairs. rapidquilt won one pair each on
+x86_64 Btrfs, tmpfs and XFS.
 
 On hard-linked Btrfs trees, median times over four pairs were 1.469 vs
 1.643 seconds on x86_64 using eight cores with SMT and 5.343 vs 8.077
 seconds on ARM64 with 16 pinned workers. On ARM64 tmpfs with 64 pinned
 workers the same push took 0.606 vs 1.071 seconds.
+
+We ran [16 additional pairs](docs/benchmarks.md#x86_64-repeat-runs)
+in each of the three configurations where rapidquilt won a pair.
+bquilt won 9 pairs on Btrfs, 16 on tmpfs and 12 on XFS. On Btrfs with
+eight workers on eight cores, bquilt's median was 1.7% lower overall
+but 1.7% higher in one block of four pairs.
 
 In 22 separate kernel comparisons, **median peak RSS was 33–59% lower**
 with bquilt (0.84–1.37 vs 1.76–2.35 GiB). On ARM64 tmpfs bquilt still
