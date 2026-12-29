@@ -44,7 +44,11 @@ the original tools.
    both archive checksums in `.github/workflows/ci.yml`.
 2. Wait for `main` CI to build and verify all six packages. A manual
    dispatch runs the same checks and leaves a `release` artifact without
-   publishing or bumping the version.
+   publishing or bumping the version. Extract both archives from the
+   verified artifact. Include the output of
+   `sha256sum bquilt-X.Y.Z-linux-{arm64,x86_64}/bquilt` in a fenced code
+   block in the release notes, in that order. CI checks the rebuilt
+   executables against these hashes before publishing.
 3. On the tip of `main`, run `git tag -s vX.Y.Z` using an SSH signing key
    registered with the repository owner. Use `bquilt vX.Y.Z` as the
    subject, then a blank line and the release notes. Verify the signature

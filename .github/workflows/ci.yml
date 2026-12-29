@@ -236,6 +236,17 @@ jobs:
             | select(startswith("bquilt \($name)\n\n"))
             | ltrimstr("bquilt \($name)\n\n") | select(test("\\S"))
           ' tag.json > notes.md
+      - name: Match the rebuilt executables to the signed tag
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          for arch in arm64 x86_64; do
+            dir="bquilt-$VERSION-linux-$arch"
+            hash=$(tar -xOzf "dist/$dir.tar.gz" "$dir/bquilt" | sha256sum)
+            printf '%s  %s/bquilt\n' "${hash%% *}" "$dir"
+          done > binaries.sha256
+          grep -E '^[0-9a-f]{64}  bquilt-.*/bquilt$' notes.md | cmp - binaries.sha256
       - uses: geckonia/shared-ci-actions/sign-artifacts@a7424b4f38157a68e557bfd982ba442940e747ff # v3.2.0
         if: vars.GPG_PUBLIC_KEY != ''
         with:
