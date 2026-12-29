@@ -107,7 +107,8 @@ priv fn pop_replay(mut plan: PopPlan, patch: Patch, reverse: bool, opt: QPush) f
         let adding = if reverse { f.new.is_empty() || f.deleted_file || (deletes(f) && f.new_hash.is_empty()) }
             else { f.old.is_empty() || f.new_file || (creates(f) && f.old_hash.is_empty()) }
         // A zero-size backup is also used for a real empty file in a Git diff.
-        if !adding && !plan.files[src].touched && !plan.files[src].base.exists {
+        let existing = !adding || (edit_metadata(f) && edit_source(f, reverse))
+        if existing && !plan.files[src].touched && !plan.files[src].base.exists {
             plan.files[src].base.exists = true
             plan.files[src].result.exists = true
         }

@@ -284,7 +284,12 @@ priv fn edit_one(root: std.os.DirFd, q: Q, patch: [u8], file: EditFile, add: boo
 }
 
 priv fn edit_metadata(diff: FilePatch) -> bool {
-    diff.rename || (diff.hunks.is_empty() && diff.binary.is_empty() && diff.old_mode != 0 && diff.new_mode != 0)
+    diff.rename || (diff.old_mode != 0 && diff.new_mode != 0) ||
+        (diff.hunks.is_empty() && diff.binary.is_empty() && (diff.new_file || diff.deleted_file))
+}
+
+priv fn edit_source(diff: FilePatch, reverse: bool) -> bool {
+    if reverse { !diff.deleted_file && !diff.new.is_empty() } else { !diff.new_file && !diff.old.is_empty() }
 }
 
 priv fn edit_replay(root: std.os.DirFd, q: Q, entry: Entry, patch: Patch, path: [u8], opt: QPush) -> Image
@@ -309,8 +314,8 @@ priv fn edit_replay(root: std.os.DirFd, q: Q, entry: Entry, patch: Patch, path: 
     let image = if name.is_empty() { Image {} } else { read_image(root, qbackup(q, entry.name, name), false)? }
     // A rename or mode change identifies a real source even for a zero-byte backup.
     let metadata = edits.any({ index => edit_metadata(patch.files[index]) })
-    if image.data.is_empty() && !metadata { image = Image {} }
     edits.reverse()
+    if image.data.is_empty() && (!metadata || !edit_source(patch.files[edits[0]], entry.reverse)) { image = Image {} }
     for index in edits {
         let diff = patch.files[index]
         let result = qapply_file(diff, image, entry.reverse, opt)

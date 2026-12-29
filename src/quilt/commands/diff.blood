@@ -14,6 +14,7 @@ priv struct QDiffOptions {
     reverse: bool = false,
     sort: bool = false,
     index: bool = true,
+    git_headers: bool = false,
     timestamps: bool = true,
     color: bool = false,
     utility: Vec<Vec<u8>> = [],
@@ -211,6 +212,22 @@ priv struct QDiffPair {
     file: Vec<u8>,
     old: Vec<u8>,
     new: Vec<u8> = [],
+    git: bool = false,
+    existed: bool = false,
+}
+
+priv fn qd_metadata(data: [u8], entry: Entry, directory: [u8], mut pairs: Vec<QDiffPair>) {
+    if data.find(0, data.len(), "diff --git ") == data.len() { return }
+    let patch = qparse(data, entry.strip) ?? { return }
+    qscope_patch(mut patch, directory)
+    for f in patch.files {
+        if !edit_metadata(f) { continue }
+        for pair in mut pairs {
+            if pair.git || (pair.file != f.old && pair.file != f.new) { continue }
+            pair.git = true
+            pair.existed = edit_source(f, entry.reverse) && (if entry.reverse { pair.file == f.new } else { pair.file == f.old })
+        }
+    }
 }
 
 priv fn qd_pairs(root: std.os.DirFd, q: Q, o: QDiffOptions, first: u64, last: u64, parts: [QDiffPart]) -> Vec<QDiffPair>
@@ -288,7 +305,7 @@ priv fn qd_relative(root: std.os.DirFd, q: Q, move entry: Entry, data: [u8], par
             fail Problem { message: if context { "Invalid context diff" } else { "Invalid unified diff" } }
         },
     }
-    if parts.len() == 0 && !patch.files.any({ f => edit_metadata(f) }) && qd_header(data).len() < data.len() {
+    if parts.len() == 0 && !patch.files.any({ f => f.hunks.is_empty() && edit_metadata(f) }) && qd_header(data).len() < data.len() {
         fail Problem { message: "Failed to patch temporary files" }
     }
     qscope_patch(mut patch, opt.directory)
@@ -297,6 +314,8 @@ priv fn qd_relative(root: std.os.DirFd, q: Q, move entry: Entry, data: [u8], par
         if !edit_tracked(root, pair.old)? || image.mode & 0o170000 == 0o120000 {
             fail Problem { message: "Invalid backup", path: pair.old.clone() }
         }
+        pair.git = image.exists && image.data.is_empty()
+        pair.existed = pair.git
         // refresh -z needs a zero-byte backup for a missing file.
         image.exists = true
         pair.old = join_path(stage, pair.file)
@@ -427,7 +446,7 @@ priv fn qd_diff(root: std.os.DirFd, o: QDiffOptions, base: [u8], pair: QDiffPair
     needs { std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Env }
     fails { Problem, std.os.Errno, std.sys.IoError }
 {
-    let old = qd_input(root, if o.reverse { pair.new } else { pair.old }, true)?
+    let old = qd_input(root, if o.reverse { pair.new } else { pair.old }, !(o.refresh && pair.existed))?
     let new = qd_input(root, if o.reverse { pair.old } else { pair.new }, !o.utility.is_empty())?
     let added = o.refresh && std.bytes.eq(old, "/dev/null") && !std.bytes.eq(new, "/dev/null")
     if !o.utility.is_empty() {
@@ -469,22 +488,31 @@ priv fn qd_diff(root: std.os.DirFd, o: QDiffOptions, base: [u8], pair: QDiffPair
         qerr(qcat("Diff failed on file '", new, "', aborting\n"))?
         return QResult { code: 1 }
     }
-    if result.out.is_empty() { return QResult {} }
+    let before = if pair.existed && o.refresh { stack_regular(root, pair.old)? & 0o100777 } else { 0 }
+    let after = if added || (pair.git && o.refresh) { stack_regular(root, pair.new)? & 0o100777 } else { 0 }
+    let modes = if result.out.is_empty() { pair.git && before != after }
+        else if added { (after & 0o111) != 0 }
+        else { before != 0 && after != 0 && (before != after || qd_size(root, pair.old)? == 0) }
+    if result.out.is_empty() && !modes { return QResult {} }
     let out: Vec<u8> = []
     if o.index {
         out.push_str("Index: ")
         out.push_bytes(qd_quote(index, true))
         out.push_str("\n===================================================================\n")
     }
-    if added {
-        let mode = stack_regular(root, pair.new)? & 0o777
-        if (mode & 0o111) != 0 {
-            out.push_str("diff --git ")
-            out.push_bytes(qd_quote(if zero { bytes(file) } else { join_path("a", file) }, false))
-            out.push(' ')
-            out.push_bytes(qd_quote(if zero { bytes(file) } else { join_path("b", file) }, false))
-            out.push_str("\nnew file mode ")
-            write_mode(mut out, 0o100000 | mode)
+    if modes || o.git_headers {
+        out.push_str("diff --git ")
+        out.push_bytes(qd_quote(if zero { bytes(file) } else { join_path("a", file) }, false))
+        out.push(' ')
+        out.push_bytes(qd_quote(if zero { bytes(file) } else { join_path("b", file) }, false))
+        out.push('\n')
+        if modes && before != 0 {
+            out.push_str(if after == 0 { "deleted file mode " } else { "old mode " })
+            write_mode(mut out, before)
+        }
+        if modes && after != 0 {
+            out.push_str(if before == 0 { "new file mode " } else { "new mode " })
+            write_mode(mut out, after)
         }
     }
     out.push_bytes(result.out)
@@ -865,6 +893,9 @@ priv fn qd_run(root: std.os.DirFd, q: Q, args: [Vec<u8>], refresh: bool) -> u8
     let stage = if o.relative { qd_temp(root)? } else { [] }
     defer { if !stage.is_empty() { root.remove_tree_at_bytes(stage) ?? {} } }
     if o.relative { qd_relative(root, q, move entry, patch, parts, stage, mut pairs)? }
+    else if refresh { qd_metadata(patch, entry, o.directory, mut pairs) }
+    // A hunkless mode header otherwise consumes the next file's ---/+++ pair.
+    o.git_headers = refresh && !o.index && pairs.any({ pair => pair.git })
     let base = if std.bytes.eq(o.strip, "1") { qd_base()? } else { [] }
     let shadowed = false
     let body: Vec<u8> = []

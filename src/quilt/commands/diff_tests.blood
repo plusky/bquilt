@@ -234,6 +234,46 @@ test "refresh preserves the executable destination of a scoped Git rename on rep
     }
 }
 
+test "refresh and fork preserve Git modes and empty rename destinations through pop and push" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let patches: Vec<Vec<u8>> = [
+            b"diff --git a/f b/f\nold mode 100644\nnew mode 100755\n",
+            b"diff --git a/f b/h\nold mode 100644\nnew mode 100755\nrename from f\nrename to h\n",
+        ]
+        for i in 0..patches.len() {
+            let base = qd_temp(root)?
+            defer root.remove_tree_at_bytes(base)?
+            let q = Q { pc: join_path(base, ".pc"), patches: join_path(base, "patches") }
+            let source = join_path(base, "f")
+            let dest = join_path(base, if i == 0 { "f" } else { "h" })
+            qput(root, qpatch(q, "series"), qcat("one -d ", base, "\n"))?
+            qput(root, qpatch(q, "one"), qcat(patches[i], "diff --git a/g b/g\n",
+                "--- a/g\n+++ b/g\n@@ -1 +1 @@\n-old\n+new\n"))?
+            qput(root, join_path(base, "g"), "old\n")?
+            save(root, source, Image { exists: true, mode: 0o100644 }, true, 4096, 0)?
+            qload(root, mut q, "push")?
+            assert q_push(root, q, "push", [])? == 0
+            qload(root, mut q, "refresh")?
+            assert qd_test_call(root, q, true, [b"-pab", b"--no-index", b"--sort"])?.code == 0
+            assert !qread(root, qpatch(q, "one"))?.is_empty()
+            assert q_pop(root, q, "pop", [])? == 0
+            assert read_image(root, source, false)?.mode == 0o100644
+            qload(root, mut q, "push")?
+            assert q_push(root, q, "push", [])? == 0
+            assert read_image(root, dest, false)?.mode == 0o100755
+            qput(root, dest, "local\n")?
+            qload(root, mut q, "refresh")?
+            assert qd_test_call(root, q, true, [b"-z", b"--no-timestamps"])?.code == 0
+            qload(root, mut q, "pop")?
+            assert q_pop(root, q, "pop", [])? == 0
+            let restored = read_image(root, dest, false)?
+            assert restored.data.is_empty() && restored.mode == 0o100755
+        }
+    }
+}
+
 test "diff -z and refresh -z replay successful hunks only on a forced patch" {
     provide { std.sys.Host, std.os.Libc, Posix } {
         let root = std.os.DirFd.open_dir_bytes(".")?
