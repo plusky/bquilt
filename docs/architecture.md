@@ -1,8 +1,9 @@
 # Architecture
 
-`package.blood` defines one Linux executable, `bquilt.main`. All source
-files share the `bquilt` namespace. The directories group related code;
-tests live beside it in `*_tests.blood`.
+[`package.blood`](../package.blood) defines one Linux executable,
+`bquilt.main`. All source files share the `bquilt` namespace. The
+directories group related code; tests live beside it in `*_tests.blood`.
+See the [push diagram](../README.md#architecture) for an overview.
 
 ## From command line to patch
 
@@ -22,31 +23,150 @@ stack. Both draw on the command syntax and descriptions used for help.
 
 ## Reversible stacks
 
-`quilt/tree.blood` discovers the working root and loads the series and
-applied list into `Q`. `quilt/commands/push.blood` stages a patch before
-saving files, backups and stack metadata. `pop.blood` uses the backups
-to recover prior contents. `diff.blood` compares the recorded file
-versions with the working tree for `diff` and `refresh`.
+[`quilt/tree.blood`](../src/quilt/tree.blood) discovers the working root
+and loads the series and applied list into `Q`. The applied list identifies
+the next patch. Even `push -a` advances the stack one patch at a time.
+
+[`qpush_one`](../src/quilt/commands/push.blood) reads the patch and stages
+its edits in memory. An unmatched hunk can produce a reject file. By
+default the failed patch leaves the stack position unchanged. With `-f`,
+bquilt can save the matching hunks and mark the patch for `refresh`.
+
+`qpush_commit` saves the originals under `.pc/<patch>/` before changing
+the working files. It updates the applied list last. If a write fails,
+`qpush_undo` attempts to restore the files already changed. `pop` uses
+the backups to recover prior contents. `diff` and `refresh` use the
+same history to distinguish edits to different patches.
 
 When a command needs to reconstruct a file, `qseries_options` interprets
 the series entry, `qparse` handles quilt's additional patch formats, and
 `qapply_file` applies the change. Keep replay and push consistent when
 changing strip counts, reverse application, whitespace or fuzz handling.
+For a series entry with `-d`, `qscope_patch` prefixes the stripped names
+with the directory. Backups and work files use stack-relative paths.
+`refresh` removes the prefix from the patch labels.
 
 ## Parallel push
 
-`rapid/push.blood` groups edits by the paths they touch. Edits to one
-file run in series order; disjoint groups can run concurrently. A rename
-connects its source and destination. `stream_series` reads bounded batches,
-retaining file images across batches. When a patch joins groups that have
-already run independently, the full scheduler can replay the series.
-Verbose output and detailed failure analysis also use the full series.
+[`rapid`](../src/main.blood) checks the selected range against
+`.pc/applied-patches` and passes only the unapplied entries to
+[`push`](../src/rapid/push.blood). The unit of parallel work is a group
+of related paths. A single patch can contribute edits to several groups.
 
-Saving follows the last successful patch. The filesystem layer in
-`patch/files.blood` traverses parent directories by descriptor and
-replaces files atomically, preserving other hard links. On Btrfs,
-parallel push limits concurrent writers and uses exchange where available.
-Paths and patch contents stay as bytes throughout both workflows.
+Consider this series:
+
+| Patch | Changes |
+|---|---|
+| 1 | Edit `a.c` and `b.c` |
+| 2 | Rename `a.c` to `c.c` |
+| 3 | Edit `c.c` |
+
+One group applies all three changes to `a.c` and its new name `c.c` in
+order. A second group can apply the change to `b.c` independently. If
+patch 3 also edited `b.c` and failed on `c.c`, **neither edit from patch
+3** would be saved, even if the `b.c` worker finished first.
+
+### Memory and replay
+
+`stream_series` assigns edits to groups in series order. It waits for the
+workers to finish a batch before dropping its patch data. The next batch
+size depends on the number of file edits and input bytes in the previous
+one. It targets at most 256 MiB of patch data and caps the batch at
+32,768 patches. This is an estimate: a single large patch or a sudden
+increase in patch sizes can still take more memory.
+Each group retains file contents, modes and any requested backups across
+batches.
+
+Workers take one group at a time because neighboring files can have
+very different edit costs. `Tasks.Limited` caps the width of the
+mutable loop at the requested worker count. Blood 0.0.25 runs up to
+64 workers per parallel loop. Readers can look up unchanged path names
+in the map from the previous batch. The scheduler resolves new paths
+and renames in series order.
+
+A `ReadBlock` owns a byte buffer for up to 16 patches. A parallel reader
+initially reserves 2 KiB per patch in the block, up to 64 MiB of capacity
+across a 32,768-patch batch. The buffers grow as needed.
+[`parse_patch`](../src/patch/unified.blood) validates text hunks and
+records their byte ranges. The reader can grow the buffer without invalidating
+those offsets. `expand_hunks` builds line tables on the worker applying the
+edit, which frees them after use. Binary changes retain their Git object
+IDs. Single-worker batches build text hunks immediately. Verbose output
+and multiapply analysis keep the full parse, including hunk headings.
+Parallel cleanup frees patches in blocks of 16 and limits itself to half
+the requested workers to reduce contention in the allocator.
+
+For long files, [`exact_edits`](../src/patch/apply.blood) scans forward
+and checks nearby lines when the expected position misses. A tie favors
+the later line. The next hunk inherits the offset. If the scan cannot
+resolve the edit, `apply_indexed` retries against the original file with
+a line index for distant matches, overlapping context and fuzz.
+When the index is still valid and the replacement lines have the same
+byte lengths, `fixed_edits` checks all hunks before updating bytes in
+memory. A missing newline on either side invalidates the index.
+
+With one worker, copying a long file after every edit can dominate the
+run. For text edits on files of at least 8 KiB, `defer_edits` keeps
+ranges of the original bytes and a buffer of inserted text. It replaces
+the list of ranges only after every hunk matches. An exact match can
+span ranges. If a boundary could hide a better match, bquilt assembles
+the file and retries. Renames and requested backups also need the full
+file. A successful dry run can discard the ranges.
+
+On Linux, when at least 256 patches and 32 workers are requested, bquilt
+temporarily duplicates the working directory descriptor at a high number.
+This lets the kernel grow the descriptor table before workers start
+opening files together. A low descriptor limit simply skips this step.
+
+For 4,096 or more selected patches, `tune_heap` asks glibc to grow its
+arenas in larger steps to reduce page faults and allocator contention.
+It leaves the settings alone if `GLIBC_TUNABLES`, `MALLOC_MMAP_THRESHOLD_`,
+`MALLOC_TRIM_THRESHOLD_` or `MALLOC_TOP_PAD_` is set. This affects only
+the running process. Blood 0.0.25 also sets its own allocation thresholds
+early in the process, independently of bquilt.
+
+If a later patch connects two groups that already have separate histories,
+the streaming pass discards its in-memory results. The full scheduler
+reads the series, joins connected paths before applying any edits and
+replays each group in order. Verbose mode uses that scheduler from the
+start. It also handles warnings and failures that need earlier patches
+for diagnostics.
+
+### What reaches disk
+
+On a hunk failure the full scheduler finds the earliest failed patch,
+writes rejects and replays only the successful prefix for saving.
+`finish_push` saves the resulting files and requested backups before
+updating the applied list. `--dry-run` skips the rejects, saves and log
+update. A malformed patch stops parsing before the save phase.
+
+## Shared file operations
+
+Keep the series, patches and working files stable while a command runs.
+bquilt can finish a read as soon as it has the file size reported by
+`fstat`. It does not lock the tree against edits by other processes.
+
+Paths, patch text and file contents stay as bytes. The
+[filesystem layer](../src/patch/files.blood) resolves parent directories
+relative to an open directory descriptor and rejects symlink traversal.
+On Linux it can resolve a parent in one `openat2` call with
+`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`. For rapid saves it can reuse the
+root filesystem type when `RESOLVE_NO_XDEV` confirms the lookup stayed on
+the same mount. Across mounts it checks the actual destination directory.
+If `openat2` is unavailable or a parent is missing, bquilt walks the
+components with `O_NOFOLLOW`, creating directories only when requested.
+It writes a replacement beside its destination and renames it into place,
+so other hard links still point to the original inode.
+
+Rapid push interleaves groups during saving to spread writes across
+directories. It uses at most four concurrent writers on Btrfs and 64
+elsewhere, subject to the requested worker count. On Btrfs, exchanging
+a nonempty regular file with its replacement avoids starting writeback
+under the directory lock. If cleanup fails after an exchange,
+bquilt tries to put the original back. Ordinary rename handles
+filesystems without exchange support. Atomic replacement covers one path;
+an I/O failure during a parallel save can leave some files updated before
+the applied list changes.
 
 ## Distribution
 
@@ -54,4 +174,6 @@ CI builds once per architecture and runs that binary to generate manuals
 and completions. [`packaging/linux.sh`](../packaging/linux.sh) builds
 the DEB and invokes [`bquilt.spec`](../packaging/bquilt.spec) for the
 RPM. Both packages use the same archive and add command and manual
-symlinks. See [Contributing](../CONTRIBUTING.md) for release checks.
+symlinks. On a release tag, CI compares both rebuilt executables with
+the SHA-256 hashes in the signed tag before publishing the packages
+and their provenance. See [Contributing](../CONTRIBUTING.md#releases).
