@@ -204,12 +204,13 @@ priv fn q_push(root: std.os.DirFd, q: Q, cmd: [u8], args: [Vec<u8>]) -> u8
         std.os.DirFd.close_quiet(move dir)
     }
     qdb(root, q)?
+    let active = if opt.refresh { q.clone() } else { Q {} }
     for i in start..last {
         if !qpush_one(root, q, i, opt)? { return 1 }
         if opt.refresh {
-            let active = q.clone()
-            for j in start..=i { active.applied.push(q.names[j].clone()) }
+            active.applied.push(q.names[i].clone())
             if q_refresh(root, active, "refresh", qargs("refresh", []))? != 0 { return 1 }
+            if i + 1 < last { qload(root, mut active, cmd)? }
         }
         if !opt.quiet { qout("\n")? }
     }

@@ -165,6 +165,66 @@ test "revert reconstructs modified, deleted and created files at the saved patch
     }
 }
 
+test "revert uses the scoped rename source backup and changes only the requested name" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-edit-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q {}
+        qput(root, q.series, "one -d sub\n")?
+        qput(root, "patches/one", "diff --git a/f b/h\nrename from f\nrename to h\n")?
+        qput(root, "f", "root\n")?
+        qput(root, "h", "keep\n")?
+        let inputs: Vec<Vec<u8>> = [b"saved\n", b""]
+        for data in inputs {
+            let original = Image { exists: true, mode: 0o100751, data: data.clone() }
+            save(root, "sub/f", original, true, 4096, 0)?
+            qload(root, mut q, "push")?
+            assert q_push(root, q, "push", [])? == 0
+            qload(root, mut q, "revert")?
+            assert q_edit(root, q, "revert", [b"sub/h"])? == 0
+            assert qexists(root, "sub/h") && !qexists(root, "sub/f")
+            qput(root, "sub/f", "local\n")?
+            qput(root, "sub/h", "edited\n")?
+            assert q_edit(root, q, "revert", [b"sub/h"])? == 0
+            let restored = read_image(root, "sub/h", false)?
+            assert restored.data == data && restored.mode == original.mode
+            assert qread(root, "sub/f")? == b"local\n"
+            assert q_edit(root, q, "revert", [b"sub/f"])? == 0
+            assert !qexists(root, "sub/f") && read_image(root, "sub/h", false)?.data == data
+            assert qread(root, "f")? == b"root\n" && qread(root, "h")? == b"keep\n"
+            assert read_image(root, ".pc/one/sub/f", false)?.data == data
+            assert read_image(root, ".pc/one/sub/h", false)?.data.is_empty()
+            assert q_pop(root, q, "pop", [])? == 0
+            assert read_image(root, "sub/f", false)?.data == data && !qexists(root, "sub/h")
+        }
+    }
+}
+
+test "revert restores a missing destination through reversed renames and hunks" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-edit-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q {}
+        qput(root, q.series, "one -R\n")?
+        qput(root, "patches/one", "diff --git a/g b/h\nrename from g\nrename to h\n--- a/g\n+++ b/h\n@@ -1 +1 @@\n-before\n+after\ndiff --git a/f b/g\nrename from f\nrename to g\n")?
+        qput(root, "h", "after\n")?
+        qload(root, mut q, "push")?
+        assert q_push(root, q, "push", [])? == 0
+        assert qread(root, "f")? == b"before\n"
+        qunlink(root, "f")?
+        qload(root, mut q, "revert")?
+        assert q_edit(root, q, "revert", [b"f"])? == 0
+        assert qread(root, "f")? == b"before\n"
+        assert !qexists(root, "g") && !qexists(root, "h")
+        assert q_pop(root, q, "pop", [])? == 0
+        assert qread(root, "h")? == b"after\n" && !qexists(root, "f")
+    }
+}
+
 test "revert honors strip and reverse and never follows a replacement symlink" {
     provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bquilt-edit-")?

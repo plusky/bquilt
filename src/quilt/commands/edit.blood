@@ -284,12 +284,31 @@ priv fn edit_one(root: std.os.DirFd, q: Q, patch: [u8], file: EditFile, add: boo
 }
 
 priv fn edit_replay(root: std.os.DirFd, q: Q, entry: Entry, patch: Patch, path: [u8], opt: QPush) -> Image
-    needs { std.os.Libc, Posix } fails { std.os.Errno }
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
 {
-    let image = read_image(root, qbackup(q, entry.name, path), false)?
-    if image.data.is_empty() { image = Image {} }
-    for diff in patch.files {
-        if !std.bytes.eq(diff.old, path) && !std.bytes.eq(diff.new, path) { continue }
+    // Trace renames back to the original backup, then replay its edits in patch order.
+    let name = bytes(path)
+    let edits: Vec<u64> = []
+    let i = patch.files.len()
+    while i != 0 {
+        i -= 1
+        let diff = patch.files[i]
+        if diff.old != name && diff.new != name { continue }
+        if diff.rename && diff.old != diff.new {
+            let source = if entry.reverse { diff.new.view_of() } else { diff.old.view_of() }
+            if std.bytes.eq(name, source) { name.clear(); break }
+            qtarget(q, source)?
+            name = bytes(source)
+        }
+        edits.push(i)
+    }
+    let image = if name.is_empty() { Image {} } else { read_image(root, qbackup(q, entry.name, name), false)? }
+    // A rename identifies a real source even when its backup has zero bytes.
+    let renamed = edits.any({ index => patch.files[index].rename })
+    if image.data.is_empty() && !renamed { image = Image {} }
+    edits.reverse()
+    for index in edits {
+        let diff = patch.files[index]
         let result = qapply_file(diff, image, entry.reverse, opt)
         if result.failed && diff.hunks.is_empty() { continue }
         let mode = if entry.reverse { diff.old_mode } else { diff.new_mode }
@@ -297,7 +316,7 @@ priv fn edit_replay(root: std.os.DirFd, q: Q, entry: Entry, patch: Patch, path: 
         image.data = move result.data
         image.exists = !result.deleted
     }
-    if image.data.is_empty() { image = Image {} }
+    if image.data.is_empty() && (!renamed || opt.empty) { image = Image {} }
     image
 }
 

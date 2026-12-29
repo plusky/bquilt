@@ -1,0 +1,35 @@
+namespace bquilt
+
+test "push --refresh keeps earlier series edits with and without -d" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        for scoped in [true, false] {
+            let base = qd_temp(root)?
+            defer root.remove_tree_at_bytes(base)?
+            let q = Q { pc: join_path(base, ".pc"), patches: join_path(base, "patches") }
+            q.series = qpatch(q, "series")
+            let dir = join_path(base, "sub")
+            let file = join_path(dir, "f")
+            let path = if scoped { bytes("f") } else { file.clone() }
+            let opt = if scoped { qcat(" -d ", dir, "") } else { [] }
+            let one = qcat("# before\none", opt, "")
+            let two = qcat(" # keep\n\ntwo", opt, " -l")
+            let tail = b" # last\n# after"
+            qput(root, q.series, qcat(one, " -R", qcat(two, " -p1", tail)))?
+            let hunk = qcat("--- a/", path, qcat("\n+++ b/", path, "\n@@ -1 +1 @@\n-mid\n+"))
+            qput(root, qpatch(q, "one"), qcat(hunk, "old\n", ""))?
+            qput(root, qpatch(q, "two"), qcat(hunk, "end\n", ""))?
+            qput(root, file, "old\n")?
+            qload(root, mut q, "push")?
+            assert q_push(root, q, "push", [b"-a", b"--refresh"])? == 0
+            assert qread(root, file)? == b"end\n"
+            assert qread(root, join_path(q.pc, "applied-patches"))? == b"one\ntwo\n"
+            qload(root, mut q, "pop")?
+            assert q.raw == qcat(one, two, tail)
+            assert q_pop(root, q, "pop", [b"-a"])? == 0
+            assert qread(root, file)? == b"old\n"
+            assert !qexists(root, join_path(q.pc, "applied-patches"))
+        }
+    }
+}
