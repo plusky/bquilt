@@ -265,7 +265,9 @@ We ran [16 additional pairs](docs/benchmarks.md#x86_64-repeat-runs)
 in each of the three configurations where rapidquilt won a pair.
 bquilt won 9 pairs on Btrfs, 16 on tmpfs and 12 on XFS. On Btrfs with
 eight workers on eight cores, bquilt's median was 1.7% lower overall
-but 1.7% higher in one block of four pairs.
+but 1.7% higher in one block of four pairs. In a separate
+[12-round comparison](docs/benchmarks.md#writer-scheduling) on those
+eight cores, bquilt took 1.603 seconds on Btrfs and rapidquilt took 1.589.
 
 In 22 separate kernel comparisons, **median peak RSS was 33–59% lower**
 with bquilt (0.84–1.37 vs 1.76–2.35 GiB). On ARM64 tmpfs bquilt still

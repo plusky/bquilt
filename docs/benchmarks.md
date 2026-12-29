@@ -1,12 +1,14 @@
 # Parallel push benchmarks: bquilt 0.1.1 and rapidquilt 0.7.1
 
-bquilt had a lower median elapsed time in **all 40 configurations**.
+In the original comparison, bquilt had a lower median elapsed time
+in **all 40 configurations**.
 It finished first in 141 of 144 kernel pairs and all 24 synthetic pairs.
 On the kernel series, the median reduction ranged from 1.6% on eight
 x86_64 cores with Btrfs to 51.5% on ARM64 Btrfs with reflinks and 64
 unpinned workers. All three individual losses in that comparison were
-on x86_64. [Repeat runs](#x86_64-repeat-runs) show how often the order
-changed in those configurations.
+on x86_64. In [repeat runs](#x86_64-repeat-runs) the eight-core Btrfs
+result stayed close. In a [later comparison](#writer-scheduling),
+rapidquilt had a 14 ms median lead there.
 
 The kernel workload applies 67,062 patches to Linux 6.4. The patches
 contain 413,617,421 bytes. Both tools report loading 89,154 files
@@ -162,6 +164,59 @@ reduced bquilt's `write` calls during saving from 30,651 to 24,924
 in eight instrumented pairs. In 16 separate pairs without instrumentation,
 the larger buffer won eight times. Median elapsed time was 1.606 seconds
 at 64 KiB and 1.609 seconds at 1 MiB. We kept the 64 KiB default.
+
+### Writer scheduling
+
+We tested whether saving neighboring files on the same worker would
+reduce contention. Each of 12 rounds on x86_64 timed four programs:
+the published bquilt 0.1.1 binary, the original rapidquilt 0.7.1
+build, a local cross-build of the bquilt 0.1.1 tag, and a
+prototype built the same way with only the write schedule changed.
+Each ran once per round on a fresh hard-linked tree. We rotated the
+order so that each program ran first, second, third and fourth three
+times each. The timing runs had no instrumentation.
+
+These are the same two executables as in the main table, including
+the native CI build of bquilt. On Btrfs with eight cores the original
+medians were 1.548 vs 1.573 seconds. The order reversed here, and
+the change in bquilt's median exceeded the gap between the tools.
+Times below are medians (ranges) in seconds, bquilt first.
+
+- **Btrfs, 8 workers on 8 cores:** 1.603 (1.451–1.650) vs 1.589
+  (1.492–1.705). bquilt won 4/12 rounds against rapidquilt.
+- **XFS, 16 SMT threads:** 0.496 (0.485–0.606) vs 0.592 (0.582–0.726).
+  bquilt won 11/12 rounds against rapidquilt.
+
+We tested a different scheduling change on each filesystem, comparing
+each prototype with the local build of the tag:
+
+- **Btrfs:** To limit contention within a directory, each of four
+  writers took up to eight adjacent single-file groups sharing a
+  directory. The prototype took 1.494 (1.380–1.552) vs
+  1.536 (1.410–1.638) seconds. It beat both original binaries in
+  all 12 rounds but beat the local build in only 9/12.
+- **XFS:** To test batching alone, each of 16 writers took up to eight
+  adjacent groups across directory boundaries. The prototype took
+  0.507 (0.487–0.618) vs 0.491 (0.482–0.614) seconds and beat the
+  local build in 5/12 rounds.
+
+We profiled four more rounds per filesystem. Each prototype shortened
+the interval from `Saving` to `Arena` in two of four rounds compared
+with its local control. On XFS, we counted 250 thread samples in
+`xfs_buf_lock` during the slowest prototype save (269 ms).
+
+We repeated the Btrfs test with just the prototype and the local
+0.1.1 build on each host. Both used eight workers pinned to CPUs 0–7.
+In each block of four pairs the prototype ran first in pairs 2 and 3.
+These are separate, uninstrumented runs, prototype first below:
+
+- **x86_64:** 1.505 (1.428–1.622) vs 1.548 (1.406–1.693) seconds,
+  23/32 wins. The prototype had a lower median in all eight blocks.
+- **ARM64:** 5.510 (5.266–5.948) vs 5.827 (5.587–6.207) seconds,
+  7/8 wins.
+
+The prototype reduced median elapsed time by 2.8% on x86_64 and 5.4%
+on ARM64. This change is absent from the published 0.1.1 binaries.
 
 ### ARM64
 
