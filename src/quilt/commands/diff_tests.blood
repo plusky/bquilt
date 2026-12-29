@@ -150,6 +150,43 @@ test "refresh -z inserts before pending patches and saves the replayed state, in
     }
 }
 
+test "diff -z and refresh -z compare against the applied Git rename" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let rename = b"diff --git a/f b/h\nrename from f\nrename to h\n"
+        let tails: Vec<Vec<u8>> = [
+            b"",
+            b"--- a/f\n+++ b/h\n@@ -1 +1 @@\n-old\n+new\n",
+            b"diff --git a/g b/g\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-old\n+new\n",
+        ]
+        for tail in tails {
+            let base = qd_temp(root)?
+            defer root.remove_tree_at_bytes(base)?
+            let q = Q { pc: join_path(base, ".pc"), patches: join_path(base, "patches") }
+            let file = join_path(base, "h")
+            qput(root, qpatch(q, "series"), qcat("one -d ", base, "\n"))?
+            qput(root, qpatch(q, "one"), qcat(rename, tail, ""))?
+            qput(root, join_path(base, "f"), "old\n")?
+            qput(root, join_path(base, "g"), "old\n")?
+            qload(root, mut q, "push")?
+            assert q_push(root, q, "push", [])? == 0
+            qload(root, mut q, "diff")?
+            let saved = read_image(root, file, false)?.data
+            let clean = qd_test_call(root, q, false, [b"-z"])?
+            assert clean.code == 0 && clean.out.is_empty()
+            qput(root, file, "local\n")?
+            let args: Vec<Vec<u8>> = [b"-z", b"-pab", b"--no-index", b"--no-timestamps"]
+            let delta = qd_test_call(root, q, false, args)?
+            let hunk = qcat("@@ -1 +1 @@\n-", saved, "+local\n")
+            assert delta.code == 0 && std.bytes.ends_with(delta.out, hunk)
+            assert qd_test_call(root, q, true, args)?.code == 0
+            assert qread(root, qpatch(q, "one-2"))? == qcat("--- a/h\n+++ b/h\n", hunk, "")
+            assert qread(root, qbackup(q, "one-2", file))? == saved
+        }
+    }
+}
+
 test "diff -z and refresh -z replay successful hunks only on a forced patch" {
     provide { std.sys.Host, std.os.Libc, Posix } {
         let root = std.os.DirFd.open_dir_bytes(".")?

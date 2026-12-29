@@ -310,6 +310,7 @@ priv fn edit_replay(root: std.os.DirFd, q: Q, entry: Entry, patch: Patch, path: 
     for index in edits {
         let diff = patch.files[index]
         let result = qapply_file(diff, image, entry.reverse, opt)
+        if result.failed && !opt.force { fail Problem { message: "Failed to patch temporary files" } }
         if result.failed && diff.hunks.is_empty() { continue }
         let mode = if entry.reverse { diff.old_mode } else { diff.new_mode }
         if mode != 0 { image.mode = mode }
@@ -325,7 +326,7 @@ priv fn edit_revert(root: std.os.DirFd, q: Q, name: [u8], files: [EditFile]) -> 
     fails { Problem, std.os.Errno, std.sys.IoError }
 {
     let entry = qentry(q, name)
-    let opt = QPush {}
+    let opt = QPush { force: true }
     qseries_options(q, qindex(q.names, name), mut opt, mut entry)?
     let data = qread_patch(root, q, qpatch(q, name))?
     let patch = qparse(data, entry.strip) catch {

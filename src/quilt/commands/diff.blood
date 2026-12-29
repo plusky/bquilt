@@ -275,13 +275,9 @@ priv fn qd_relative(root: std.os.DirFd, q: Q, move entry: Entry, data: [u8], par
     needs { std.os.Libc, Posix, std.sys.Env }
     fails { Problem, std.os.Errno }
 {
-    let forced = qexists(root, qcat(join_path(q.pc, entry.name), "~refresh", ""))
-    let opt = QPush {}
+    let opt = QPush { force: qexists(root, qcat(join_path(q.pc, entry.name), "~refresh", "")) }
     let index = qindex(q.names, entry.name)
     qseries_options(q, index, mut opt, mut entry)?
-    if parts.len() == 0 && qd_header(data).len() < data.len() {
-        fail Problem { message: "Failed to patch temporary files" }
-    }
     let patch = qparse(data, entry.strip) catch {
         BadPatch { at, .. } => {
             let context = false
@@ -292,16 +288,17 @@ priv fn qd_relative(root: std.os.DirFd, q: Q, move entry: Entry, data: [u8], par
             fail Problem { message: if context { "Invalid context diff" } else { "Invalid unified diff" } }
         },
     }
+    if parts.len() == 0 && !patch.files.any({ f => f.rename }) && qd_header(data).len() < data.len() {
+        fail Problem { message: "Failed to patch temporary files" }
+    }
     qscope_patch(mut patch, opt.directory)
     for pair in mut pairs {
-        let image = read_image(root, pair.old, false)?
-        if image.mode & 0o170000 != 0o100000 { fail Problem { message: "Invalid backup", path: pair.old.clone() } }
-        for file in patch.files {
-            if file.hunks.is_empty() || (file.old != pair.file && file.new != pair.file) { continue }
-            let result = qapply_file(file, image, entry.reverse, opt)
-            if result.failed && !forced { fail Problem { message: "Failed to patch temporary files" } }
-            image.data = move result.data
+        let image = edit_replay(root, q, entry, patch, pair.file, opt)?
+        if !edit_tracked(root, pair.old)? || image.mode & 0o170000 == 0o120000 {
+            fail Problem { message: "Invalid backup", path: pair.old.clone() }
         }
+        // refresh -z needs a zero-byte backup for a missing file.
+        image.exists = true
         pair.old = join_path(stage, pair.file)
         save(root, pair.old, image, true, 65536, 0)?
     }
