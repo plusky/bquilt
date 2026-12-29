@@ -78,9 +78,10 @@ Each group retains file contents, modes and any requested backups across
 batches.
 
 Workers take one group at a time because neighboring files can have
-very different edit costs. `Tasks.Limited` caps the width of the
-mutable loop at the requested worker count. Blood 0.0.25 runs up to
-64 workers per parallel loop. Readers can look up unchanged path names
+very different edit costs. For each batch, `Tasks.Limited` caps the
+apply loop at the smaller of the requested worker count and the number
+of patches divided by eight, rounded up. Blood 0.0.25 runs up to 64
+workers per parallel loop. Readers can look up unchanged path names
 in the map from the previous batch. The scheduler resolves new paths
 and renames in series order.
 
@@ -93,8 +94,10 @@ those offsets. `expand_hunks` builds line tables on the worker applying the
 edit, which frees them after use. Binary changes retain their Git object
 IDs. Single-worker batches build text hunks immediately. Verbose output
 and multiapply analysis keep the full parse, including hunk headings.
-Parallel cleanup frees patches in blocks of 16 and limits itself to half
-the requested workers to reduce contention in the allocator.
+Parallel cleanup frees patches in blocks of 16. To reduce allocator
+contention, it uses at most half the batch's worker limit. For example,
+with `--threads 64`, a 256-patch batch can use up to 32 workers to apply
+edits and 16 to free the patches.
 
 For long files, [`exact_edits`](../src/patch/apply.blood) scans forward
 and checks nearby lines when the expected position misses. A tie favors
