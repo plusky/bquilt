@@ -43,6 +43,7 @@ priv struct FilePatch {
     new_file: bool = false,
     deleted_file: bool = false,
     hunks: Vec<Hunk> = [],
+    pending: Line = Line { start: 0, end: 0 },
     binary: Vec<BinaryHunk> = [],
 }
 
@@ -191,7 +192,10 @@ priv fn hunk_range(line: [u8], mut p: u64) -> Option<(u64, u64)> {
     .Some((sub_floor(n, 1), count))
 }
 
-priv fn read_hunk(src: [u8], mut at: u64) -> Hunk fails { BadPatch } {
+@derive(Copy, Eq)
+priv enum HunkMode { Full, Scan, Apply }
+
+priv fn read_hunk(src: [u8], mut at: u64, mode: HunkMode) -> Hunk fails { BadPatch } {
     let bad = BadPatch { at, reason: "bad hunk header" }
     let end = line_end(src, at)
     if src[end - 1] != '\n' { fail bad }
@@ -204,13 +208,15 @@ priv fn read_hunk(src: [u8], mut at: u64) -> Hunk fails { BadPatch } {
     if !line[p..].starts_with(" @") { fail bad }
     let h = Hunk {
         old_line: old.0, new_line: new.0,
-        before: Vec.with_capacity(std.num.min(old.1, 128)),
-        after: Vec.with_capacity(std.num.min(new.1, 128)),
+        before: Vec.with_capacity(if mode == .Scan { 0 } else { std.num.min(old.1, 128) }),
+        after: Vec.with_capacity(if mode == .Scan { 0 } else { std.num.min(new.1, 128) }),
     }
-    if line[p..].starts_with(" @@ ") { h.function = bytes(line[p + 4..]) }
+    if mode == .Full && line[p..].starts_with(" @@ ") { h.function = bytes(line[p + 4..]) }
     at = end
     let changed = false
-    while h.before.len() < old.1 || h.after.len() < new.1 {
+    let left = old.1
+    let right = new.1
+    while left != 0 || right != 0 {
         let start = at
         let stop = line_end(src, at)
         if stop == at || src[stop - 1] != '\n' {
@@ -222,15 +228,18 @@ priv fn read_hunk(src: [u8], mut at: u64) -> Hunk fails { BadPatch } {
             '\t' | '\n' => 0,
             _ => fail BadPatch { at, reason: "bad line in hunk" },
         }
-        if (tag != '+' && h.before.len() == old.1) || (tag != '-' && h.after.len() == new.1) {
+        if (tag != '+' && left == 0) || (tag != '-' && right == 0) {
             fail BadPatch { at, reason: "wrong hunk counts" }
         }
+        if tag != '+' { left -= 1 }
+        if tag != '-' { right -= 1 }
         at = stop
         if at < src.len() && src[at] == '\\' {
             at = line_end(src, at)
             if src[at - 1] != '\n' { fail BadPatch { at, reason: "truncated newline marker" } }
             stop -= 1
         }
+        if mode == .Scan { continue }
         let span = Line { start: start + skip - end, end: stop - end }
         if tag != '+' { h.before.push(span) }
         if tag != '-' { h.after.push(span) }
@@ -243,11 +252,15 @@ priv fn read_hunk(src: [u8], mut at: u64) -> Hunk fails { BadPatch } {
             h.prefix += 1
         }
     }
-    h.text = bytes(src[end..at])
+    if mode != .Scan { h.text = bytes(src[end..at]) }
     h
 }
 
 priv fn parse(src: [u8], strip: u64) -> Patch fails { BadPatch } {
+    parse_patch(src, strip, .Full)?
+}
+
+priv fn parse_patch(src: [u8], strip: u64, how: HunkMode) -> Patch fails { BadPatch } {
     let patch = Patch {}
     let at: u64 = 0
     let header_end: u64 = 0
@@ -263,7 +276,11 @@ priv fn parse(src: [u8], strip: u64) -> Patch fails { BadPatch } {
             let complete = src[end - 1] == '\n'
             let line = src[at..if complete { end - 1 } else { end }]
             if (!file.old.is_empty() || !file.new.is_empty()) && src[at..].starts_with("@@ -") {
-                while src[at..].starts_with("@@ -") { file.hunks.push(read_hunk(src, mut at)?) }
+                while src[at..].starts_with("@@ -") {
+                    let h = read_hunk(src, mut at, how)?
+                    if how != .Scan { file.hunks.push(move h) }
+                }
+                if how == .Scan { file.pending = Line { start, end: at } }
                 break
             }
             if line.starts_with("diff --git ") {
@@ -328,7 +345,7 @@ priv fn parse(src: [u8], strip: u64) -> Patch fails { BadPatch } {
             }
             extended = true
         }
-        if !extended && file.hunks.is_empty() && file.binary.is_empty() { break }
+        if !extended && file.hunks.is_empty() && file.pending.end == 0 && file.binary.is_empty() { break }
         file.rename = from && to
         file.old = strip_path(file.old, strip)
         file.new = strip_path(file.new, strip)
@@ -344,7 +361,7 @@ priv fn parse(src: [u8], strip: u64) -> Patch fails { BadPatch } {
         }
         patch.files.push(move file)
     }
-    if !patch.files.is_empty() { patch.header = bytes(src[..header_end]) }
+    if how == .Full && !patch.files.is_empty() { patch.header = bytes(src[..header_end]) }
     patch
 }
 

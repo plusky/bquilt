@@ -71,7 +71,7 @@ test "push keeps only the successful prefix, backups and rejected hunks" {
         defer std.os.DirFd.close_quiet(move root)
         save(root, "f", Image { exists: true, mode: 0o100755, data: b"old\n" }, true, 4096, 0)?
         let good = Image { exists: true, data: b"--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n" }
-        let bad = Image { exists: true, data: b"--- /dev/null\n+++ b/g\n@@ -0,0 +1 @@\n+other\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+wrong\n" }
+        let bad = Image { exists: true, data: b"--- /dev/null\n+++ b/g\n@@ -0,0 +1 @@\n+other\n--- a/f\n+++ b/f\n@@ -1 +1 @@ func\n-old\n+wrong\n" }
         save(root, "patches/one", good, true, 4096, 0)?
         save(root, "patches/two", bad, true, 4096, 0)?
         let entries = series("one\ntwo\n")?
@@ -87,7 +87,7 @@ test "push keeps only the successful prefix, backups and rejected hunks" {
         assert std.bytes.eq(changed.data, "new\n") && changed.mode == 0o100755
         assert std.bytes.eq(read_image(root, ".pc/one/f", false)?.data, "old\n")
         assert !load(root, "g", false)?.exists
-        assert std.bytes.ends_with(read_image(root, "f.rej", false)?.data, "-old\n+wrong\n")
+        assert std.bytes.ends_with(read_image(root, "f.rej", false)?.data, "@@ func\n-old\n+wrong\n")
     }
 }
 
@@ -104,7 +104,8 @@ test "a later batch sees earlier edits and backs up the right version" {
             let two = Image { exists: true, data: b"--- a/f\n+++ b/f\n@@ -2 +2 @@\n-y\n+z\n" }
             save(root, "patches/one", one, true, 4096, 0)?
             save(root, "patches/two", two, true, 4096, 0)?
-            let entries = Vec.filled(256, Entry { name: b"empty" })
+            let window = if threads == 1 { BLOCK_PATCHES } else { PARALLEL_WINDOW }
+            let entries = Vec.filled(window, Entry { name: b"empty" })
             entries[0] = Entry { name: b"one" }
             entries.push(Entry { name: b"two" })
             let log = Image {}
@@ -114,6 +115,146 @@ test "a later batch sees earlier edits and backs up the right version" {
             assert !load(root, ".pc/one/f", false)?.exists
             assert std.bytes.eq(read_image(root, ".pc/two/f", false)?.data, "longer\ny\n")
         }
+    }
+}
+
+test "a rename sees earlier deferred edits and saves the right backup" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let tail: Vec<u8> = Vec.filled(8192, 'x')
+        qput(root, "f", qcat("old\n", tail, "\n"))?
+        qput(root, "patches/empty", "")?
+        qput(root, "patches/edit", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n")?
+        qput(root, "patches/move", "diff --git a/f b/g\nrename from f\nrename to g\n")?
+        let entries = Vec.filled(BLOCK_PATCHES, Entry { name: b"empty" })
+        entries[0] = Entry { name: b"edit" }
+        entries.push(Entry { name: b"move" })
+        let log = Image {}
+        let opt = Options { threads: 1, quiet: true, backup: .Always, backup_count: 1 }
+        assert push(root, entries, mut log, opt)?
+        let expected = qcat("new\n", tail, "\n")
+        assert !qexists(root, "f") && qread(root, "g")? == expected
+        assert qread(root, ".pc/move/f")? == expected && !qexists(root, ".pc/edit/f")
+    }
+}
+
+test "a later parallel batch routes known paths alongside a new file and a rename" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "patches/empty", "")?
+        qput(root, "patches/start", "--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@\n+x\n")?
+        qput(root, "patches/edit", "--- /dev/null\n+++ b/g\n@@ -0,0 +1 @@\n+y\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-x\n+z\n")?
+        qput(root, "patches/move", "diff --git a/f b/h\nrename from f\nrename to h\n")?
+        qput(root, "patches/end", "--- a/h\n+++ b/h\n@@ -1 +1 @@\n-z\n+end\n")?
+        let entries = Vec.filled(256 + BLOCK_PATCHES, Entry { name: b"empty" })
+        entries[0] = Entry { name: b"start" }
+        entries[256] = Entry { name: b"edit" }
+        entries[257] = Entry { name: b"move" }
+        entries[258] = Entry { name: b"end" }
+        let log = Image {}
+        assert push(root, entries, mut log, Options { threads: 2, quiet: true, backup: .Always })?
+        assert !qexists(root, "f") && qread(root, "h")? == b"end\n"
+        assert qread(root, "g")? == b"y\n"
+        assert qread(root, ".pc/edit/f")? == b"x\n"
+        assert qread(root, ".pc/move/f")? == b"z\n"
+    }
+}
+
+test "a shared patch buffer keeps byte paths, file boundaries and reversed edits separate" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        for mmap in [false, true] {
+            let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+            defer std.os.DirFd.close_quiet(move root)
+            let create = Image { exists: true, data: b"--- /dev/null\n+++ b/d/f\xff\n@@ -0,0 +1 @@\n+x\n--- /dev/null\n+++ b/g\n@@ -0,0 +1 @@\n+y\n" }
+            let edit = Image { exists: true, data: b"--- a/d/f\xff\n+++ b/d/f\xff\n@@ -1 +1 @@\n-x\n+z\n" }
+            save(root, b"patches/p/\xfe", create, true, 4096, 0)?
+            save(root, "patches/p/edit", edit, true, 4096, 0)?
+            save(root, "patches/p2/edit", edit, true, 4096, 0)?
+            save(root, "patches/empty", Image { exists: true }, true, 4096, 0)?
+            let entries = Vec.filled(BLOCK_PATCHES + 2, Entry { name: b"empty" })
+            entries[0] = Entry { name: b"p/\xfe" }
+            entries[1] = Entry { name: b"p/edit" }
+            entries[BLOCK_PATCHES + 1] = Entry { name: b"p2/edit", reverse: true }
+            let log = Image {}
+            assert push(root, entries, mut log, Options { threads: 4, quiet: true, backup: .Always, mmap })?
+            assert read_image(root, b"d/f\xff", false)?.data == b"x\n"
+            assert read_image(root, "g", false)?.data == b"y\n"
+            assert read_image(root, b".pc/p2/edit/d/f\xff", false)?.data == b"z\n"
+        }
+    }
+}
+
+test "a cached patch directory cannot hide an unreadable or redirected series entry" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let patch = Image { exists: true, data: b"--- /dev/null\n+++ b/file\n@@ -0,0 +1 @@\n+ok\n" }
+        save(root, "patches/p/create", patch, true, 4096, 0)?
+        save(root, "patches/p/empty", Image { exists: true }, true, 4096, 0)?
+        save(root, "patches/p/link", Image { exists: true, mode: 0o120000, data: b"." }, true, 4096, 0)?
+        let entries = Vec.filled(BLOCK_PATCHES, Entry { name: b"p/empty" })
+        entries[0] = Entry { name: b"p/create" }
+        entries[1] = Entry { name: b"p/link/empty" }
+        entries[2] = Entry { name: b"missing/empty" }
+        let log = Image {}
+        let opt = Options { threads: 4, quiet: true }
+        for i in [1u64, 2u64] {
+            let failed = try {
+                let _ = push(root, entries, mut log, opt)?
+                false
+            } catch {
+                Problem { path, .. } => path == entries[i].name,
+                _ => ?,
+            }
+            assert failed
+            assert !load(root, "file", false)?.exists
+            assert !load(root, ".pc/applied-patches", false)?.exists
+            entries[i] = Entry { name: b"p/empty" }
+        }
+        assert push(root, entries, mut log, opt)?
+        assert read_image(root, "file", false)?.data == b"ok\n"
+    }
+}
+
+test "batch sizing accounts for both large patches and many small edits" {
+    assert next_window(256, 4096, 0, 0) == 32768
+    assert next_window(256, 4096, 2048, 65536) == 512
+    assert next_window(256, 4096, 256, 256 * 1024 * 1024) == 256
+    assert next_window(16, 4096, 1, 512 * 1024 * 1024) == BLOCK_PATCHES
+}
+
+test "a smaller worker limit keeps each file with its own edits and backups" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let entries: Vec<Entry> = []
+        for i in 0..17u64 {
+            let patch = bytes("--- /dev/null\n+++ b/file$i\n@@ -0,0 +1 @@\n+$i\n")
+            save(root, "patches/new$i", Image { exists: true, data: move patch }, true, 4096, 0)?
+            entries.push(Entry { name: bytes("new$i") })
+        }
+        let edit = bytes("--- a/file3\n+++ b/file3\n@@ -1 +1 @@\n-3\n+again\n")
+        save(root, "patches/edit", Image { exists: true, data: move edit }, true, 4096, 0)?
+        entries.push(Entry { name: b"edit" })
+        let log = Image {}
+        assert push(root, entries, mut log, Options { threads: 2, quiet: true, backup: .Always })?
+        for i in 0..17u64 {
+            let want = if i == 3 { "again\n" } else { "$i\n" }
+            assert std.bytes.eq(read_image(root, "file$i", false)?.data, want)
+        }
+        assert read_image(root, ".pc/edit/file3", false)?.data == b"3\n"
     }
 }
 
@@ -128,12 +269,12 @@ test "a late parse error leaves earlier batches and metadata unwritten" {
         save(root, "patches/create", patch, true, 4096, 0)?
         save(root, "patches/empty", Image { exists: true }, true, 4096, 0)?
         save(root, "patches/bad", bad, true, 4096, 0)?
-        let entries = Vec.filled(16, Entry { name: b"empty" })
+        let entries = Vec.filled(PARALLEL_WINDOW + BLOCK_PATCHES, Entry { name: b"empty" })
         entries[0] = Entry { name: b"create" }
         entries.push(Entry { name: b"bad" })
         let log = Image {}
         let failed = try {
-            let _ = push(root, entries, mut log, Options { quiet: true, backup: .Always })?
+            let _ = push(root, entries, mut log, Options { threads: 4, quiet: true, backup: .Always })?
             false
         } catch {
             Problem { path, .. } => std.bytes.eq(path, "bad"),
@@ -168,6 +309,45 @@ test "Git empty-file creation, rename and deletion" {
     }
 }
 
+test "a repeated save rechecks the parent and preserves the requested permissions" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let path = b"dir/\xff"
+        let state = State {}
+        state.files.push(Tracked { path: bytes(path), existed: true, last: 0,
+            image: Image { exists: true, mode: 0o100455, data: b"one" } })
+        let btrfs = on_btrfs(root)
+        save_group(root, state, Options {}, 0, btrfs)?
+        let first = read_image(root, path, false)?
+        assert first.mode == 0o100455 && first.data == b"one"
+        state.files[0].image = Image { exists: true, mode: 0o100664, data: b"two" }
+        save_group(root, state, Options {}, 0, btrfs)?
+        root.rename_at_bytes("dir", root, "other")?
+        save(root, "dir", Image { exists: true, mode: 0o120000, data: b"other" }, true, 4096, 0)?
+        state.files[0].image.data = b"three"
+        assert (try save_group(root, state, Options {}, 0, btrfs)).is_err()
+        let last = read_image(root, b"other/\xff", false)?
+        assert last.mode == 0o100664 && last.data == b"two"
+    }
+}
+
+test "interleaved saves visit each file once with uneven strips" {
+    assert save_index(17, 4, 1) == 5 && save_index(17, 4, 4) == 1
+    for n in [1u64, 15u64, 33u64, 513u64, 1025u64] {
+        for width in [1u64, 16u64, 32u64, 512u64] {
+            let seen = Vec.filled(n, false)
+            for k in 0..n {
+                let i = save_index(n, std.num.min(width, n), k)
+                assert i < n && !seen[i]
+                seen[i] = true
+            }
+        }
+    }
+}
+
 test "writes cannot follow symlink parents or overwrite hard links in place" {
     provide { std.sys.Host, std.os.Libc, Posix } {
         let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
@@ -196,7 +376,7 @@ test "replacing a regular file never exchanges it with a directory" {
         let root = std.os.DirFd.open_dir_bytes(tmp.path())?
         defer std.os.DirFd.close_quiet(move root)
         let original = Image { exists: true, mode: 0o100555, data: b"old\n" }
-        let edited = Image { exists: true, mode: 0o100444, data: b"new\n" }
+        let edited = Image { exists: true, mode: 0o100444, data: Vec.filled(65537, 97u8) }
         save(root, b"dir/f\xff", original, true, 4096, 0)?
         save(root, b"dir/f\xff", edited, true, 4096, 0)?
         assert (try save(root, "dir", edited, true, 4096, 0)).is_err()

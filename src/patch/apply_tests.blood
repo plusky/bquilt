@@ -109,3 +109,56 @@ test "line offsets are invalidated when an edit shifts a following line" {
     let last = apply_indexed(patch.files[1], first.data, true, false, Options {}, mut lines)
     assert std.bytes.eq(last.data, "longer\nc\n")
 }
+
+test "fixed-width edits check later hunks before changing data in either direction" {
+    let patch = parse("--- f\n@@ -1 +1 @@\n-a\n+A\n@@ -3 +3 @@\n-c\n+C\n", 0)?
+    let data = bytes("a\nb\nc\n")
+    let lines = line_offsets(data)
+    assert fixed_edits(patch.files[0], mut data, false, lines)
+    assert data == b"A\nb\nC\n"
+    assert fixed_edits(patch.files[0], mut data, true, lines)
+    assert data == b"a\nb\nc\n"
+    data[4] = 'x'
+    assert !fixed_edits(patch.files[0], mut data, false, lines)
+    assert data == b"a\nb\nx\n"
+}
+
+test "a reverse edit that joins lines invalidates cached offsets even at equal byte length" {
+    let patch = parse("--- f\n@@ -1 +1 @@\n-xx\n\\ No newline at end of file\n+a\n--- f\n@@ -1 +1 @@\n-xxb\n+ok\n", 0)?
+    let lines: Vec<u64> = []
+    let first = apply_indexed(patch.files[0], "a\nb\n", true, true, Options {}, mut lines)
+    assert first.data == b"xxb\n"
+    let next = apply_indexed(patch.files[1], first.data, true, false, Options {}, mut lines)
+    assert next.data == b"ok\n"
+}
+
+test "nearby offsets prefer forward ties and carry the shift to following hunks" {
+    let patch = parse("--- f\n@@ -2 +2 @@\n-x\n+y\n@@ -4 +4 @@\n-z\n+w\n", 0)?
+    let f = patch.files[0]
+    let data = "x\n.\nx\nz\nz\n"
+    let .Some(out) = exact_edits(f, data, false) else { assert false; return }
+    assert std.bytes.eq(out.data, "x\n.\ny\nz\nw\n")
+    assert out.places[0].offset == 1 && out.places[1].offset == 1
+    let .Some(back) = exact_edits(f, out.data, true) else { assert false; return }
+    assert std.bytes.eq(back.data, data)
+}
+
+test "backward search respects the previous hunk and incomplete final lines" {
+    let patch = parse("--- f\n@@ -2 +2 @@\n-a\n+b\n@@ -4 +4 @@\n-c\n+d\n", 0)?
+    let f = patch.files[0]
+    let .Some(out) = exact_edits(f, "a\nc\nx\n", false) else { assert false; return }
+    assert std.bytes.eq(out.data, "b\nd\nx\n")
+    assert out.places[0].offset == -1 && out.places[1].offset == -2
+    assert exact_edits(f, "c\na\nx\nc", false).is_none()
+    let no_lf = parse("--- f\n@@ -1 +1 @@\n-a\n\\ No newline\n+b\n", 0)?
+    assert exact_edits(no_lf.files[0], "abc\n", false).is_none()
+}
+
+test "a nearer consumed line takes precedence over a later match" {
+    let patch = parse("--- f\n@@ -1 +1 @@\n-x\n+a\n@@ -2 +2 @@\n-x\n+b\n", 0)?
+    let f = patch.files[0]
+    let data = "x\n.\n.\nx\n"
+    assert exact_edits(f, data, false).is_none()
+    let result = apply_file(f, data, true, false, 0, false)
+    assert result.failed && result.places[1].misordered
+}

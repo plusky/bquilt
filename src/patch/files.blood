@@ -10,6 +10,9 @@ priv shareable extern service Posix {
     fn unsetenv(@ptr key: [u8]) -> i32 fails { std.os.Errno } = "unsetenv"
     fn exchange(a: i32, @ptr from_name: [u8], b: i32, @ptr to_name: [u8], flags: u32) -> i32
         fails { std.os.Errno } = "renameat2"
+    fn openat2(nr: i64, ...dir: i64, @ptr name: [u8], @ptr how: [u64], len: u64) -> i64
+        fails { std.os.Errno } = "syscall"
+    fn mallopt(option: i32, value: i32) -> i32 = "mallopt"
 }
 
 priv struct Image {
@@ -81,35 +84,88 @@ priv fn parent_dir(root: std.os.DirFd, path: [u8], create: bool) -> std.os.DirFd
     move dir
 }
 
+priv fn resolve_parent(root: std.os.DirFd, path: [u8], same_mount: bool) -> Option<std.os.DirFd>
+    needs { std.os.Libc, Posix }
+{
+    let base = leaf_start(path)
+    if std.os.target() is .Linux && base > 0 && safe_path(path) {
+        let name = bytes(path[..base - 1])
+        name.push(0)
+        let o_path = 0o10000000
+        let flags = o_path | std.os.O_CLOEXEC | std.os.o_directory() | std.os.o_nofollow()
+        // RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS, plus NO_XDEV when reusing the root's filesystem type.
+        let how: [u64; 3] = [flags.to_u64(), 0, if same_mount { 0x0d } else { 0x0c }]
+        if (try Posix.openat2(437, root.raw_fd().to_i64(), name, how, 24)) is .Ok(fd) {
+            return .Some(std.os.DirFd.from_raw(fd.to_i32()))
+        }
+    }
+    .None
+}
+
+priv fn image_parent(root: std.os.DirFd, path: [u8], create: bool) -> std.os.DirFd
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    if resolve_parent(root, path, false) is .Some(dir) { return move dir }
+    // Missing directories and kernels without openat2 need the component walk.
+    parent_dir(root, path, create)?
+}
+
 priv fn read_data(fd: std.os.Fd, mmap: bool) -> Vec<u8>
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let data: Vec<u8> = []
+    append_data(fd, mmap, mut data)?
+    data
+}
+
+priv fn append_data(fd: std.os.Fd, mmap: bool, mut data: Vec<u8>)
     needs { std.os.Libc } fails { std.os.Errno }
 {
     let st = fd.fstat()?
     if (std.sys.stat_mode(st) & 0o170000) != 0o100000 { fail std.os.Errno { code: std.os.EINVAL } }
     let len = std.sys.stat_size(st).to_u64()
     if mmap {
-        if len == 0 { return [] }
+        if len == 0 { return }
         let mapped = std.os.mmap_ro_fd(fd.borrow(), len)?
         defer std.ReadMap.close(move mapped)?
-        return bytes(mapped.view_of())
+        data.push_bytes(mapped.view_of())
+        return
     }
-    let data: Vec<u8> = Vec.with_capacity(std.num.min(len, 16777216) + 1)
-    while data.read_from_fd(fd, 1)? != 0 {}
-    data
+    // Ask for one extra byte so a complete regular file usually needs one read.
+    let first = data.read_from_fd(fd, std.num.min(len, 16777216) + 1)?
+    if first != 0 && first != len {
+        while data.read_from_fd(fd, 1)? != 0 {}
+    }
 }
 
 priv fn read_image(root: std.os.DirFd, path: [u8], mmap: bool) -> Image
     needs { std.os.Libc, Posix } fails { std.os.Errno }
 {
+    let data: Vec<u8> = []
+    let mode = append_image(root, path, mmap, mut data)?
+    Image { exists: true, mode, data: move data }
+}
+
+priv fn append_image(root: std.os.DirFd, path: [u8], mmap: bool, mut data: Vec<u8>) -> u32
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
     if path.find_byte(0, path.len(), '/') == path.len() && safe_path(path) {
-        return read_leaf(root, path, mmap)?
+        return append_leaf(root, path, mmap, mut data)?
     }
-    let dir = parent_dir(root, path, false)?
+    let dir = image_parent(root, path, false)?
     defer std.os.DirFd.close_quiet(move dir)
-    read_leaf(dir, path[leaf_start(path)..], mmap)?
+    append_leaf(dir, path[leaf_start(path)..], mmap, mut data)?
 }
 
 priv fn read_leaf(dir: std.os.DirFd, name: [u8], mmap: bool) -> Image
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    let data: Vec<u8> = []
+    let mode = append_leaf(dir, name, mmap, mut data)?
+    Image { exists: true, mode, data: move data }
+}
+
+priv fn append_leaf(dir: std.os.DirFd, name: [u8], mmap: bool, mut data: Vec<u8>) -> u32
     needs { std.os.Libc, Posix } fails { std.os.Errno }
 {
     let stat = dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)?
@@ -120,12 +176,14 @@ priv fn read_leaf(dir: std.os.DirFd, name: [u8], mmap: bool) -> Image
         let target = std.bytes.Bytes.zeroed(4096)
         let n = Posix.readlink(dir.raw_fd(), c_name, mut target.slice_mut(0, 4096))?.to_u64()
         if n == 4096 { fail std.os.Errno { code: std.os.EINVAL } }
-        return Image { exists: true, mode: m, data: bytes(target.view_range(0, n)) }
+        data.push_bytes(target.view_range(0, n))
+        return m
     }
     if (m & 0o170000) != 0o100000 { fail std.os.Errno { code: std.os.EINVAL } }
     let fd = dir.open_at_bytes(name, std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow(), 0)?
     defer std.os.close_quiet(move fd)
-    Image { exists: true, mode: m, data: read_data(fd, mmap)? }
+    append_data(fd, mmap, mut data)?
+    m
 }
 
 priv fn load(root: std.os.DirFd, path: [u8], mmap: bool) -> Image
@@ -147,7 +205,11 @@ priv fn write_regular(move fd: std.os.Fd, file: Image, buffer_size: u64)
         std.os.write_all(fd, file.data[pos..end])?
         pos = end
     }
-    if file.mode != 0 { std.os.fchmod(fd.borrow().raw_fd(), file.mode & 0o777)? }
+    // The creation mode often survives umask and default ACLs unchanged.
+    let mode = file.mode & 0o777
+    if file.mode != 0 && (std.sys.stat_mode(fd.fstat()?).to_u32() & 0o777) != mode {
+        std.os.fchmod(fd.borrow().raw_fd(), mode)?
+    }
 }
 
 priv fn discard_temp(dir: std.os.DirFd, name: [u8]) needs { std.os.Libc } {
@@ -162,7 +224,6 @@ priv fn on_btrfs(dir: std.os.DirFd) -> bool needs { std.os.Libc } {
 priv fn exchange_regular(dir: std.os.DirFd, tmp: [u8], name: [u8]) -> bool
     needs { std.os.Libc, Posix }
 {
-    if !(std.os.target() is .Linux) || !on_btrfs(dir) { return false }
     let st = dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW) ?? { return false }
     if (std.sys.stat_mode(st) & 0o170000) != 0o100000 || std.sys.stat_size(st) == 0 { return false }
     let src = bytes(tmp)
@@ -173,6 +234,12 @@ priv fn exchange_regular(dir: std.os.DirFd, tmp: [u8], name: [u8]) -> bool
 }
 
 priv fn replace_file(dir: std.os.DirFd, name: [u8], file: Image, buffer_size: u64, slot: u64)
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    replace_on_mount(dir, name, file, buffer_size, slot, on_btrfs(dir))?
+}
+
+priv fn replace_on_mount(dir: std.os.DirFd, name: [u8], file: Image, buffer_size: u64, slot: u64, btrfs: bool)
     needs { std.os.Libc, Posix } fails { std.os.Errno }
 {
     let link = (file.mode & 0o170000) == 0o120000
@@ -191,14 +258,15 @@ priv fn replace_file(dir: std.os.DirFd, name: [u8], file: Image, buffer_size: u6
             }
         } else {
             let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC
-            let fd = dir.open_at_bytes(tmp, flags, 0o666) catch {
+            let mode = if file.mode == 0 { 0o666 } else { file.mode & 0o644 }
+            let fd = dir.open_at_bytes(tmp, flags, mode) catch {
                 std.os.Errno { code } if code == std.os.EEXIST => { continue },
                 _ => ?,
             }
             errdefer discard_temp(dir, tmp)
             write_regular(move fd, file, buffer_size)?
         }
-        if !link && exchange_regular(dir, tmp, name) {
+        if btrfs && !link && exchange_regular(dir, tmp, name) {
             // After the exchange, tmp holds the original. Restore it if cleanup fails.
             errdefer { dir.rename_at_bytes(tmp, dir, name) ?? {} }
             dir.unlink_at_bytes(tmp, 0)?
@@ -214,7 +282,7 @@ priv fn replace_file(dir: std.os.DirFd, name: [u8], file: Image, buffer_size: u6
 priv fn save(root: std.os.DirFd, path: [u8], file: Image, create_dirs: bool, buffer_size: u64, slot: u64)
     needs { std.os.Libc, Posix } fails { std.os.Errno }
 {
-    let dir = parent_dir(root, path, create_dirs)?
+    let dir = image_parent(root, path, create_dirs)?
     defer std.os.DirFd.close_quiet(move dir)
     let name = path[leaf_start(path)..]
     if file.exists {

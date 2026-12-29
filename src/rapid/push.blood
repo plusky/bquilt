@@ -3,6 +3,17 @@ namespace bquilt
 priv struct Parsed {
     patch: Patch,
     size: u64,
+    start: u64 = 0,
+}
+
+priv const BLOCK_PATCHES: u64 = 16
+priv const LARGE_SERIES: u64 = 4096
+priv const PARALLEL_WINDOW: u64 = 8192
+
+priv struct ReadBlock {
+    patches: Vec<Result<Parsed, Problem>>,
+    data: Vec<u8> = [],
+    known: Vec<u64> = [],
 }
 
 @derive(Copy)
@@ -42,26 +53,78 @@ priv struct State {
     size: u64 = 0,
 }
 
-priv fn read_patch(dir: std.os.DirFd, entry: Entry, mmap: bool) -> Parsed
+priv fn read_patch(dir: std.os.DirFd, path: [u8], entry: Entry, mmap: bool, mode: HunkMode,
+                   mut data: Vec<u8>) -> Parsed
     needs { std.os.Libc, Posix } fails { Problem }
 {
-    let image = read_image(dir, entry.name, mmap) catch {
+    let start = data.len()
+    let m = append_image(dir, path, mmap, mut data) catch {
         std.os.Errno { code } => fail Problem { message: "Cannot read patch (errno $code)", path: entry.name.clone() },
     }
-    if (image.mode & 0o170000) != 0o100000 {
+    if (m & 0o170000) != 0o100000 {
         fail Problem { message: "Expected a regular patch file", path: entry.name.clone() }
     }
-    let patch = parse(image.data, entry.strip) catch {
+    let patch = parse_patch(data[start..], entry.strip, mode) catch {
         BadPatch { at, reason } => fail Problem { message: "$reason at byte $at", path: entry.name.clone() },
     }
-    Parsed { patch: move patch, size: image.data.len() }
+    let size = data.len() - start
+    if mode != .Scan { data.truncate(start) }
+    Parsed { patch: move patch, size, start }
+}
+
+priv fn read_block(dir: std.os.DirFd, parent: std.os.DirFd, prefix: [u8], entries: [Entry],
+                   mmap: bool, mode: HunkMode, i: u64, ids: std.SecureMap<Vec<u8>, u64>)
+    -> ReadBlock needs { std.os.Libc, Posix }
+{
+    let start = i * BLOCK_PATCHES
+    let end = std.num.min(entries.len(), start + BLOCK_PATCHES)
+    let block = ReadBlock { patches: Vec.with_capacity(end - start) }
+    if mode == .Scan { block.data.reserve((end - start) * 2048) }
+    for e in entries[start..end] {
+        let r = if std.bytes.starts_with(e.name, prefix) && leaf_start(e.name) == prefix.len() {
+            try read_patch(parent, e.name[prefix.len()..], e, mmap, mode, mut block.data)
+        } else { try read_patch(dir, e.name, e, mmap, mode, mut block.data) }
+        // Existing paths retain their group. New names and joins still need series order.
+        if r is .Ok(parsed) && mode == .Scan && ids.len() != 0 {
+            for file in parsed.patch.files {
+                let id = if std.bytes.eq(file.old, file.new) {
+                    ids.index_of_slice_opt(file.old) ?? std.u64.MAX
+                } else { std.u64.MAX }
+                block.known.push(id)
+            }
+        }
+        block.patches.push(move r)
+    }
+    block
+}
+
+priv fn read_batch(dir: std.os.DirFd, entries: [Entry], opt: Options, workers: u64,
+                   ids: std.SecureMap<Vec<u8>, u64>)
+    -> Vec<ReadBlock> needs { std.os.Libc, Posix, std.tasks.Tasks }
+{
+    // Validate now, but allocate line tables on the worker that will free them.
+    let mode: HunkMode = if opt.analyze != 0 { .Full } else if workers == 1 { .Apply } else { .Scan }
+    let blocks = 1 + (entries.len() - 1) / BLOCK_PATCHES
+    let base = leaf_start(entries[0].name)
+    if base != 0 && entries.len() > 1 {
+        if (try parent_dir(dir, entries[0].name, false)) is .Ok(parent) {
+            defer std.os.DirFd.close_quiet(move parent)
+            let prefix = entries[0].name[..base]
+            return std.tasks.for_n_bounded(blocks, workers) { i =>
+                read_block(dir, parent, prefix, entries, opt.mmap, mode, i, ids)
+            }
+        }
+    }
+    std.tasks.for_n_bounded(blocks, workers) { i =>
+        read_block(dir, dir, "", entries, opt.mmap, mode, i, ids)
+    }
 }
 
 priv fn path_id(mut ids: std.SecureMap<Vec<u8>, u64>, path: Vec<u8>) -> u64 fails { Problem } {
+    if ids.index_of_slice_opt(path) is .Some(i) { return i }
     if !safe_path(path) || std.bytes.eq(path, ".pc") || std.bytes.starts_with(path, ".pc/") {
         fail Problem { message: "Unsafe target path", path: path.clone() }
     }
-    if ids.index_of_slice_opt(path) is .Some(i) { return i }
     let i = ids.len()
     ids.insert(path.clone(), i)
     i
@@ -154,7 +217,7 @@ priv fn fail_file(mut state: State, id: u64, index: u64, message: str, color: bo
 }
 
 priv fn apply_one(root: std.os.DirFd, mut state: State, file: FilePatch, entry: Entry,
-                  index: u64, keep: bool, opt: Options, mut lines: Vec<u64>)
+                  index: u64, keep: bool, opt: Options, mut lines: Vec<u64>, mut edits: Edits)
     needs { std.os.Libc, Posix } fails { Problem }
 {
     let backwards = file.rename && entry.reverse
@@ -208,6 +271,21 @@ priv fn apply_one(root: std.os.DirFd, mut state: State, file: FilePatch, entry: 
     }
     // A group with multiple paths can switch inputs after a rename.
     if state.files.len() > 1 { lines.clear() }
+    if !keep && state.files.len() == 1 && !file.rename && opt.analyze == 0 && state.files[0].image.exists {
+        let applied = if !lines.is_empty() {
+            fixed_edits(file, mut state.files[0].image.data, entry.reverse, lines)
+        } else {
+            edits.enabled && state.files[0].image.data.len() >= 8192 &&
+                defer_edits(file, state.files[0].image.data, entry.reverse, mut edits)
+        }
+        if applied {
+            let mode = if entry.reverse { file.old_mode } else { file.new_mode }
+            if mode != 0 { state.files[0].image.mode = mode }
+            state.files[0].last = index
+            return
+        }
+    }
+    if !edits.added.is_empty() { materialize(mut state.files[0].image.data, mut edits) }
     let result = apply_indexed(file, state.files[source].image.data, state.files[source].image.exists,
                                entry.reverse, opt, mut lines)
     if !result.notes.is_empty() {
@@ -246,11 +324,12 @@ priv fn apply_group(root: std.os.DirFd, actions: [Action], patches: [Parsed], en
 {
     let state = State {}
     let lines: Vec<u64> = []
+    let edits = Edits {}
     for a in actions {
         if a.index >= limit || a.index > state.failed { break }
         let count = state.rejects.len()
         apply_one(root, mut state, patches[a.index].patch.files[a.file], entries[a.index],
-                  a.index, a.index >= backup_from, opt, mut lines)?
+                  a.index, a.index >= backup_from, opt, mut lines, mut edits)?
         if !opt.quiet && state.rejects.len() > count {
             let id = state.rejects[count].file
             previous_changes(mut state.errors, state.files[id], a, actions, patches, entries, opt)
@@ -273,13 +352,25 @@ priv fn evaluate(root: std.os.DirFd, groups: [Vec<Action>], patches: [Parsed], e
     states
 }
 
-priv fn save_group(root: std.os.DirFd, state: State, opt: Options, slot: u64)
+priv fn save_group(root: std.os.DirFd, state: State, opt: Options, slot: u64, btrfs: bool)
     needs { std.os.Libc, Posix } fails { std.os.Errno }
 {
     for file in state.files {
         if file.last == std.u64.MAX || (!file.existed && !file.image.exists) { continue }
-        save(root, file.path, file.image, file.image.exists, opt.buffer_size, slot)?
+        if file.image.exists && resolve_parent(root, file.path, true) is .Some(dir) {
+            defer std.os.DirFd.close_quiet(move dir)
+            let name = file.path[leaf_start(file.path)..]
+            replace_on_mount(dir, name, file.image, opt.buffer_size, slot, btrfs)?
+        } else {
+            save(root, file.path, file.image, file.image.exists, opt.buffer_size, slot)?
+        }
     }
+}
+
+// Take one file from each strip in turn so neighbors compete for fewer directory locks.
+priv fn save_index(n: u64, strips: u64, k: u64) -> u64 {
+    let col = k % strips
+    col * (n / strips) + std.num.min(col, n % strips) + k / strips
 }
 
 priv fn save_states(root: std.os.DirFd, states: [State], entries: [Entry], opt: Options, failed: bool)
@@ -298,10 +389,12 @@ priv fn save_states(root: std.os.DirFd, states: [State], entries: [Entry], opt: 
             }
         }
     }
-    // More concurrent renames stall directory lookups on Btrfs.
-    let writers = if on_btrfs(root) { std.num.min(opt.threads, 4) } else { opt.threads }
-    let writes = std.tasks.for_n_bounded(states.len(), writers) { i =>
-        try save_group(root, states[i], opt, i)
+    let btrfs = on_btrfs(root)
+    let writers = std.num.min(opt.threads, if btrfs { 4 } else { 64 })
+    let strips = std.num.min(states.len(), if writers == 1 { 1u64 } else { writers * 8 })
+    let writes = std.tasks.for_n_bounded(states.len(), writers) { k =>
+        let i = save_index(states.len(), strips, k)
+        try save_group(root, states[i], opt, i, btrfs)
     }
     for status in move writes { status? }
     if !opt.quiet && (opt.backup == .Always || (opt.backup == .OnFail && failed)) {
@@ -329,13 +422,21 @@ priv struct BatchFile {
     state: State = State {},
     lines: Vec<u64> = [],
     actions: Vec<Action> = [],
+    edits: Edits = Edits {},
+}
+
+priv layer Tasks.Limited(move limit: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { std.num.min(limit, std.tasks.Tasks.width()) }
+    ..
 }
 
 priv fn release_patches(mut patches: Vec<Parsed>, threads: u64) needs { std.tasks.Tasks } {
     if threads <= 1 || patches.len() <= 1 { return }
-    let chunk = 1 + (patches.len() - 1) / threads
-    std.tasks.par_for_chunks_mut(mut patches.view_of_mut(), chunk) { _, mut part =>
-        for item in mut part { item.patch = Patch {} }
+    // Free each reader's block together; fewer concurrent frees contend for the same arenas.
+    provide { Tasks.Limited(threads / 2) } {
+        std.tasks.par_for_chunks_mut(mut patches.view_of_mut(), BLOCK_PATCHES) { _, mut part =>
+            for item in mut part { item.patch = Patch {} }
+        }
     }
 }
 
@@ -352,21 +453,46 @@ priv fn stream_id(mut ids: std.SecureMap<Vec<u8>, u64>, mut slots: Vec<u64>, fil
     .Some(id)
 }
 
-priv fn apply_batch(root: std.os.DirFd, mut item: BatchFile, batch: [Parsed], entries: [Entry],
-                    offset: u64, first: u64, opt: Options)
+priv fn expand_hunks(file: FilePatch, raw: [u8]) -> FilePatch fails { BadPatch } {
+    let full = FilePatch { old: file.old.clone(), new: file.new.clone(), old_mode: file.old_mode,
+                           new_mode: file.new_mode, rename: file.rename, new_file: file.new_file,
+                           deleted_file: file.deleted_file }
+    let at = file.pending.start
+    while at < file.pending.end {
+        full.hunks.push(read_hunk(raw, mut at, .Apply)?)
+    }
+    full
+}
+
+priv fn apply_batch(root: std.os.DirFd, mut item: BatchFile, batch: [Parsed], arenas: [Vec<u8>],
+                    entries: [Entry], offset: u64, first: u64, opt: Options)
     needs { std.os.Libc, Posix }
 {
     let lines = std.mem.take(mut item.lines)
+    let edits = std.mem.replace(mut item.edits, Edits {})
     for a in item.actions {
         let i = offset + a.index
-        let file = batch[a.index].patch.files[a.file]
-        apply_one(root, mut item.state, file, entries[i], i, i >= first, opt, mut lines) ?? {
-            item.state.failed = i
+        let parsed = batch[a.index]
+        let file = parsed.patch.files[a.file]
+        if file.pending.end == 0 {
+            apply_one(root, mut item.state, file, entries[i], i, i >= first, opt, mut lines, mut edits) ?? { item.state.failed = i }
+        } else {
+            let raw = arenas[a.index / BLOCK_PATCHES][parsed.start..parsed.start + parsed.size]
+            let full = expand_hunks(file, raw) ?? { item.state.failed = i; return }
+            apply_one(root, mut item.state, full, entries[i], i, i >= first, opt, mut lines, mut edits) ?? { item.state.failed = i }
         }
         if item.state.failed != std.u64.MAX { break }
     }
-    item.lines = move lines
+    if !lines.is_empty() && offset + batch.len() < entries.len() { item.lines = move lines }
+    item.edits = move edits
     item.actions.clear()
+}
+
+// Aim for at most 256 MiB of patch input even when each patch edits just one file.
+priv fn next_window(count: u64, target: u64, edits: u64, size: u64) -> u64 {
+    let by_edits = count * target / std.num.max(1, edits)
+    let by_size = count * 256 * 1024 * 1024 / std.num.max(1, size)
+    std.num.clamp(std.num.min(by_edits, by_size), BLOCK_PATCHES, 32768)
 }
 
 // Fall back before writing if two active groups join or diagnostics need the full series.
@@ -374,47 +500,58 @@ priv fn stream_series(root: std.os.DirFd, dir: std.os.DirFd, entries: [Entry], o
     -> Option<(Vec<State>, u64)> needs { std.os.Libc, Posix, std.sys.Random, std.tasks.Tasks }
     fails { Problem, std.sys.IoError }
 {
-    let ids: std.SecureMap<Vec<u8>, u64> = std.SecureMap.new()?
-    let slots: Vec<u64> = []
-    let files: Vec<BatchFile> = []
+    let initial = std.num.min(entries.len(), 32768)
+    let ids: std.SecureMap<Vec<u8>, u64> = std.SecureMap.with_capacity(initial)?
+    let slots: Vec<u64> = Vec.with_capacity(initial)
+    let files: Vec<BatchFile> = Vec.with_capacity(initial)
     let size: u64 = 0
     let first = if !opt.dry_run && opt.backup == .Always { sub_floor(entries.len(), opt.backup_count) }
         else { entries.len() }
     let offset: u64 = 0
-    let window: u64 = if opt.threads == 1 { 16 } else { 256 }
+    let large = entries.len() >= LARGE_SERIES
+    let target: u64 = if large { 49152 } else { 4096 }
+    let window: u64 = if opt.threads == 1 { BLOCK_PATCHES } else if large { PARALLEL_WINDOW } else { 256 }
     while offset < entries.len() {
         let count = std.num.min(entries.len() - offset, window)
         let workers = std.num.min(opt.threads, 1 + (count - 1) / 8)
-        let raw = std.tasks.for_n_bounded(count, workers) { i =>
-            try read_patch(dir, entries[offset + i], opt.mmap)
-        }
+        let raw = read_batch(dir, entries[offset..offset + count], opt, workers, ids)
+        let arenas: Vec<Vec<u8>> = Vec.with_capacity(raw.len())
         let batch: Vec<Parsed> = Vec.with_capacity(count)
-        let active: Vec<u64> = []
+        let active: Vec<u64> = Vec.with_capacity(count)
+        let before = size
         let edits: u64 = 0
-        for r in move raw {
-            let parsed = r?
-            if !opt.quiet && !parsed.patch.warnings.is_empty() { return .None }
-            size += parsed.size
-            edits += parsed.patch.files.len()
-            for f in 0..parsed.patch.files.len() {
-                let file = parsed.patch.files[f]
-                let .Some(id) = stream_id(mut ids, mut slots, file, files.len()) else { return .None }
-                if id == files.len() { files.push(BatchFile {}) }
-                if files[id].actions.is_empty() { active.push(id) }
-                files[id].actions.push(Action { index: batch.len(), file: f })
+        for block in move raw {
+            arenas.push(move block.data)
+            let k: u64 = 0
+            for r in move block.patches {
+                let parsed = r?
+                if !opt.quiet && !parsed.patch.warnings.is_empty() { return .None }
+                size += parsed.size
+                edits += parsed.patch.files.len()
+                for f in 0..parsed.patch.files.len() {
+                    let id = if !block.known.is_empty() && block.known[k] != std.u64.MAX {
+                        slots[block.known[k]]
+                    } else {
+                        stream_id(mut ids, mut slots, parsed.patch.files[f], files.len()) ?? { return .None }
+                    }
+                    k += 1
+                    if id == files.len() { files.push(BatchFile { edits: Edits { enabled: opt.threads == 1 } }) }
+                    if files[id].actions.is_empty() { active.push(id) }
+                    files[id].actions.push(Action { index: batch.len(), file: f })
+                }
+                batch.push(move parsed)
             }
-            batch.push(move parsed)
         }
         if workers == 1 {
-            for id in active { apply_batch(root, mut files[id], batch, entries, offset, first, opt) }
+            for id in active { apply_batch(root, mut files[id], batch, arenas, entries, offset, first, opt) }
         } else {
             let jobs: Vec<BatchFile> = Vec.with_capacity(active.len())
             for id in active { jobs.push(std.mem.replace(mut files[id], BatchFile {})) }
-            // Let idle workers claim individual files unless the user limited the pool.
-            let chunk = if workers >= std.tasks.Tasks.width() { 1u64 }
-                else { 1 + sub_floor(jobs.len(), 1) / workers }
-            std.tasks.par_for_chunks_mut(mut jobs.view_of_mut(), chunk) { _, mut part =>
-                for item in mut part { apply_batch(root, mut item, batch, entries, offset, first, opt) }
+            // Bound the loop without grouping files of very different edit costs.
+            provide { Tasks.Limited(workers) } {
+                std.tasks.par_for_chunks_mut(mut jobs.view_of_mut(), 1) { _, mut part =>
+                    for item in mut part { apply_batch(root, mut item, batch, arenas, entries, offset, first, opt) }
+                }
             }
             let j: u64 = 0
             for job in move jobs {
@@ -422,8 +559,7 @@ priv fn stream_series(root: std.os.DirFd, dir: std.os.DirFd, entries: [Entry], o
                 j += 1
             }
             release_patches(mut batch, workers)
-            // Size the next batch by file edits: patch sizes vary widely across series.
-            window = std.num.clamp(count * 4096 / std.num.max(1, edits), 64, 8192)
+            window = next_window(count, target, edits, size - before)
         }
         for id in active {
             if files[id].state.failed != std.u64.MAX || !files[id].state.messages.is_empty() { return .None }
@@ -431,7 +567,13 @@ priv fn stream_series(root: std.os.DirFd, dir: std.os.DirFd, entries: [Entry], o
         offset += count
     }
     let states: Vec<State> = Vec.with_capacity(files.len())
-    for item in move files { states.push(move item.state) }
+    for item in move files {
+        if !opt.dry_run && !item.edits.pieces.is_empty() {
+            let edits = std.mem.replace(mut item.edits, Edits {})
+            materialize(mut item.state.files[0].image.data, mut edits)
+        }
+        states.push(move item.state)
+    }
     .Some((move states, size))
 }
 
@@ -461,11 +603,20 @@ priv fn push(root: std.os.DirFd, entries: [Entry], mut applied: Image, opt: Opti
     if opt.verbose == 0 {
         if stream_series(root, dir, entries, opt)? is .Some(pair) {
             let stats = totals(pair.0, entries.len(), pair.1)
-            return finish_push(root, entries, mut applied, opt, pair.0, entries.len(), stats)?
+            let done = finish_push(root, entries, mut applied, opt, pair.0, entries.len(), stats)?
+            if opt.threads > 1 && pair.0.len() > 256 {
+                provide { Tasks.Limited(opt.threads / 2) } {
+                    std.tasks.par_for_chunks_mut(mut pair.0.view_of_mut(), 1) { _, mut part =>
+                        for state in mut part { state = State {} }
+                    }
+                }
+            }
+            return done
         }
     }
     let raw = std.tasks.for_n_bounded(entries.len(), opt.threads) { i =>
-        try read_patch(dir, entries[i], opt.mmap)
+        let data: Vec<u8> = []
+        try read_patch(dir, entries[i].name, entries[i], opt.mmap, .Full, mut data)
     }
     let patches: Vec<Parsed> = Vec.with_capacity(raw.len())
     let size: u64 = 0

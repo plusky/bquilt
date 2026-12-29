@@ -43,7 +43,7 @@ priv fn next_word(d: [u8], mut at: u64) -> [u8] from { d } {
 }
 
 priv fn series(data: [u8]) -> Vec<Entry> fails { Problem } {
-    let entries: Vec<Entry> = []
+    let entries: Vec<Entry> = Vec.with_capacity(std.num.min(std.bytes.count_byte(data, '\n'), 131072))
     let at: u64 = 0
     while at < data.len() {
         let start = at

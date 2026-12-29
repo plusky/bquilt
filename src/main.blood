@@ -71,7 +71,26 @@ priv fn rapid(args: [std.bytes.Bytes]) -> u8
         if !opt.quiet { std.sys.Stdio.write_out("All patches applied. Nothing to do.\n")? }
         return 0
     }
+    if last - done.len() >= LARGE_SERIES { tune_heap() }
+    if std.os.target() is .Linux && opt.threads >= 32 && last - done.len() >= 256 {
+        // Grow the fd table before concurrent opens would wait for an RCU grace period.
+        let dupfd_cloexec = 1030
+        if (try std.os.Libc.fcntl(root.raw_fd(), dupfd_cloexec, 192)) is .Ok(fd) {
+            std.os.DirFd.close_quiet(std.os.DirFd.from_raw(fd))
+        }
+    }
     if push(root, entries[done.len()..last], mut applied, opt)? { 0 } else { 1 }
+}
+
+priv fn tune_heap() needs { std.sys.Env, Posix } {
+    for key in ["GLIBC_TUNABLES", "MALLOC_MMAP_THRESHOLD_", "MALLOC_TRIM_THRESHOLD_", "MALLOC_TOP_PAD_"] {
+        if std.sys.Env.var_bytes(key).is_some() { return }
+    }
+    // Grow glibc arenas in larger steps. Setting top padding disables adaptive thresholds.
+    let mib: i32 = 1024 * 1024
+    let _ = Posix.mallopt(-3, 32 * mib) // M_MMAP_THRESHOLD
+    let _ = Posix.mallopt(-1, 64 * mib) // M_TRIM_THRESHOLD
+    let _ = Posix.mallopt(-2, 64 * mib) // M_TOP_PAD
 }
 
 pub fn main() -> u8 {

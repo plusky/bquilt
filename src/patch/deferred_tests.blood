@@ -1,0 +1,70 @@
+namespace bquilt
+
+test "deferred edits split original and inserted lines and discard a failed partial update" {
+    let data: Vec<u8> = Vec.filled(20000, 'x')
+    data.push_bytes("\na\nb\nc\nd\ne\nf\ng\nlast")
+    let edits = Edits {}
+    let patch = parse("--- f\n@@ -3 +3,3 @@\n-b\n+B\n+extra\n+more\n@@ -6 +8 @@\n-e\n+E\n", 0)?
+    assert defer_edits(patch.files[0], data, false, mut edits)
+    let split = parse("--- f\n@@ -4 +4 @@\n-extra\n+changed\n@@ -7 +7 @@\n-d\n+D\n", 0)?
+    assert defer_edits(split.files[0], data, false, mut edits)
+    assert defer_edits(split.files[0], data, true, mut edits)
+    let partial = parse("--- f\n@@ -2 +2 @@\n-a\n+A\n@@ -5,2 +5 @@\n-more\n-wrong\n+X\n", 0)?
+    assert !defer_edits(partial.files[0], data, false, mut edits)
+    let crossing = parse("--- f\n@@ -5,3 +5 @@\n-more\n-c\n-d\n+X\n", 0)?
+    assert defer_edits(crossing.files[0], data, false, mut edits)
+    materialize(mut data, mut edits)
+    assert std.bytes.eq(data[20000..], "\na\nB\nextra\nX\nE\nf\ng\nlast")
+    assert edits.pieces.is_empty() && edits.added.is_empty()
+}
+
+test "deferred edits carry nearby offsets and defer to a forward match across a boundary" {
+    let data = bytes("a\nb\nc\nb\nx\nc\nd\nd\n")
+    let edits = Edits {}
+    let first = parse("--- f\n@@ -5 +5 @@\n-x\n+c\n", 0)?
+    assert defer_edits(first.files[0], data, false, mut edits)
+    let tied = parse("--- f\n@@ -3,2 +3 @@\n-b\n-c\n+pair\n", 0)?
+    assert !defer_edits(tied.files[0], data, false, mut edits)
+    let shifted = parse("--- f\n@@ -1 +1 @@\n-b\n+B\n@@ -6 +6 @@\n-d\n+D\n", 0)?
+    assert defer_edits(shifted.files[0], data, false, mut edits)
+    materialize(mut data, mut edits)
+    assert data == b"a\nB\nc\nb\nc\nc\nD\nd\n"
+}
+
+test "deferred edit sequences agree with indexed output" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let data: Vec<u8> = []
+    for i in 0..300u64 { data.push_str("abcdefghijklmno pqrstuvwxyz $i\n") }
+    let expected = data.clone()
+    let edits = Edits {}
+    for i in 0..16u64 {
+        let lines = line_offsets(expected)
+        let removed = 1 + rng.below(3)
+        let added = 1 + rng.below(3)
+        let at = rng.below(lines.len() - removed)
+        let reverse = rng.below(2) == 1
+        let num = at + 1
+        let patch = if reverse { bytes("--- f\n@@ -$num,$added +$num,$removed @@\n") }
+            else { bytes("--- f\n@@ -$num,$removed +$num,$added @@\n") }
+        for j in at..at + removed {
+            patch.push(if reverse { '+' } else { '-' })
+            patch.push_bytes(expected[lines[j]..lines[j + 1]])
+        }
+        for j in 0..added {
+            patch.push(if reverse { '-' } else { '+' })
+            patch.push_bytes("new $i $j\n")
+        }
+        let p = parse(patch, 0)?
+        let f = p.files[0]
+        let reference = apply_indexed(f, expected, true, reverse, Options {}, mut lines)
+        assert !reference.failed
+        if !defer_edits(f, data, reverse, mut edits) {
+            materialize(mut data, mut edits)
+            assert data == expected
+            data = reference.data.clone()
+        }
+        expected = move reference.data
+    }
+    materialize(mut data, mut edits)
+    assert data == expected
+}

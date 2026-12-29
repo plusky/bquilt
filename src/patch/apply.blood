@@ -149,7 +149,30 @@ priv fn preserves_offsets(file: FilePatch) -> bool {
         for i in h.prefix..h.before.len() - h.suffix {
             let a = content(h, h.before[i])
             let b = content(h, h.after[i])
-            if a.len() != b.len() || !b.ends_with("\n") { return false }
+            if a.len() != b.len() || !a.ends_with("\n") || !b.ends_with("\n") { return false }
+        }
+    }
+    true
+}
+
+// Validate the full patch before touching the only copy of the input.
+priv fn fixed_edits(file: FilePatch, mut data: Vec<u8>, reverse: bool, lines: [u64]) -> bool {
+    if file.hunks.is_empty() || !file.binary.is_empty() || !preserves_offsets(file) { return false }
+    let next: u64 = 0
+    for h in file.hunks {
+        let line = if reverse { h.new_line } else { h.old_line }
+        let before = if reverse { h.after.view_of() } else { h.before.view_of() }
+        if line < next || line >= lines.len() || before.len() >= lines.len() - line { return false }
+        next = line + before.len()
+        if h.prefix > h.suffix && next != lines.len() - 1 { return false }
+        if !same_lines(data, lines, line, h, before) { return false }
+    }
+    for h in file.hunks {
+        let line = if reverse { h.new_line } else { h.old_line }
+        let after = if reverse { h.before.view_of() } else { h.after.view_of() }
+        for i in h.prefix..after.len() - h.suffix {
+            let l = after[i]
+            data.copy_from_slice(lines[line + i], h.text, l.start, l.end - l.start)
         }
     }
     true
@@ -162,45 +185,206 @@ priv fn output_buffer(file: FilePatch, len: u64) -> Vec<u8> {
     Vec.with_capacity(size)
 }
 
-// For exact, disjoint hunks, count newlines in the gaps without indexing the whole file.
+priv fn match_at(data: [u8], at: u64, h: Hunk, expected: [Line]) -> Option<u64> {
+    let pos = at
+    for line in expected {
+        let text = content(h, line)
+        if text.len() == 0 || text.len() > data.len() - pos { return .None }
+        let end = pos + text.len()
+        if end != data.len() && text[text.len() - 1] != '\n' { return .None }
+        if !std.bytes.eq(data[pos..end], text) { return .None }
+        pos = end
+    }
+    .Some(pos)
+}
+
+// Keep nearby offsets on the streaming path. Overlapping or distant matches need the line index.
+priv fn match_near(data: [u8], cursor: u64, at: u64, h: Hunk, before: [Line], movable: bool)
+    -> Option<(u64, u64, i64)>
+{
+    if match_at(data, at, h, before) is .Some(end) { return .Some((at, end, 0)) }
+    if !movable { return .None }
+    let lo = at
+    let hi = at
+    for n in 1..=128u64 {
+        if hi < data.len() {
+            hi = line_end(data, hi)
+            if match_at(data, hi, h, before) is .Some(end) { return .Some((hi, end, n.to_i64())) }
+        }
+        if lo == cursor { return .None }
+        lo = if std.bytes.rfind_byte(data[cursor..lo - 1], '\n') is .Some(p) { cursor + p + 1 } else { cursor }
+        if match_at(data, lo, h, before) is .Some(end) { return .Some((lo, end, -n.to_i64())) }
+    }
+    .None
+}
+
+priv fn skip_lines(data: [u8], start: u64, count: u64) -> Option<u64> {
+    let pos = start
+    let line: u64 = 0
+    while line + 32 < count && data.len() - pos >= 4096 {
+        let n = std.bytes.count_byte(data[pos..pos + 4096], '\n')
+        if line + n >= count { break }
+        line += n
+        pos += 4096
+    }
+    while line < count && data.len() - pos >= 64 {
+        let mask = std.bytes.mask64(data, pos, '\n')
+        let n = mask.popcount()
+        if line + n >= count { break }
+        line += n
+        pos += 64
+    }
+    while line < count {
+        if pos == data.len() { return .None }
+        pos = line_end(data, pos)
+        line += 1
+    }
+    .Some(pos)
+}
+
+priv fn edit_target(original: u64, movable: bool, offset: i64) -> u64 {
+    if !movable { original }
+    else if offset < 0 { sub_floor(original, (-offset).to_u64()) }
+    else { original + offset.to_u64() }
+}
+
 priv fn exact_edits(file: FilePatch, data: [u8], reverse: bool) -> Option<Applied> {
     let result = Applied {}
     let pos: u64 = 0
     let line: u64 = 0
+    let offset: i64 = 0
     for h in file.hunks {
-        let target = if reverse { h.new_line } else { h.old_line }
+        let original = if reverse { h.new_line } else { h.old_line }
+        if original > data.len() { return .None }
+        let movable = h.prefix == h.suffix || (original != 0 && h.prefix < h.suffix)
+        let target = edit_target(original, movable, offset)
         if target < line || target > data.len() { return .None }
         let cursor = pos
-        while line < target && data.len() - pos >= 4096 {
-            let n = std.bytes.count_byte(data[pos..pos + 4096], '\n')
-            if line + n >= target { break }
-            line += n
-            pos += 4096
-        }
-        while line < target {
-            if pos == data.len() { return .None }
-            pos = line_end(data, pos)
-            line += 1
-        }
-        let start = pos
+        pos = skip_lines(data, cursor, target - line) ?? { return .None }
+        line = target
         let before = if reverse { h.after.view_of() } else { h.before.view_of() }
         let after = if reverse { h.before.view_of() } else { h.after.view_of() }
-        for expected in before {
-            let end = line_end(data, pos)
-            if pos == end || !std.bytes.eq(data[pos..end], content(h, expected)) { return .None }
-            pos = end
-        }
+        let .Some(found) = match_near(data, cursor, pos, h, before, movable) else { return .None }
+        let start = found.0
+        pos = found.1
+        line = (line.to_i64() + found.2).to_u64()
+        offset = line.to_i64() - original.to_i64()
         if h.prefix > h.suffix && pos != data.len() { return .None }
         if result.places.is_empty() { result.data = output_buffer(file, data.len()) }
         result.data.push_bytes(data[cursor..start])
         for added in after { result.data.push_bytes(content(h, added)) }
-        let movable = h.prefix == h.suffix || (target != 0 && h.prefix < h.suffix)
-        result.places.push(Placement { found: true, line: target, count: before.len(), movable })
+        result.places.push(Placement { found: true, line, offset, count: before.len(), movable })
         result.rejected.push(false)
         line += before.len()
     }
     result.data.push_bytes(data[pos..])
     .Some(move result)
+}
+
+@derive(Copy)
+priv struct Piece {
+    start: u64,
+    end: u64,
+    lines: u64 = std.u64.MAX,
+    added: bool = false,
+}
+
+priv struct Edits {
+    enabled: bool = false,
+    pieces: Vec<Piece> = [],
+    added: Vec<u8> = [],
+}
+
+// Only the untouched tail can have an unknown line count. Keep the old pieces until every hunk matched.
+priv fn defer_edits(file: FilePatch, data: [u8], reverse: bool, mut edits: Edits) -> bool {
+    if file.hunks.is_empty() || file.hunks.len() > 64 || edits.pieces.len() >= 256 ||
+       edits.added.len() >= data.len() / 2 || !file.binary.is_empty() { return false }
+    let next: Vec<Piece> = Vec.with_capacity(edits.pieces.len() + 2 * file.hunks.len() + 1)
+    let part = if edits.pieces.is_empty() { Piece { start: 0, end: data.len() } } else { edits.pieces[0] }
+    let index: u64 = 1
+    let line: u64 = 0
+    let offset: i64 = 0
+    for h in file.hunks {
+        let before = if reverse { h.after.view_of() } else { h.before.view_of() }
+        let after = if reverse { h.before.view_of() } else { h.after.view_of() }
+        let original = if reverse { h.new_line } else { h.old_line }
+        if original > data.len() + edits.added.len() { return false }
+        let movable = h.prefix == h.suffix || (original != 0 && h.prefix < h.suffix)
+        let target = edit_target(original, movable, offset)
+        if target < line || before.len() == 0 || after.len() == 0 { return false }
+        while target - line >= part.lines {
+            if index >= edits.pieces.len() { return false }
+            if part.start < part.end { next.push(part) }
+            line += part.lines
+            part = edits.pieces[index]
+            index += 1
+        }
+        let skip = target - line
+        let src = if part.added { edits.added[part.start..part.end] } else { data[part.start..part.end] }
+        let start = skip_lines(src, 0, skip) ?? { return false }
+        let end: u64 = 0
+        let remain = part.lines - skip
+        if remain >= before.len() {
+            let .Some(found) = match_near(src, 0, start, h, before, movable) else { return false }
+            start = found.0
+            end = found.1
+            let delta = found.2
+            if index < edits.pieces.len() {
+                // A forward match spanning the boundary could outrank a backward match.
+                if delta < 0 && before.len() + (-delta).to_u64() > remain { return false }
+                if h.prefix > h.suffix { return false }
+            } else if h.prefix > h.suffix && end != src.len() { return false }
+            skip = (skip.to_i64() + delta).to_u64()
+        } else {
+            if h.prefix > h.suffix || match_at(src, start, h, before[..remain]) is .None { return false }
+        }
+        offset = (line + skip).to_i64() - original.to_i64()
+        if skip != 0 {
+            next.push(Piece { start: part.start, end: part.start + start, lines: skip, added: part.added })
+        }
+        let consumed = skip + before.len()
+        let from = remain
+        while from < before.len() {
+            if index >= edits.pieces.len() { return false }
+            part = edits.pieces[index]
+            index += 1
+            let seg = if part.added { edits.added[part.start..part.end] } else { data[part.start..part.end] }
+            consumed = std.num.min(part.lines, before.len() - from)
+            end = match_at(seg, 0, h, before[from..from + consumed]) ?? { return false }
+            from += consumed
+        }
+        let at = edits.added.len()
+        for added in after {
+            let text = content(h, added)
+            if !text.ends_with("\n") { return false }
+            edits.added.push_bytes(text)
+        }
+        next.push(Piece { start: at, end: edits.added.len(), lines: after.len(), added: true })
+        part.start += end
+        if part.lines != std.u64.MAX { part.lines -= consumed }
+        line += skip + before.len()
+    }
+    if part.start < part.end { next.push(part) }
+    while index < edits.pieces.len() {
+        next.push(edits.pieces[index])
+        index += 1
+    }
+    edits.pieces = move next
+    true
+}
+
+priv fn materialize(mut data: Vec<u8>, mut edits: Edits) {
+    if !edits.pieces.is_empty() {
+        let len: u64 = 0
+        for p in edits.pieces { len += p.end - p.start }
+        let out: Vec<u8> = Vec.with_capacity(len)
+        for p in edits.pieces {
+            if p.added { out.push_bytes(edits.added[p.start..p.end]) }
+            else { out.push_bytes(data[p.start..p.end]) }
+        }
+        data = move out
+    }
+    edits = Edits { enabled: edits.enabled }
 }
 
 priv fn apply_indexed(file: FilePatch, data: [u8], exists: bool, reverse: bool, opt: Options,
@@ -223,7 +407,7 @@ priv fn apply_indexed(file: FilePatch, data: [u8], exists: bool, reverse: bool, 
     }
     let create = if reverse { deletes(file) } else { creates(file) }
     let delete = if reverse { creates(file) } else { deletes(file) }
-    if data.len() >= 16384 && lines.is_empty() && exists && !create && !delete && opt.analyze == 0 {
+    if data.len() >= 8192 && lines.is_empty() && exists && !create && !delete && opt.analyze == 0 {
         if exact_edits(file, data, reverse) is .Some(result) { return result }
     }
     if lines.is_empty() { lines = line_offsets(data) }
