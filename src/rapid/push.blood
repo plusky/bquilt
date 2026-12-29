@@ -373,6 +373,31 @@ priv fn save_index(n: u64, strips: u64, k: u64) -> u64 {
     col * (n / strips) + std.num.min(col, n % strips) + k / strips
 }
 
+priv fn same_save_parent(a: State, b: State) -> bool {
+    if a.files.len() != 1 || b.files.len() != 1 { return false }
+    let x = a.files[0].path.view_of()
+    let y = b.files[0].path.view_of()
+    std.bytes.eq(x[..leaf_start(x)], y[..leaf_start(y)])
+}
+
+// Keep short runs in one directory on one writer. Each strip advances by one group every `strips` ranks.
+priv fn btrfs_runs(states: [State], strips: u64) -> Vec<(u64, u64)> {
+    let next = Vec.filled(strips, 0u64)
+    let runs: Vec<(u64, u64)> = Vec.with_capacity(states.len())
+    for k in 0..states.len() {
+        let col = k % strips
+        if k < next[col] { continue }
+        let i = save_index(states.len(), strips, k)
+        let count = 1u64
+        while count < 8 && k + count * strips < states.len() && same_save_parent(states[i], states[i + count]) {
+            count += 1
+        }
+        next[col] = k + count * strips
+        runs.push((k, count))
+    }
+    runs
+}
+
 priv fn save_states(root: std.os.DirFd, states: [State], entries: [Entry], opt: Options, failed: bool)
     needs { std.os.Libc, Posix, std.sys.Stdio, std.tasks.Tasks } fails { std.os.Errno, std.sys.IoError }
 {
@@ -392,11 +417,31 @@ priv fn save_states(root: std.os.DirFd, states: [State], entries: [Entry], opt: 
     let btrfs = on_btrfs(root)
     let writers = std.num.min(opt.threads, if btrfs { 4 } else { 64 })
     let strips = std.num.min(states.len(), if writers == 1 { 1u64 } else { writers * 8 })
-    let writes = std.tasks.for_n_bounded(states.len(), writers) { k =>
-        let i = save_index(states.len(), strips, k)
-        try save_group(root, states[i], opt, i, btrfs)
+    if btrfs && writers > 1 && !failed && states.len() > strips {
+        let runs = btrfs_runs(states, strips)
+        let writes = std.tasks.for_n_bounded(runs.len(), writers) { j =>
+            let (k, count) = runs[j]
+            let start = save_index(states.len(), strips, k)
+            let first = (states.len(), 0i32)
+            for offset in 0..count {
+                let i = start + offset
+                if (try save_group(root, states[i], opt, i, true)) is .Err(e) && first.0 == states.len() {
+                    first = (k + offset * strips, e.code)
+                }
+            }
+            first
+        }
+        // A later run may fail at an earlier interleaved rank.
+        let first = (states.len(), 0i32)
+        for error in writes { if error.0 < first.0 { first = error } }
+        if first.0 < states.len() { fail std.os.Errno { code: first.1 } }
+    } else {
+        let writes = std.tasks.for_n_bounded(states.len(), writers) { k =>
+            let i = save_index(states.len(), strips, k)
+            try save_group(root, states[i], opt, i, btrfs)
+        }
+        for status in move writes { status? }
     }
-    for status in move writes { status? }
     if !opt.quiet && (opt.backup == .Always || (opt.backup == .OnFail && failed)) {
         let count = if opt.backup_count == std.u64.MAX { "all" } else { "last ${opt.backup_count}" }
         std.sys.Stdio.write_out("Saving quilt backup files ($count)...\n")?

@@ -383,6 +383,39 @@ test "interleaved saves visit each file once with uneven strips" {
     }
 }
 
+test "Btrfs save runs stop at eight groups, parent changes and uneven strip ends" {
+    let states = Vec.filled(21, State {})
+    for i in 0..states.len() {
+        let dir = if i < 9 { "a" } else { "a/b" }
+        states[i].files.push(Tracked { path: bytes("$dir/$i"), existed: true, image: Image {} })
+    }
+    states[19].files.clear()
+    let runs = btrfs_runs(states, 2)
+    assert runs == [(0, 8), (1, 8), (16, 1), (17, 1), (18, 2), (19, 1)]
+}
+
+test "a save error still attempts later neighbors and reports the first interleaved error" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let states = Vec.filled(33, State {})
+        // The missing deletion at rank 1 precedes the invalid symlink at rank 16.
+        for i in 0..4u64 {
+            let image = Image { exists: i != 3, mode: if i == 1 { 0o120000 } else { 0 } }
+            states[i].files.push(Tracked { path: bytes("f$i"), existed: true, last: 0, image: move image })
+        }
+        let error = 0i32
+        save_states(root, states, [], Options { threads: 2, quiet: true }, false) catch {
+            std.os.Errno { code } => { error = code },
+            _ => ?,
+        }
+        assert error == std.os.ENOENT
+        assert read_image(root, "f2", false)?.exists
+    }
+}
+
 test "writes cannot follow symlink parents or overwrite hard links in place" {
     provide { std.sys.Host, std.os.Libc, Posix } {
         let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
