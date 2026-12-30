@@ -161,6 +161,15 @@ components with `O_NOFOLLOW`, creating directories only when requested.
 It writes a replacement beside its destination and renames it into place,
 so other hard links still point to the original inode.
 
+For rapid pushes, a group that spans several paths writes new names
+first. A simple rename can then remove the source without copying it
+for rollback. In longer chains, bquilt keeps a temporary hard link to
+each existing file it changes before the last save. If a save fails,
+it tries to undo the group's writes in reverse order, preserving the
+original inodes. If restoring a name fails, its temporary link remains.
+If a target name starts with `.bquilt.`, one writer handles the saves
+so another writer cannot replace a live temporary file.
+
 Rapid push interleaves groups during saving to spread writes across
 directories. It uses at most four concurrent writers on Btrfs and 64
 elsewhere, subject to the requested worker count. After a successful

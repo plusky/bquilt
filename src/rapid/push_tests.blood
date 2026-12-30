@@ -27,6 +27,105 @@ test "a rename can update an already renamed destination without overwriting a s
     }
 }
 
+test "a failed rename destination preserves the source for retry and backup" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "src", "old\n")?
+        qput(root, "patches/move", "diff --git a/src b/out/dst\nrename from src\nrename to out/dst\n")?
+        root.mkdir_at_bytes("out", 0o700)?
+        for i in 0..128u64 {
+            root.mkdir_at_bytes(bytes("out/.bquilt.${std.os.current_pid()}.0.$i"), 0o700)?
+        }
+        let entries = series("move\n")?
+        let log = Image {}
+        let opt = Options { quiet: true, threads: 2, backup: .Always }
+        let error = 0i32
+        let _ = push(root, entries, mut log, opt) catch {
+            std.os.Errno { code } => { error = code; false },
+            _ => ?,
+        }
+        assert error == std.os.EEXIST
+        assert qexists(root, "src") && qread(root, "src")? == b"old\n" && !qexists(root, "out/dst")
+        assert !qexists(root, ".pc/applied-patches") && !qexists(root, ".pc/move/src")
+        root.rename_at_bytes("out", root, "occupied")?
+        assert push(root, entries, mut log, opt)?
+        assert !qexists(root, "src") && qread(root, "out/dst")? == b"old\n"
+        assert qread(root, ".pc/move/src")? == b"old\n" && qread(root, ".pc/applied-patches")? == b"move\n"
+    }
+}
+
+test "a failed rename into a deleted name keeps the original inode" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "a", "old\n")?
+        root.link_at_bytes("a", root, "peer", 0)?
+        qput(root, "b", "stale\n")?
+        qput(root, "patches/edit", "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+edited\n")?
+        qput(root, "patches/delete", "--- a/b\n+++ /dev/null\n@@ -1 +0,0 @@\n-stale\n")?
+        qput(root, "patches/move", "diff --git a/a b/b\nrename from a\nrename to b\n")?
+        for i in 0..128u64 {
+            root.mkdir_at_bytes(bytes(".bquilt.${std.os.current_pid()}.0.$i"), 0o700)?
+        }
+        let entries = series("edit\ndelete\nmove\n")?
+        let log = Image {}
+        let opt = Options { quiet: true, threads: 2, backup: .Always }
+        let error = 0i32
+        let _ = push(root, entries, mut log, opt) catch {
+            std.os.Errno { code } => { error = code; false },
+            _ => ?,
+        }
+        assert error == std.os.EEXIST
+        assert qexists(root, "a") && qread(root, "b")? == b"stale\n"
+        assert std.sys.stat_ino(root.fstatat_bytes("a", 0)?) == std.sys.stat_ino(root.fstatat_bytes("peer", 0)?)
+        assert !qexists(root, ".pc/applied-patches")
+    }
+}
+
+test "a patch target can share a rollback link's name" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "dir/a", "old")?
+        qput(root, "dir/b", "stale")?
+        let states = Vec.filled(2, State {})
+        states[0].files.push(Tracked { path: b"dir/a", existed: true, last: 0, image: Image {} })
+        states[0].files.push(Tracked { path: b"dir/b", existed: true, last: 0, image: Image { exists: true, data: b"new" } })
+        assert save_workers(states, 2) == 2
+        let path = bytes("dir/.bquilt.keep.${std.os.current_pid()}.0.0.0")
+        states[1].files.push(Tracked { path: path.clone(), existed: false, last: 0, image: Image { exists: true, data: b"expected" } })
+        assert save_workers(states, 2) == 1
+        save_states(root, states, [], Options { threads: 2, quiet: true }, false)?
+        assert qexists(root, path) && qread(root, path)? == b"expected"
+    }
+}
+
+test "a failed rename source removal rolls back new and replaced destinations" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, b"\xff", "old")?
+        root.link_at_bytes(b"\xff", root, "peer", 0)?
+        root.mkdir_at_bytes("src", 0o700)?
+        let state = State {}
+        state.files.push(Tracked { path: b"\xff", existed: true, last: 0, image: Image { exists: true, data: b"new" } })
+        state.files.push(Tracked { path: b"src", existed: true, last: 0, image: Image {} })
+        state.files.push(Tracked { path: b"dst", existed: false, last: 0, image: Image { exists: true, data: b"old" } })
+        assert (try save_group(root, state, Options {}, 0, on_btrfs(root))).is_err()
+        assert qread(root, b"\xff")? == b"old" && !qexists(root, "dst")
+        assert std.sys.stat_ino(root.fstatat_bytes(b"\xff", 0)?) == std.sys.stat_ino(root.fstatat_bytes("peer", 0)?)
+    }
+}
+
 test "wrong file type reports the expected mode before the actual mode" {
     provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bquilt-")?

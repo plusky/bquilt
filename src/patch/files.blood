@@ -216,6 +216,58 @@ priv fn discard_temp(dir: std.os.DirFd, name: [u8]) needs { std.os.Libc } {
     dir.unlink_at_bytes(name, 0) catch { std.os.Errno { .. } => { return } }
 }
 
+priv struct SavedPath {
+    path: Vec<u8>,
+    link: Vec<u8> = [],
+}
+
+// Keep the inode so rollback needs neither a data copy nor another temporary file.
+priv fn keep_path(root: std.os.DirFd, mut saved: Vec<SavedPath>, path: [u8], slot: u64)
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    let dir = image_parent(root, path, true)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let leaf = path[leaf_start(path)..]
+    let st = dir.fstatat_bytes(leaf, std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } if code == std.os.ENOENT => {
+            saved.push(SavedPath { path: bytes(path) })
+            return
+        },
+        _ => ?,
+    }
+    let kind = std.sys.stat_mode(st) & 0o170000
+    if kind != 0o100000 && kind != 0o120000 { fail std.os.Errno { code: std.os.EINVAL } }
+    for i in 0..128u64 {
+        let link = bytes(".bquilt.keep.${std.os.current_pid()}.$slot.${saved.len()}.$i")
+        dir.link_at_bytes(leaf, dir, link, 0) catch {
+            std.os.Errno { code } if code == std.os.EEXIST => { continue },
+            _ => ?,
+        }
+        saved.push(SavedPath { path: bytes(path), link })
+        return
+    }
+    fail std.os.Errno { code: std.os.EEXIST }
+}
+
+priv fn release_paths(root: std.os.DirFd, saved: [SavedPath], success: bool)
+    needs { std.os.Libc, Posix }
+{
+    let i = saved.len()
+    while i != 0 {
+        i -= 1
+        let item = saved[i]
+        let dir = image_parent(root, item.path, false) ?? { continue }
+        defer std.os.DirFd.close_quiet(move dir)
+        let name = item.path[leaf_start(item.path)..]
+        if item.link.is_empty() {
+            if !success { discard_temp(dir, name) }
+        } else {
+            if !success { dir.rename_at_bytes(item.link, dir, name) ?? { continue } }
+            discard_temp(dir, item.link)
+        }
+    }
+}
+
 priv fn on_btrfs(dir: std.os.DirFd) -> bool needs { std.os.Libc } {
     (dir.linux_fs_magic() ?? 0) == 0x9123683e
 }

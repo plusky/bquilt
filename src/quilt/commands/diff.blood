@@ -703,67 +703,15 @@ priv fn qd_series(q: Q, name: [u8], fork: [u8], zero: bool) -> Vec<u8> fails { P
     fail Problem { message: "Patch is not in series", path: bytes(name) }
 }
 
-priv struct QDiffSaved {
-    path: Vec<u8>,
-    link: Vec<u8> = [],
-}
-
-// Keep the inode until every replacement (including series and applied-patches) succeeds.
-priv fn qd_keep(root: std.os.DirFd, mut saved: Vec<QDiffSaved>, path: [u8])
-    needs { std.os.Libc } fails { std.os.Errno }
-{
-    let dir = parent_dir(root, path, true)?
-    defer std.os.DirFd.close_quiet(move dir)
-    let leaf = path[leaf_start(path)..]
-    let st = dir.fstatat_bytes(leaf, std.os.AT_SYMLINK_NOFOLLOW) catch {
-        std.os.Errno { code } if code == std.os.ENOENT => {
-            saved.push(QDiffSaved { path: bytes(path) })
-            return
-        },
-        _ => ?,
-    }
-    let kind = std.sys.stat_mode(st) & 0o170000
-    if kind != 0o100000 && kind != 0o120000 { fail std.os.Errno { code: std.os.EINVAL } }
-    for i in 0..128u64 {
-        let link = bytes(".bquilt.refresh.${std.os.current_pid()}.${saved.len()}.$i")
-        dir.link_at_bytes(leaf, dir, link, 0) catch {
-            std.os.Errno { code } if code == std.os.EEXIST => { continue },
-            _ => ?,
-        }
-        saved.push(QDiffSaved { path: bytes(path), link })
-        return
-    }
-    fail std.os.Errno { code: std.os.EEXIST }
-}
-
-priv fn qd_release(root: std.os.DirFd, saved: [QDiffSaved], success: bool)
-    needs { std.os.Libc }
-{
-    let i = saved.len()
-    while i != 0 {
-        i -= 1
-        let item = saved[i]
-        let dir = parent_dir(root, item.path, false) ?? { continue }
-        defer std.os.DirFd.close_quiet(move dir)
-        let name = item.path[leaf_start(item.path)..]
-        if item.link.is_empty() {
-            if !success { discard_temp(dir, name) }
-        } else {
-            if !success { dir.rename_at_bytes(item.link, dir, name) ?? { continue } }
-            discard_temp(dir, item.link)
-        }
-    }
-}
-
 priv fn qd_install(root: std.os.DirFd, q: Q, o: QDiffOptions, name: [u8], stage: [u8],
                    data: [u8], changed: bool, series_data: [u8], warnings: [QDiffWhitespace]) -> bool
     needs { std.os.Libc, Posix, std.sys.Stdio, std.sys.Process }
     fails { Problem, std.os.Errno, std.sys.IoError }
 {
     let path = qpatch(q, name)
-    let saved: Vec<QDiffSaved> = []
+    let saved: Vec<SavedPath> = []
     let success = false
-    defer qd_release(root, saved, success)
+    defer release_paths(root, saved, success)
     if changed {
         let target = qio_resolve(root, path, .Write)?
         if target.path == q.series || std.bytes.starts_with(target.path, qcat(q.pc, "/", "")) {
@@ -771,7 +719,7 @@ priv fn qd_install(root: std.os.DirFd, q: Q, o: QDiffOptions, name: [u8], stage:
         }
         if o.backup && qexists(root, path) {
             try {
-                qd_keep(root, mut saved, qcat(path, "~", ""))?
+                keep_path(root, mut saved, qcat(path, "~", ""), 0)?
                 qio_backup(root, path)?
             } catch {
                 std.os.Errno { code } if code == std.os.EACCES => {
@@ -782,32 +730,32 @@ priv fn qd_install(root: std.os.DirFd, q: Q, o: QDiffOptions, name: [u8], stage:
                 _ => ?,
             }
         }
-        qd_keep(root, mut saved, target.path)?
+        keep_path(root, mut saved, target.path, 0)?
         qwrite(root, path, data)?
     }
     if !std.bytes.eq(series_data, q.raw) {
-        qd_keep(root, mut saved, q.series)?
+        keep_path(root, mut saved, q.series, 0)?
         qput(root, q.series, series_data)?
     }
     if o.trim {
         for ws in warnings {
             let file = read_image(root, ws.file, false)?
             file.data = qd_clean(file.data, ws.lines)
-            qd_keep(root, mut saved, ws.file)?
+            keep_path(root, mut saved, ws.file, 0)?
             save(root, ws.file, file, false, 65536, 0)?
         }
     }
     let dir = join_path(q.pc, name)
     let marker = qcat(dir, "~refresh", "")
     if qexists(root, marker) {
-        qd_keep(root, mut saved, marker)?
+        keep_path(root, mut saved, marker, 0)?
         qunlink(root, marker)?
     }
     if o.relative {
         qput(root, join_path(stage, ".timestamp"), "")?
         let applied = q.applied.clone()
         applied.push(bytes(name))
-        qd_keep(root, mut saved, join_path(q.pc, "applied-patches"))?
+        keep_path(root, mut saved, join_path(q.pc, "applied-patches"), 0)?
         qlog(root, q, applied)?
         let parent = parent_dir(root, dir, true)?
         defer std.os.DirFd.close_quiet(move parent)
@@ -818,7 +766,7 @@ priv fn qd_install(root: std.os.DirFd, q: Q, o: QDiffOptions, name: [u8], stage:
         let _ = Posix.exchange(root.raw_fd(), src, parent.raw_fd(), dst, std.os.RENAME_NOREPLACE)?
     } else if changed {
         let stamp = join_path(dir, ".timestamp")
-        qd_keep(root, mut saved, stamp)?
+        keep_path(root, mut saved, stamp, 0)?
         qput(root, stamp, "")?
     }
     success = true

@@ -352,9 +352,35 @@ priv fn evaluate(root: std.os.DirFd, groups: [Vec<Action>], patches: [Parsed], e
     states
 }
 
+priv fn save_renames(root: std.os.DirFd, files: [Tracked], opt: Options, slot: u64)
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    // Publish new names before removing or recreating their sources.
+    let order: Vec<u64> = []
+    for existed in [false, true] {
+        for i in 0..files.len() {
+            let file = files[i]
+            if file.existed == existed && file.last != std.u64.MAX && (existed || file.image.exists) {
+                order.push(i)
+            }
+        }
+    }
+    let saved: Vec<SavedPath> = []
+    let success = false
+    defer release_paths(root, saved, success)
+    for i in 0..order.len() {
+        let file = files[order[i]]
+        if file.existed && i + 1 < order.len() { keep_path(root, mut saved, file.path, slot)? }
+        save(root, file.path, file.image, file.image.exists, opt.buffer_size, slot)?
+        if !file.existed { saved.push(SavedPath { path: file.path.clone() }) }
+    }
+    success = true
+}
+
 priv fn save_group(root: std.os.DirFd, state: State, opt: Options, slot: u64, btrfs: bool)
     needs { std.os.Libc, Posix } fails { std.os.Errno }
 {
+    if state.files.len() > 1 { return save_renames(root, state.files, opt, slot)? }
     for file in state.files {
         if file.last == std.u64.MAX || (!file.existed && !file.image.exists) { continue }
         if file.image.exists && resolve_parent(root, file.path, true) is .Some(dir) {
@@ -398,6 +424,18 @@ priv fn btrfs_runs(states: [State], strips: u64) -> Vec<(u64, u64)> {
     runs
 }
 
+priv fn save_workers(states: [State], limit: u64) -> u64 {
+    // A patch may publish a name another writer is still using for rollback.
+    if limit > 1 {
+        for state in states {
+            for file in state.files {
+                if std.bytes.starts_with(file.path[leaf_start(file.path)..], ".bquilt.") { return 1 }
+            }
+        }
+    }
+    limit
+}
+
 priv fn save_states(root: std.os.DirFd, states: [State], entries: [Entry], opt: Options, failed: bool)
     needs { std.os.Libc, Posix, std.sys.Stdio, std.tasks.Tasks } fails { std.os.Errno, std.sys.IoError }
 {
@@ -415,8 +453,9 @@ priv fn save_states(root: std.os.DirFd, states: [State], entries: [Entry], opt: 
         }
     }
     let btrfs = on_btrfs(root)
-    let writers = std.num.min(opt.threads, if btrfs { 4 } else { 64 })
-    let strips = std.num.min(states.len(), if writers == 1 { 1u64 } else { writers * 8 })
+    let limit = std.num.min(opt.threads, if btrfs { 4 } else { 64 })
+    let strips = std.num.min(states.len(), if limit == 1 { 1u64 } else { limit * 8 })
+    let writers = save_workers(states, limit)
     if btrfs && writers > 1 && !failed && states.len() > strips {
         let runs = btrfs_runs(states, strips)
         let writes = std.tasks.for_n_bounded(runs.len(), writers) { j =>
