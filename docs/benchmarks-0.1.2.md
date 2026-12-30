@@ -765,6 +765,69 @@ have erased the 342.4 ms lead in round 1. Across all ten six-program
 comparisons on eight-worker Btrfs, 0.1.2 beat rapidquilt in **113/120**
 rounds. These comparisons are separate from the release matrix.
 
+### Combining the directory scheduler and worker edits
+
+The two changes together passed both eight-worker Btrfs comparisons.
+The [scheduler](#one-active-save-run-per-directory) limits concurrent
+saves in the same directory. [Combining edits](#combining-repeated-edits-before-saving)
+reduces the number of times a worker assembles a file. We merged
+the two earlier trials on the same 0.1.2 source without tuning either
+one. Only the combined build was eligible. The scheduler alone remained
+in the comparison to help distinguish the effects.
+
+We required at least 10/12 wins, a lower median and no higher
+nearest-rank p90 against the unchanged cross-build, plus lower medians
+than both releases and rapidquilt. Each set had to pass independently.
+We used different balanced orders for the two sets. Times are medians
+(min–max) for full kernel pushes on x86_64. Each win count compares
+the row with the named column in the same round.
+
+| Session | Build | Elapsed (s) | p90 (s) | vs control | vs directory scheduler | vs 0.1.2 | vs 0.1.1 | vs rapidquilt |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| First | Published 0.1.2 | 1.547 (1.458–1.635) | 1.612 | 5/12 | 5/12 | — | 10/12 | 12/12 |
+| First | Published 0.1.1 | 1.615 (1.484–1.745) | 1.724 | 3/12 | 2/12 | 2/12 | — | 9/12 |
+| First | Unchanged cross-build | 1.567 (1.403–1.667) | 1.606 | — | 2/12 | 7/12 | 9/12 | 12/12 |
+| First | One writer per directory | 1.511 (1.419–1.565) | 1.556 | 10/12 | — | 7/12 | 10/12 | 12/12 |
+| First | Both changes | 1.505 (1.360–1.591) | 1.562 | 10/12 | 7/12 | 8/12 | 11/12 | 12/12 |
+| First | rapidquilt | 1.687 (1.667–1.856) | 1.763 | 0/12 | 0/12 | 0/12 | 3/12 | — |
+| Repeat | Published 0.1.2 | 1.528 (1.446–1.689) | 1.634 | 9/12 | 2/12 | — | 6/12 | 11/12 |
+| Repeat | Published 0.1.1 | 1.568 (1.462–1.659) | 1.644 | 7/12 | 1/12 | 6/12 | — | 10/12 |
+| Repeat | Unchanged cross-build | 1.561 (1.367–1.664) | 1.660 | — | 2/12 | 3/12 | 5/12 | 10/12 |
+| Repeat | One writer per directory | 1.499 (1.411–1.528) | 1.526 | 10/12 | — | 10/12 | 11/12 | 12/12 |
+| Repeat | Both changes | 1.500 (1.401–1.549) | 1.531 | 10/12 | 8/12 | 8/12 | 9/12 | 12/12 |
+| Repeat | rapidquilt | 1.630 (1.538–1.846) | 1.735 | 2/12 | 0/12 | 1/12 | 2/12 | — |
+
+The combined build cut the control median by 62.0 ms and 60.5 ms.
+It beat rapidquilt in **24/24** rounds and 0.1.2 in **16/24**.
+The scheduler alone had a slightly lower p90 both times and a
+0.9 ms lower median on the repeat. Published 0.1.2 lost to rapidquilt
+by 50.5 ms in repeat round 8, bringing its record across the twelve
+six-program comparisons to **136/144**.
+
+We profiled all four combinations separately in eight balanced rounds.
+In order (unchanged, worker edits, scheduler, both), median application
+times were 393.9, 378.5, 391.9 and 380.2 ms. Combining edits reduced
+application time in 8/8 pairs with either schedule. Median save times
+were 1,166.4, 1,241.7, 1,158.7 and 1,152.5 ms. The scheduler reduced
+save time in 6/8 pairs with either edit policy. Median peak RSS fell
+from 1,107 MiB to 1,049 MiB with both changes. All 144 timed pushes
+and 32 profiles passed the output checks.
+
+To see whether the effects added up, we subtracted both single-change
+times from the combined time and added back the control in each round.
+The median difference was −5.3 ms (−18.6 to 25.2) for application and
+−37.9 ms (−140.4 to 156.1) for saving. Both ranges cross zero, so the
+profiles give little evidence of a consistent extra gain from combining
+the changes.
+
+On ARM64 Btrfs the combined kernel dry run took a median 1.138 s
+against 1.194 s for the control and 1.576 s for rapidquilt. We also
+tested two patches touching 4,096 small files. A single parent directory
+limits the scheduler to one writer. With one directory the combined
+build took 929.6 ms against rapidquilt's 933.2 ms; with 32 directories,
+747.8 ms against 748.9 ms. It won only **3/6** pairs in each layout.
+These small files exercise scheduling without triggering deferred edits.
+
 ## Synthetic series
 
 This [2,000-patch series](benchmarks.md#generating-the-synthetic-series)
