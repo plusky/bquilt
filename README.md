@@ -107,11 +107,11 @@ to update just the series. The failing patch still needs a fix.
   parallel and saves them in series order. GNU quilt can pop each patch,
   even when several patches change the same file.
 - `bquilt --quilt push -a --transactional` applies patches serially and
-  attempts to roll back the whole push on failure. After a process interruption,
-  run `bquilt doctor` to inspect the stack and
-  [`bquilt recover`](docs/cli.md#recover-an-interrupted-push) to undo
-  the journaled push. Recovery stops on unexpected edits. Keep separate
-  backups for power loss.
+  attempts to roll back the whole push on failure. After an interruption or
+  incomplete rollback, run `bquilt doctor`. If a transaction is pending, run
+  [`bquilt recover`](docs/cli.md#recover-an-interrupted-push) with the same
+  build and configuration as the push. Recovery stops on unexpected edits.
+  Keep separate backups for power loss.
 
 ### Apply a large series in rapid mode
 
@@ -129,7 +129,7 @@ Rapid mode records progress in `.pc/applied-patches`. By default it
 keeps backups only on failure, for up to 100 patches. Add
 `-b always --backup-count all` to keep every backup.
 Starting with 0.1.5, `bquilt series` and `bquilt unapplied` read this
-log so the shell can complete patch names after a partial rapid push.
+log so the shell can complete patch names after a rapid push.
 
 `bquilt push` normally selects quilt for `patches/series` and rapid
 mode for a top-level `series`. In scripts, use `--quilt` or `--rapid`

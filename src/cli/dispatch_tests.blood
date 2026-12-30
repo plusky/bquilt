@@ -70,6 +70,17 @@ test "a transaction excludes competing commands without creating a lock file" {
     }
 }
 
+priv fn stack_load_error(root: std.os.DirFd, cmd: [u8]) -> str
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    let q = Q {}
+    qload(root, mut q, cmd) catch {
+        Problem { message, .. } => { return message },
+        _ => ?,
+    }
+    ""
+}
+
 test "check and completion queries read a rapid applied list without upgrading it" {
     provide { std.sys.Host, std.os.Libc, Posix } {
         let here = std.os.DirFd.open_dir_bytes(".")?
@@ -79,6 +90,11 @@ test "check and completion queries read a rapid applied list without upgrading i
         let root = here.open_dir_at_bytes(base)?
         defer std.os.DirFd.close_quiet(move root)
         qput(root, "series", "one\ntwo\n")?
+        let readers = ["check", "series", "unapplied"]
+        qmkdir(root, ".pc")?
+        for cmd in readers {
+            assert stack_load_error(root, cmd)? == "Missing quilt metadata version"
+        }
         qput(root, ".pc/applied-patches", "one\n")?
         let q = Q {}
         qload(root, mut q, "check")?
@@ -88,14 +104,17 @@ test "check and completion queries read a rapid applied list without upgrading i
         qload(root, mut q, "unapplied")?
         assert query_expect(root, q, "unapplied", [], 0, "two\n", "")?
         assert !qexists(root, ".pc/.version")
-        let denied: Option<()> = try qload(root, mut q, "push")
-        assert denied.is_none()
+        for cmd in ["push", "applied"] {
+            assert stack_load_error(root, cmd)?.contains("older version of quilt")
+        }
         qput(root, ".pc/.quilt_series", "series\n")?
-        let legacy: Option<()> = try qload(root, mut q, "unapplied")
-        assert legacy.is_none()
+        for cmd in readers {
+            assert stack_load_error(root, cmd)?.contains("older version of quilt")
+        }
         qunlink(root, ".pc/.quilt_series")?
         qput(root, ".pc/.version", "3\n")?
-        let future: Option<()> = try qload(root, mut q, "check")
-        assert future.is_none()
+        for cmd in readers {
+            assert stack_load_error(root, cmd)?.contains("has version 3")
+        }
     }
 }

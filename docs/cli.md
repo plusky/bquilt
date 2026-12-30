@@ -317,4 +317,4 @@ For workflow-specific suggestions, type `bquilt --quilt push --` or
 and a space, Tab suggests unapplied patches. Completion calls `series` or
 `unapplied` with `--quiltrc -`, so it skips configuration files. Both queries
 can read a top-level `series` and `.pc/applied-patches` after a rapid push.
-With bquilt 0.1.4, type the patch name yourself after a partial rapid push.
+With bquilt 0.1.4, type the patch name yourself after a rapid push.
