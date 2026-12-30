@@ -13,6 +13,15 @@ priv fn refresh_preview(root: std.os.DirFd, q: Q, json: bool) -> QResult
     }
 }
 
+priv fn refresh_refused(root: std.os.DirFd, q: Q, name: [u8], reason: [u8])
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Random, std.sys.Stdio }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let result = refresh_preview(root, q, false)?
+    assert result.code == 1 && std.bytes.rfind(result.out, reason).is_some()
+    assert q_refresh_only(root, q, [b"-a", b"--refresh-only", bytes(name)])? == 1
+}
+
 test "selective refresh previews the chain and only rewrites the selected middle patch" {
     provide { PopTest, std.os.Libc, Posix } {
         let tmp = std.r#test.TempDir.with_prefix("bquilt-plan-")?
@@ -57,6 +66,64 @@ test "selective refresh previews the chain and only rewrites the selected middle
         qload(root, mut q, "push")?
         assert q_push(root, q, "push", [b"-a", b"--fuzz=0"])? == 0
         assert qread(root, "f")? == b"start\nlast\n"
+    }
+}
+
+test "selective refresh clips stale context at adjacent hunks" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-plan-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let first = b"--- a/f\n+++ b/f\n@@ -2 +2 @@\n-old\n+new\n"
+        let leading = b"@@ -3,4 +3,4 @@\n gapA\n gapB\n-target\n+newtarget\n tail\n"
+        let trailing = b"--- a/g\n+++ b/g\n@@ -2,3 +2,4 @@\n-old\n+new\n+extra\n staleA\n staleB\n@@ -5 +6 @@\n-target\n+newtarget\n"
+        let expected = qcat(first, "@@ -3,2 +3,2 @@\n-target\n+newtarget\n tail\n",
+                            "--- a/g\n+++ b/g\n@@ -2 +2,2 @@\n-old\n+new\n+extra\n@@ -3 +4 @@\n-target\n+newtarget\n")
+        qput(root, "patches/series", "a\n")?
+        qput(root, "patches/a", qcat(first, leading, trailing))?
+        qput(root, "f", "keep0\nold\ntarget\ntail\n")?
+        qput(root, "g", "keep0\nold\ntarget\ntail\n")?
+        let q = Q {}
+        qload(root, mut q, "push")?
+        let result = refresh_preview(root, q, true)?
+        assert result.code == 0
+        let patch = std.json.Cursor.new(result.out).field("patches")?.index(0)?
+        assert std.bytes.eq(patch.field("replacement")?.as_str()?, expected)
+        assert q_refresh_only(root, q, [b"-a", b"--refresh-only=a"])? == 0
+        assert qread(root, "patches/a")? == expected
+        assert qread(root, "f")? == b"keep0\nnew\nnewtarget\ntail\n"
+        assert qread(root, "g")? == b"keep0\nnew\nextra\nnewtarget\ntail\n"
+    }
+}
+
+test "selective refresh distinguishes transport CRLF from file bytes and keeps the final marker unterminated" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-plan-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let header = b"Subject: \xff\n--- a/f\r\n+++ b/f\r\n@@ -1,3 +1,3 @@ fn\r\n"
+        let tail = b"--- a/g\r\n+++ b/g\r\n"
+        let body = b"\r\n-old\r\n+new\r\n\\ No newline at end of file"
+        let a = qcat(header, " stale\r\n-old\r\n+new\r\n stale\r\n", qcat(tail, "@@ -1 +1 @@", body))
+        let refreshed = qcat(header, " first\r\n-old\r\n+new\r\n last\r\n", qcat(tail, "@@ -2 +2 @@", body))
+        let b = b"--- a/h\n+++ b/h\n@@ -2,3 +2,3 @@\n stale\r\n-old\r\n+new\r\n stale\r\n"
+        qput(root, "patches/series", "a\nb\n")?
+        qput(root, "patches/a", a)?
+        qput(root, "patches/b", b)?
+        qput(root, "f", "first\nold\nlast\n")?
+        qput(root, "g", "prefix\nold\n")?
+        qput(root, "h", "prefix\r\nold\r\nlast\r\n")?
+        let q = Q {}
+        qload(root, mut q, "push")?
+        assert refresh_preview(root, q, true)?.code == 0
+        assert qread(root, "patches/a")? == a && qread(root, "patches/b")? == b
+        assert q_refresh_only(root, q, [b"-a", b"--refresh-only=a", b"--refresh-only=b"])? == 0
+        assert qread(root, "patches/a")? == refreshed
+        assert qread(root, "patches/b")? == b"--- a/h\n+++ b/h\n@@ -1,3 +1,3 @@\n prefix\r\n-old\r\n+new\r\n last\r\n"
+        assert qread(root, "f")? == b"first\nnew\nlast\n" && qread(root, "g")? == b"prefix\nnew"
+        assert qread(root, "h")? == b"prefix\r\nnew\r\nlast\r\n"
     }
 }
 
@@ -147,18 +214,36 @@ test "selective refresh rejects unsafe arguments, links and previously applied s
         let extra: Option<u8> = try q_refresh_plan(root, q, [b"--refresh-plan", b"-f"])
         assert extra.is_none()
         qput(root, ".pc/old~refresh", "")?
-        assert refresh_preview(root, q, true)?.code == 1
-        assert q_refresh_only(root, q, [b"-a", b"--refresh-only=next"])? == 1
+        let pending = refresh_preview(root, q, true)?
+        assert pending.code == 1 && std.json.Cursor.new(pending.out).field("stop_index")?.as_u64()? == 2
+        refresh_refused(root, q, "next", "Topmost patch needs refresh \"old\"")?
         qunlink(root, ".pc/old~refresh")?
+        qmkdir(root, ".pc/next")?
+        refresh_refused(root, q, "next", "Unexpected backup for unapplied patch")?
+        root.unlink_at_bytes(".pc/next", std.os.AT_REMOVEDIR)?
+        qput(root, ".pc/next~refresh", "")?
+        refresh_refused(root, q, "next", "Unexpected backup for unapplied patch")?
+        qunlink(root, ".pc/next~refresh")?
+        root.rename_at_bytes("patches/old", root, "patches/base")?
+        save(root, "patches/old", Image { exists: true, mode: 0o120777, data: b"base" }, false, 65536, 0)?
+        let blocked = try {
+            let _ = q_refresh_only(root, q, [b"-a", b"--refresh-only=next"])?
+            false
+        } catch {
+            Problem { message, path } => message == "Cannot refresh through patch links" && path == b"old",
+            _ => ?,
+        }
+        assert blocked && qread(root, "patches/next")? == next
+        root.rename_at_bytes("patches/base", root, "patches/old")?
         root.rename_at_bytes("patches/next", root, "patches/source")?
         save(root, "patches/next", Image { exists: true, mode: 0o120777, data: b"source" }, false, 65536, 0)?
-        assert q_refresh_only(root, q, [b"-a", b"--refresh-only=next"])? == 1
+        refresh_refused(root, q, "next", "Cannot refresh through patch links")?
         assert qread(root, "patches/source")? == next
         qput(root, "dir/f", "prefix\nb\n")?
         save(root, "link", Image { exists: true, mode: 0o120777, data: b"dir" }, false, 65536, 0)?
         qunlink(root, "patches/next")?
         qput(root, "patches/next", "--- a/link/f\n+++ b/link/f\n@@ -1 +1 @@\n-b\n+c\n")?
-        assert q_refresh_only(root, q, [b"-a", b"--refresh-only=next"])? == 1
+        refresh_refused(root, q, "next", "\"link/f\": Cannot read target (errno ")?
         assert qread(root, "dir/f")? == b"prefix\nb\n"
         assert !qexists(root, ".pc/next") && qread(root, ".pc/applied-patches")? == b"old\n"
         qput(root, "patches/next", next)?
@@ -166,6 +251,83 @@ test "selective refresh rejects unsafe arguments, links and previously applied s
         assert q_refresh_only(root, q, [b"-a", b"--refresh-only=next"])? == 0
         assert qread(root, "f")? == b"prefix\nc\n" && qread(root, "original")? == next
         assert qread(root, ".pc/old/f")? == b"prefix\na\n"
+    }
+}
+
+test "selective refresh refuses rewrites of compressed patches and repeated file sections" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-plan-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let next = b"--- a/f\n+++ b/f\n@@ -1 +1 @@\n-b\n+c\n"
+        let repeated = qcat(next, "--- a/f\n+++ b/f\n", "@@ -2 +2 @@\n-c\n+d\n")
+        let compressed = std.compress.gzip.compress(next)
+        qput(root, "f", "prefix\nb\n")?
+        qput(root, "patches/next", repeated)?
+        qput(root, "patches/next.gz", compressed)?
+        let q = Q {}
+        qput(root, "patches/series", "next\n")?
+        qload(root, mut q, "push")?
+        refresh_refused(root, q, "next", "Cannot refresh repeated file sections \"f\"")?
+        qput(root, "patches/series", "next.gz\n")?
+        qload(root, mut q, "push")?
+        refresh_refused(root, q, "next.gz", "Cannot rewrite compressed patches")?
+        assert qread(root, "patches/next")? == repeated && read_image(root, "patches/next.gz", false)?.data == compressed
+        assert !qexists(root, ".pc") && qread(root, "f")? == b"prefix\nb\n"
+    }
+}
+
+test "selective refresh requires versioned metadata on an existing rapid stack" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-plan-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "series", "a\n")?
+        qput(root, ".pc/applied-patches", "")?
+        qput(root, "patches/a", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n")?
+        qput(root, "f", "old\n")?
+        let q = Q {}
+        qload(root, mut q, "check")?
+        assert q_check(root, q, [])? == 0
+        let blocked = try {
+            let _ = refresh_preview(root, q, true)?
+            false
+        } catch {
+            Problem { message, path } => message == "Selective refresh requires quilt metadata" && path == b".pc/.version",
+            _ => ?,
+        }
+        assert blocked && !qexists(root, ".pc/.version")
+        assert qread(root, "f")? == b"old\n"
+    }
+}
+
+test "selective refresh refuses special source modes only for actual replacements" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-plan-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let a = b"--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+mid\n"
+        qput(root, "patches/series", "a\nb\n")?
+        qput(root, "patches/a", a)?
+        qput(root, "patches/b", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-mid\n+new\n")?
+        let fd = edit_open(root, "patches/a")?
+        defer std.os.close_quiet(move fd)
+        std.os.fchmod(fd.borrow().raw_fd(), 0o4755)?
+        let q = Q {}
+        qload(root, mut q, "push")?
+        qput(root, "f", "old\n")?
+        assert refresh_preview(root, q, false)?.code == 0
+        qput(root, "f", "prefix\nold\n")?
+        refresh_refused(root, q, "a", "Cannot preserve special permission bits on patch")?
+        assert !qexists(root, ".pc") && qread(root, "f")? == b"prefix\nold\n"
+        assert q_refresh_only(root, q, [b"-a", b"--refresh-only=b"])? == 0
+        assert qread(root, "patches/a")? == a && read_image(root, "patches/a", false)?.mode == 0o104755
+        assert std.sys.stat_ino(root.fstatat_bytes("patches/a", 0)?) == std.sys.stat_ino(fd.fstat()?)
+        assert qread(root, "patches/b")? == b"--- a/f\n+++ b/f\n@@ -2 +2 @@\n-mid\n+new\n"
+        assert qread(root, "f")? == b"prefix\nnew\n"
     }
 }
 
@@ -201,6 +363,59 @@ test "selective refresh verifies the inputs again and rolls back an interrupted 
     }
 }
 
+test "selective refresh leaves completed backup directories intact until journal removal" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-plan-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "patches/series", "a\n")?
+        qput(root, "patches/a", "--- a/f\n+++ b/f\n@@ -2 +2 @@\n-old\n+new\n")?
+        qput(root, "f", "old\n")?
+        let q = Q {}
+        qload(root, mut q, "push")?
+        let plan = RefreshPlan { selected: [true] }
+        assert refresh_scan(root, q, mut plan)?
+        let step = plan.steps[0]
+        assert !step.replacement.is_empty()
+        qdb(root, q)?
+        qtx_begin(root, q)?
+        let cache = QTxCache {}
+        refresh_push_step(root, q, 0, step, mut cache)?
+        let stamp = ".pc/a/.timestamp"
+        let saved: Vec<SavedPath> = []
+        defer release_paths(root, saved, true)
+        root.link_at_bytes(stamp, root, "alias", 0)?
+        for invalid in ["linked", "nonempty", "directory"] {
+            if invalid == "nonempty" { qunlink(root, stamp)?; qput(root, stamp, "invalid")? }
+            if invalid == "directory" { qunlink(root, stamp)?; qmkdir(root, stamp)? }
+            let refused = try {
+                refresh_publish(root, q, step, mut saved)?
+                false
+            } catch {
+                Problem { message, path } => message == "Invalid backup timestamp during selective refresh" && std.bytes.eq(path, stamp),
+                _ => ?,
+            }
+            assert refused && saved.is_empty()
+        }
+        root.unlink_at_bytes(stamp, std.os.AT_REMOVEDIR)?
+        root.rename_at_bytes("alias", root, stamp)?
+        let fd = edit_open(root, stamp)?
+        defer std.os.close_quiet(move fd)
+        let then = std.os.Timespec { sec: 1, nsec: 0 }
+        std.os.futimens(fd.borrow().raw_fd(), std.os.FileTimes { access: then, modified: then })?
+        let before = fd.fstat()?
+        refresh_publish(root, q, step, mut saved)?
+        let after = root.fstatat_bytes(stamp, std.os.AT_SYMLINK_NOFOLLOW)?
+        assert std.sys.stat_ino(after) == std.sys.stat_ino(before)
+        assert std.sys.stat_size(after) == 0 && std.sys.stat_mtime(after).sec > std.sys.stat_mtime(before).sec
+        qtx_rollback(root, q)?
+        assert qread(root, "f")? == b"old\n" && !qexists(root, ".pc/a")
+        assert qread(root, "patches/a")? == step.replacement
+        assert q_push(root, q, "push", [b"--fuzz=0"])? == 0 && qread(root, "f")? == b"new\n"
+    }
+}
+
 test "selective refresh keeps gaps, newline markers and file modes through offset updates" {
     provide { PopTest, std.os.Libc, Posix } {
         let tmp = std.r#test.TempDir.with_prefix("bquilt-plan-")?
@@ -208,14 +423,16 @@ test "selective refresh keeps gaps, newline markers and file modes through offse
         let root = std.os.DirFd.open_dir_bytes(tmp.path())?
         defer std.os.DirFd.close_quiet(move root)
         let header = b"diff --git a/f b/f\nold mode 100644\nnew mode 100755\n--- a/f\n+++ b/f\n"
-        let tail = b" @@\n-last\n\\ No newline at end of file\n+done\n\\ No newline at end of file\n"
+        let tail = b" @@\n-last\n\\ No newline at end of file\n+done\n\\ No newline at end of file"
         qput(root, "patches/series", "a\n")?
-        qput(root, "patches/a", qcat(header, "@@ -1 +0,0 @@\n-delete\n@@ -3 +2", tail))?
+        let patch = qcat(header, "@@ -1 +0,0 @@\n-delete\n@@ -3 +2", tail)
+        save(root, "patches/a", Image { exists: true, mode: 0o100755, data: patch }, false, 65536, 0)?
         save(root, "f", Image { exists: true, mode: 0o100644, data: b"first\ndelete\nother\nlast" }, false, 65536, 0)?
         let q = Q {}
         qload(root, mut q, "push")?
         assert q_refresh_only(root, q, [b"-a", b"--refresh-only=a"])? == 0
         assert qread(root, "patches/a")? == qcat(header, "@@ -2 +1,0 @@\n-delete\n@@ -4 +3", tail)
+        assert read_image(root, "patches/a", false)?.mode == 0o100755
         assert read_image(root, "f", false)?.mode == 0o100755
         assert qread(root, "f")? == b"first\nother\ndone"
         qload(root, mut q, "pop")?
@@ -267,16 +484,24 @@ test "selective refresh rolls back both the applied stack and the first publishe
         let second = patches.index(1)?.field("replacement")?.as_str()?
         assert first == "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+mid\n"
         assert second == "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-mid\n+last\n"
+        // Exhaust keep_path's 128 attempts for slot 0, saved index 1, after publishing a.
+        let link = "patches/.bquilt.keep.${std.os.current_pid()}.0.1."
         for i in 0..128u64 {
-            root.mkdir_at_bytes(bytes("patches/.bquilt.keep.${std.os.current_pid()}.0.1.$i"), 0o700)?
+            root.mkdir_at_bytes(bytes("${link}$i"), 0o700)?
         }
         let args: Vec<Vec<u8>> = [b"-a", b"--refresh-only=a", b"--refresh-only=b"]
-        let failed: Option<u8> = try q_refresh_only(root, q, args)
-        assert failed.is_none() && !qexists(root, ".pc/applied-patches")
+        let exhausted = try {
+            let _ = q_refresh_only(root, q, args)?
+            false
+        } catch {
+            std.os.Errno { code } => code == std.os.EEXIST,
+            _ => ?,
+        }
+        assert exhausted && !qexists(root, ".pc/applied-patches")
         assert !qexists(root, ".pc/.bquilt-journal") && !qexists(root, ".pc/a") && !qexists(root, ".pc/b")
         assert qread(root, "patches/a")? == a && qread(root, "patches/b")? == b
         assert qread(root, "f")? == b"old\n"
-        root.unlink_at_bytes(bytes("patches/.bquilt.keep.${std.os.current_pid()}.0.1.0"), std.os.AT_REMOVEDIR)?
+        root.unlink_at_bytes(bytes("${link}0"), std.os.AT_REMOVEDIR)?
         assert q_refresh_only(root, q, args)? == 0
         assert std.bytes.eq(qread(root, "patches/a")?, first) && std.bytes.eq(qread(root, "patches/b")?, second)
         assert qread(root, "f")? == b"last\n"

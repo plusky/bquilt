@@ -66,21 +66,56 @@ priv fn refresh_parse(data: [u8], step: RefreshStep) -> Patch fails { Problem } 
     patch
 }
 
-// Keep the original hunk width, including any ignored context still present at the file boundaries.
-priv fn refresh_hunk(mut out: Vec<u8>, mut changes: RefreshChanges, heading: [u8], h: Hunk, p: Placement,
-                     reverse: bool, data: [u8], lines: [u64], removed: u64, added: u64) fails { Problem }
+// qparse can strip a transport CR or supply the last newline marker's missing LF.
+priv fn refresh_raw(input: [u8], mut at: u64, text: [u8]) -> [u8] from { input } fails { Problem } {
+    let start = at
+    if input[at..].starts_with(text) { at += text.len(); return input[start..at] }
+    let i: u64 = 0
+    while i < text.len() {
+        let next = line_end(text, i)
+        let line = text[i..next]
+        if !line.ends_with("\n") || !input[at..].starts_with(line[..line.len() - 1]) {
+            fail Problem { message: "Selective refresh requires unified hunks" }
+        }
+        at += line.len() - 1
+        if input[at..].starts_with("\n") { at += 1 }
+        else if input[at..].starts_with("\r\n") { at += 2 }
+        else if at != input.len() || !line.starts_with("\\") {
+            fail Problem { message: "Selective refresh requires unified hunks" }
+        }
+        i = next
+    }
+    input[start..at]
+}
+
+@derive(Copy)
+priv struct RefreshCursor {
+    minimum: u64 = 0,
+    removed: u64 = 0,
+    added: u64 = 0,
+}
+
+priv fn refresh_hunk(mut out: Vec<u8>, mut changes: RefreshChanges, input: [u8], h: Hunk, p: Placement,
+                     reverse: bool, data: [u8], lines: [u64], mut cursor: RefreshCursor, limit: u64) -> u64 fails { Problem }
 {
     let before = if reverse { h.after.view_of() } else { h.before.view_of() }
-    let start = sub_floor(p.line, p.skip)
-    let left = sub_floor(p.skip, p.line)
-    let right = sub_floor(p.line + before.len() - p.skip, lines.len() - 1)
-    if left > h.prefix || right > h.suffix || start + added < removed {
+    // Ignored context can extend into the previous hunk or across the next edit.
+    let start = std.num.max(cursor.minimum, sub_floor(p.line, p.skip))
+    let end = p.line + before.len() - p.skip
+    let left = start + p.skip - p.line
+    let right = sub_floor(end, limit)
+    if left > h.prefix || right > h.suffix || start + cursor.added < cursor.removed {
         fail Problem { message: "Cannot place refreshed context" }
     }
-    let next = start + added - removed
+    let next = start + cursor.added - cursor.removed
+    cursor.minimum = end - right
+    cursor.removed += before.len()
+    cursor.added += if reverse { h.before.len() } else { h.after.len() }
     let old = if reverse { next } else { start }
     let new = if reverse { start } else { next }
     let drop = left + right
+    let pos = line_end(input, 0)
+    let heading = input[..pos]
     if old != h.old_line || new != h.new_line || drop != 0 {
         changes.ranges = true
         let suffix = heading.find(4, heading.len(), " @")
@@ -103,12 +138,24 @@ priv fn refresh_hunk(mut out: Vec<u8>, mut changes: RefreshChanges, heading: [u8
             fail Problem { message: "Invalid unified hunk body" }
         }
         if tag == ' ' { changes.context = true } else { changes.edits = true }
-        out.push_bytes(h.text[at..begin])
-        if !missing { write_line(mut out, tag, data[lines[n]..lines[n + 1]]) }
-        at = line_end(h.text, span.start)
+        out.push_bytes(refresh_raw(input, mut pos, h.text[at..begin])?)
+        let stop = line_end(h.text, span.start)
+        at = stop
         if at < h.text.len() && h.text[at] == '\\' { at = line_end(h.text, at) }
+        let raw = refresh_raw(input, mut pos, h.text[begin..stop])?
+        let marker = refresh_raw(input, mut pos, h.text[stop..at])?
+        if missing { continue }
+        let line = data[lines[n]..lines[n + 1]]
+        let eol = if raw.len() > stop - begin { "\r\n" } else { "\n" }
+        out.push(tag)
+        if line.ends_with("\n") { out.push_bytes(line[..line.len() - 1]); out.push_str(eol); continue }
+        out.push_bytes(line)
+        out.push_str(eol)
+        if marker.len() != 0 { out.push_bytes(marker) }
+        else { out.push_str("\\ No newline at end of file"); out.push_str(eol) }
     }
-    out.push_bytes(h.text[at..])
+    out.push_bytes(refresh_raw(input, mut pos, h.text[at..])?)
+    pos
 }
 
 // Splice only parsed unified hunks. File labels, timestamps, Git metadata and prose stay verbatim.
@@ -131,22 +178,23 @@ priv fn refresh_generate(input: [u8], patch: Patch, report: CheckPatch, before: 
         let .Some(id) = before.ids.index_of_slice_opt(path) else { fail refresh_changed(path) }
         let data = before.files[id].image.data.view_of()
         let lines = line_offsets(data)
-        let removed: u64 = 0
-        let added: u64 = 0
+        let cursor = RefreshCursor {}
         for j in 0..file.hunks.len() {
             let h = file.hunks[j]
             let begin = at
             while at < input.len() && !input[at..].starts_with("@@ -") { at = line_end(input, at) }
-            let end = line_end(input, at)
-            if at == input.len() || !input[end..].starts_with(h.text) {
+            if at == input.len() {
                 fail Problem { message: "Selective refresh requires unified hunks", path: path.clone() }
             }
             out.push_bytes(input[begin..at])
-            refresh_hunk(mut out, mut step.changes, input[at..end], h, detail.hunks[j].place,
-                         reverse, data, lines, removed, added)?
-            removed += if reverse { h.after.len() } else { h.before.len() }
-            added += if reverse { h.before.len() } else { h.after.len() }
-            at = end + h.text.len()
+            let limit = if j + 1 == file.hunks.len() { lines.len() - 1 } else {
+                let next = detail.hunks[j + 1].place
+                next.line + file.hunks[j + 1].prefix - next.skip
+            }
+            at += refresh_hunk(mut out, mut step.changes, input[at..], h, detail.hunks[j].place,
+                               reverse, data, lines, mut cursor, limit) catch {
+                Problem { message, .. } => fail Problem { message: move message, path: path.clone() },
+            }
         }
     }
     out.push_bytes(input[at..])
@@ -194,6 +242,7 @@ priv fn refresh_replay(root: std.os.DirFd, reviewed: CheckTree, mut replay: Chec
             if !qio_tool(step.entry.name).is_empty() {
                 fail Problem { message: "Cannot rewrite compressed patches" }
             }
+            if step.source.mode & 0o7000 != 0 { fail Problem { message: "Cannot preserve special permission bits on patch" } }
             patch = refresh_parse(step.replacement, step)?
         }
     }
@@ -235,7 +284,6 @@ priv fn refresh_one(root: std.os.DirFd, q: Q, i: u64, names: std.SecureMap<Vec<u
     if source.path != qpatch(q, name) { fail Problem { message: "Cannot refresh through patch links" } }
     let image = read_image(root, source.path, false)?
     if image.mode != source.mode { fail refresh_changed(source.path) }
-    if image.mode & 0o7000 != 0 { fail Problem { message: "Cannot preserve special permission bits on patch" } }
     step.source = qtx_stamp(image)
     report = check_one(root, root, mut reviewed, i, .Ok(source.clone()), mut step.entry, mut step.opt)?
     if report.failed || report.blocked {
@@ -304,6 +352,10 @@ priv fn refresh_scan(root: std.os.DirFd, q: Q, mut plan: RefreshPlan) -> bool
     fails { Problem, std.os.Errno, std.sys.IoError }
 {
     if !q.linked_patches.is_empty() { fail Problem { message: "Selective refresh requires local patches" } }
+    let version = join_path(q.pc, ".version")
+    if edit_stat(root, q.pc)?.is_some() && edit_stat(root, version)?.is_none() {
+        fail Problem { message: "Selective refresh requires quilt metadata", path: version }
+    }
     let start = q.applied.len()
     let preview = plan.selected.is_empty()
     let names = std.SecureMap.new<Vec<u8>, u64>()?
@@ -412,6 +464,29 @@ priv fn refresh_push_step(root: std.os.DirFd, q: Q, i: u64, step: RefreshStep, m
     qpush_commit(root, q, i, state, step.opt.directory, true)?
 }
 
+priv fn refresh_publish(root: std.os.DirFd, q: Q, step: RefreshStep, mut saved: Vec<SavedPath>)
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
+    let name = step.entry.name
+    let path = qpatch(q, name)
+    // Recovery rejects extra files in completed backups, even a staged .timestamp.
+    let stamp = qbackup(q, name, ".timestamp")
+    let dir = parent_dir(root, stamp, false)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let fd = edit_open(dir, ".timestamp")?
+    defer std.os.close_quiet(move fd)
+    let st = fd.fstat()?
+    if std.sys.stat_mode(st) & 0o170000 != 0o100000 || std.sys.stat_size(st) != 0 || std.sys.stat_nlink(st) != 1 {
+        fail Problem { message: "Invalid backup timestamp during selective refresh", path: stamp }
+    }
+    let image = refresh_source(root, path, step)?
+    keep_path(root, mut saved, path, 0)?
+    image.data = step.replacement.clone()
+    save(root, path, image, false, 65536, 0)?
+    let now = std.os.Timespec { sec: 0, nsec: std.os.UTIME_NOW }
+    std.os.futimens(fd.borrow().raw_fd(), std.os.FileTimes { access: now, modified: now })?
+}
+
 priv fn refresh_apply(root: std.os.DirFd, q: Q, steps: [RefreshStep])
     needs { std.os.Libc, Posix, std.sys.Stdio } fails { Problem, std.os.Errno, std.sys.IoError }
 {
@@ -431,14 +506,7 @@ priv fn refresh_apply(root: std.os.DirFd, q: Q, steps: [RefreshStep])
     let success = false
     defer release_paths(root, saved, success)
     for step in steps {
-        if step.replacement.is_empty() { continue }
-        let name = step.entry.name
-        let path = qpatch(q, name)
-        let image = refresh_source(root, path, step)?
-        keep_path(root, mut saved, path, 0)?
-        image.data = step.replacement.clone()
-        save(root, path, image, false, 65536, 0)?
-        qput(root, qbackup(q, name, ".timestamp"), "")?
+        if !step.replacement.is_empty() { refresh_publish(root, q, step, mut saved)? }
     }
     qtx_finish(root, q)?
     success = true
