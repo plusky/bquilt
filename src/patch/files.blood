@@ -180,7 +180,15 @@ priv fn append_leaf(dir: std.os.DirFd, name: [u8], mmap: bool, mut data: Vec<u8>
         return m
     }
     if (m & 0o170000) != 0o100000 { fail std.os.Errno { code: std.os.EINVAL } }
-    let fd = dir.open_at_bytes(name, std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow(), 0)?
+    let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow()
+    // Making a hard link advances ctime, so even relatime would dirty the shared inode.
+    let noatime: i32 = if std.os.target() is .Linux && std.sys.stat_nlink(stat) > 1 { 0o1000000 } else { 0 }
+    let fd = dir.open_at_bytes(name, flags | noatime, 0) catch {
+        std.os.Errno { code } if noatime != 0 && (code == std.os.EPERM || code == std.os.EINVAL || code == std.os.ENOTSUP) => {
+            dir.open_at_bytes(name, flags, 0)?
+        },
+        _ => ?,
+    }
     defer std.os.close_quiet(move fd)
     append_data(fd, mmap, mut data)?
     m

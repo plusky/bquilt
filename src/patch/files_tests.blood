@@ -1,0 +1,20 @@
+namespace bquilt
+
+test "reading a hard-linked target preserves the original access time" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        save(root, "original", Image { exists: true, data: b"old\n" }, true, 4096, 0)?
+        let fd = root.open_at_bytes("original", std.os.O_RDONLY, 0)?
+        defer std.os.close_quiet(move fd)
+        let stamp = std.os.Timespec { sec: 1234567890, nsec: 0 }
+        std.os.futimens(fd.borrow().raw_fd(), std.os.FileTimes { access: stamp, modified: stamp })?
+        root.link_at_bytes("original", root, "target", 0)?
+        for mapped in [false, true] {
+            assert std.bytes.eq(read_image(root, "target", mapped)?.data, "old\n")
+            assert std.sys.stat_atime(fd.fstat()?).sec == stamp.sec
+        }
+    }
+}

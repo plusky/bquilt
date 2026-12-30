@@ -294,6 +294,11 @@ counts, CPU placement, ranges, memory, faults, context switches and
 
 ## Compatibility notes
 
+Both workflows try `O_NOATIME` when reading a regular file with multiple
+hard links. This avoids updating the access time of the original through
+a working copy made with `cp -al`. If Linux denies the flag or the
+filesystem doesn't support it, bquilt retries the ordinary read.
+
 ### GNU quilt 0.69
 
 - Configuration files support assignments, quoting, variable expansion,
