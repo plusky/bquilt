@@ -425,11 +425,14 @@ priv fn btrfs_runs(states: [State], strips: u64) -> Vec<(u64, u64)> {
 }
 
 priv fn save_workers(states: [State], limit: u64) -> u64 {
-    // A patch may publish a name another writer is still using for rollback.
+    // A writer's temporary file can also block creation of a target directory.
     if limit > 1 {
         for state in states {
             for file in state.files {
-                if std.bytes.starts_with(file.path[leaf_start(file.path)..], ".bquilt.") { return 1 }
+                let path = file.path.view_of()
+                if std.bytes.starts_with(path, ".bquilt.") || std.bytes.find(path, 0, path.len(), "/.bquilt.") < path.len() {
+                    return 1
+                }
             }
         }
     }

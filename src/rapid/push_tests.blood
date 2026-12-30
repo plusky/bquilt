@@ -107,6 +107,29 @@ test "a patch target can share a rollback link's name" {
     }
 }
 
+test "a patch directory can share a writer's temporary name" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "a", "old")?
+        qput(root, "b", "stale")?
+        let states = Vec.filled(2, State {})
+        states[0].files.push(Tracked { path: b"a", existed: true, last: 0, image: Image {} })
+        states[0].files.push(Tracked { path: b"b", existed: true, last: 0, image: Image { exists: true, data: b"new" } })
+        states[1].files.push(Tracked { path: b"dir.bquilt.0/x", existed: false, last: 0, image: Image { exists: true, data: b"expected" } })
+        assert save_workers(states, 2) == 2
+        states[1].files[0].path = b"\xff/.bquilt.0.0.0/x"
+        assert save_workers(states, 2) == 1
+        let path = bytes(".bquilt.keep.${std.os.current_pid()}.0.0.0/x")
+        states[1].files[0].path = path.clone()
+        assert save_workers(states, 2) == 1
+        save_states(root, states, [], Options { threads: 2, quiet: true }, false)?
+        assert qread(root, path)? == b"expected" && !qexists(root, "a") && qread(root, "b")? == b"new"
+    }
+}
+
 test "a failed rename source removal rolls back new and replaced destinations" {
     provide { std.sys.Host, std.os.Libc, Posix } {
         let tmp = std.r#test.TempDir.with_prefix("bquilt-")?

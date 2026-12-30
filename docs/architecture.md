@@ -167,8 +167,9 @@ for rollback. In longer chains, bquilt keeps a temporary hard link to
 each existing file it changes before the last save. If a save fails,
 it tries to undo the group's writes in reverse order, preserving the
 original inodes. If restoring a name fails, its temporary link remains.
-If a target name starts with `.bquilt.`, one writer handles the saves
-so another writer cannot replace a live temporary file.
+If any target path component starts with `.bquilt.`, one writer handles
+the saves. A live temporary file could otherwise block a new directory
+or be replaced by another writer.
 
 Rapid push interleaves groups during saving to spread writes across
 directories. It uses at most four concurrent writers on Btrfs and 64
