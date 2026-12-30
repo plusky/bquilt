@@ -9,7 +9,7 @@ bquilt [--quilt | --rapid] [--quiltrc FILE] COMMAND [OPTIONS]
 
 ```console
 $ bquilt --quilt push -h
-Usage: bquilt push [-afqvm] [--merge[=diff3]] [--fuzz=N] [--refresh] [--leave-rejects] [--color[=WHEN]] [N|PATCH]
+Usage: bquilt push [-afqvm] [--merge[=diff3]] [--fuzz=N] [--refresh] [--leave-rejects] [--color[=WHEN]] [--threads N|--transactional] [N|PATCH]
 $ bquilt pop -h
 Usage: bquilt pop [-afRqv] [--refresh] [N|PATCH]
 ```
@@ -24,6 +24,7 @@ Usage: bquilt pop [-afRqv] [--refresh] [N|PATCH]
 
 | Condition, in order | Workflow |
 |---|---|
+| `--transactional` | Quilt |
 | `-d` / `--directory` or `-p` / `--patch-directory` | Rapid |
 | `.pc/.version` or a nonempty `QUILT_PC`, `QUILT_PATCHES` or `QUILT_SERIES` | Quilt |
 | `series` in the current directory | Rapid |
@@ -52,6 +53,7 @@ PATH="$aliases:$PATH" rapidquilt --version
 | Track files | `add`, `remove`, `edit`, `vi`, `revert`, `snapshot` |
 | Review and share | `diff`, `header`, `annotate`, `graph`, `grep`, `mail` |
 | Prepare a tree | `setup`, `upgrade` |
+| Analyse and recover (bquilt extensions) | `check`, `doctor`, `recover` |
 
 Quilt reads settings from the environment and configuration files.
 `--quiltrc FILE` selects a file, and `--quiltrc -` disables configuration
@@ -86,6 +88,81 @@ shows the last applied patch. Use `push --leave-rejects` to inspect
 rejected hunks. With `push -f`, resolve rejects and run `refresh`
 before continuing. Use `push --merge` or `push --merge=diff3` to merge
 overlapping changes.
+
+### Check a series before pushing
+
+```sh
+bquilt check --report
+bquilt check --strict --json > ../stack-report.json
+```
+
+`check` reads the current tree and simulates the remaining patches in
+order. It leaves files, rejects and `.pc` untouched. It accepts both
+`patches/series` and a top-level `series`, including a rapid applied
+list. Matching follows quilt's defaults; use `--fuzz=0` to require all
+context lines. A matching hunk can still land at an offset.
+
+Use `--report` for details or `--json` for CI. A previous edit to the
+same file indicates a possible dependency. A successful reverse match
+suggests that a change may already be present. Review the matching code
+before dropping or reordering a patch. Failures and blocked patches
+give a nonzero exit status. `--strict` also fails on warnings such as
+offsets, fuzz and ambiguous matches.
+
+The JSON object includes `patches` in series order and a `summary`.
+Each patch has a one-based `index`, `status` (`passed`, `warning`,
+`failed` or `blocked`), `dependencies` and `files`. Matched hunks
+include `expected_line`, `line`, `offset`, `fuzz` and, when found,
+`alternative_line`. String values preserve path bytes one for one:
+after parsing JSON in Python, use `name.encode("latin-1")` to recover
+the original bytes. An invalid stack can fail before a report starts.
+
+`check` and `doctor` read plain, gzip and zstd patches in-process.
+Compressed input has a 256 MiB decompressed limit. Other compression
+formats require a separate decompressor and cannot be inspected this way.
+`doctor` checks metadata and backup paths without replaying the patches.
+It refuses linked patch directories, including those from `setup`.
+
+### Apply a series with editable backups
+
+```sh
+bquilt --quilt push -a --threads 16
+bquilt pop
+bquilt push
+```
+
+Workers can stage independent patches concurrently. The stack advances
+in series order, with an original for every file changed by each patch.
+If two patches edit one file, popping the second restores the result of
+the first. A failed patch stops the push at the same point as a serial
+run. The default is one worker. `--refresh` always runs serially.
+
+### Recover an interrupted push
+
+Start a serial push with `bquilt --quilt push -a --transactional`.
+If a patch fails, bquilt attempts to undo the entire invocation. You
+can also select a count or a patch name. The journal requires extra
+space under `.pc`. Omit `-f`, `--leave-rejects`, `--refresh` and
+multiple workers when using this option.
+
+If the process stops unexpectedly:
+
+1. Keep the tree and patches unchanged. Use the same `QUILT_PC` and
+   configuration as for the push.
+2. Run `bquilt doctor` to inspect the stack without writing anything.
+3. If an unfinished transaction is reported, run `bquilt recover`.
+   Save any intervening edits separately before resolving conflicts.
+   Run `doctor` again before retrying the push.
+
+Recovery requires the journal. Ordinary pushes and rapid pushes do
+not create one. A transaction protects against process interruption;
+power loss can also destroy unsynced journal data. Keep separate backups.
+The journal lives at `.pc/.bquilt-journal`. Keep it and the quilt
+backups together in the original working tree. Recovery checks the
+series, file contents and modes and refuses unexpected changes. It
+does not recreate hard-link relationships. An interruption can leave
+`.bquilt.*` temporary files. Inspect them before removing any: they
+may contain an earlier file version.
 
 ### Patches in a subdirectory
 

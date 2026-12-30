@@ -275,7 +275,7 @@ test "series directory confines rejects and never retargets old backups" {
 }
 
 test "resuming isolates a hard-linked log and refuses nested backup names before applying" {
-    provide { std.sys.Host, std.os.Libc, Posix } {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
         defer std.r#test.TempDir.close(move tmp)?
         let root = std.os.DirFd.open_dir_bytes(tmp.path())?
@@ -339,7 +339,7 @@ test "an unwritable applied log rolls back staged files and newly created target
         let src = b"--- a/a\n+++ b/a\n@@ -1 +1 @@\n-initial\n+new\n--- /dev/null\n+++ b/sub/new\n@@ -0,0 +1 @@\n+new\n"
         let state = qpush_stage(root, q, qparse(src, 1)?, src, false, QPush {})?
         assert state.backups.len() == 2
-        assert (try qpush_commit(root, q, 0, state, "")).is_err()
+        assert (try qpush_commit(root, q, 0, state, "", false)).is_err()
         assert std.bytes.eq(load(root, "a", false)?.data, "initial\n")
         assert !qexists(root, ".pc/edit") && !qexists(root, "sub/new")
     }

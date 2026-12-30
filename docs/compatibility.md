@@ -32,6 +32,13 @@ on the behavior of a particular version.
   originals that GNU quilt can remove during `pop`.
 - Patch updates use atomic replacement to protect other hard links. Refresh
   refuses whitespace stripping when a newer patch shadows the file.
+- `check`, `doctor`, `recover`, `push --threads` and `push --transactional`
+  are bquilt extensions. Successful pushes still produce version 2 stacks.
+  Leave GNU quilt idle during a transaction or recovery: it does not
+  participate in bquilt's advisory lock or recognize the journal.
+- On Linux, Git's `120000` symlink mode and the reported `120777`
+  describe the same file type. `pop` checks a link's target bytes and
+  treats a substituted file or edited link as a local change.
 - `mail` rejects conflicting delivery modes and refuses to send without
   recipients. Use `--mbox FILE` to review messages before delivery.
 

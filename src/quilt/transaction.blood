@@ -1,0 +1,184 @@
+namespace bquilt
+
+priv fn qtx_absent(root: std.os.DirFd, path: [u8])
+    needs { std.os.Libc } fails { Problem, std.os.Errno }
+{
+    let dir = parent_dir(root, path, false) catch {
+        std.os.Errno { code } if code == std.os.ENOENT => { return },
+        _ => ?,
+    }
+    defer std.os.DirFd.close_quiet(move dir)
+    let _ = dir.fstatat_bytes(path[leaf_start(path)..], std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } if code == std.os.ENOENT => { return },
+        _ => ?,
+    }
+    fail Problem { message: "Refusing to overwrite existing transaction or backup", path: bytes(path) }
+}
+
+// Keep pre-existing empty directories, including the directory named by -d.
+priv fn qtx_keep(root: std.os.DirFd, path: [u8]) -> u64
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let end = path.len()
+    while leaf_start(path[..end]) > 0 {
+        let dir = parent_dir(root, path[..end], false) catch {
+            std.os.Errno { code } if code == std.os.ENOENT => {
+                end = leaf_start(path[..end]) - 1
+                continue
+            },
+            _ => ?,
+        }
+        std.os.DirFd.close_quiet(move dir)
+        return leaf_start(path[..end])
+    }
+    0
+}
+
+priv fn qtx_trim(root: std.os.DirFd, path: [u8], keep: u64)
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let pos = leaf_start(path)
+    while pos > keep {
+        let parent = path[..pos - 1]
+        pos = leaf_start(parent)
+        let dir = parent_dir(root, parent, false) catch {
+            std.os.Errno { code } if code == std.os.ENOENT => { continue },
+            _ => ?,
+        }
+        defer std.os.DirFd.close_quiet(move dir)
+        dir.unlink_at_bytes(parent[pos..], std.os.AT_REMOVEDIR) catch {
+            std.os.Errno { code } if code == std.os.ENOENT => { continue },
+            std.os.Errno { code } if code == std.os.ENOTEMPTY => { return },
+            _ => ?,
+        }
+    }
+}
+
+priv fn qtx_matches(q: Q, tx: QTx, log: Image, count: u64) -> bool {
+    if count == tx.start { return log.exists == tx.log.exists && log.mode == tx.log.mode && log.data == tx.log.data }
+    if !log.exists || log.mode != (if tx.log.exists { tx.log.mode } else { tx.creation }) { return false }
+    let pos: u64 = 0
+    for name in q.names[..count] {
+        if !log.data[pos..].starts_with(name) { return false }
+        pos += name.len()
+        if pos == log.data.len() || log.data[pos] != '\n' { return false }
+        pos += 1
+    }
+    pos == log.data.len()
+}
+
+priv fn qtx_begin(root: std.os.DirFd, q: Q)
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
+    qtx_absent(root, join_path(q.pc, ".bquilt-journal"))?
+    let log = load(root, join_path(q.pc, "applied-patches"), false)?
+    let start = qtx_start(q, log)?
+    if start != q.applied.len() { fail qtx_bad() }
+    let tx = QTx { log: move log, start, pid: std.os.current_pid() }
+    qtx_publish(root, q, tx, true)?
+}
+
+priv fn qtx_record(root: std.os.DirFd, q: Q, index: u64, state: State)
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
+    let tx = qtx_read(root, q)?
+    if tx.undo || tx.pid != std.os.current_pid() || index != tx.start + tx.steps.len()
+        || index >= q.names.len() || state.failed == 0 || !state.rejects.is_empty() { fail qtx_bad() }
+    let name = q.names[index]
+    let base = join_path(q.pc, name)
+    qtx_name(q, index, name, 0)?
+    for other in q.names[..index] {
+        if stack_overlap(other, name) { fail qtx_bad() }
+    }
+    qtx_absent(root, base)?
+    qtx_absent(root, qcat(base, "~refresh", ""))?
+    let parents = qtx_keep(root, base)?
+    if parents <= q.pc.len() { fail qtx_bad() }
+    let keep = parents - q.pc.len() - 1
+    let log = join_path(q.pc, "applied-patches")
+    if !qtx_matches(q, tx, load(root, log, false)?, index) { fail qtx_changed(log) }
+    let first = tx.edits.len()
+    for b in state.backups {
+        let f = state.files[b.file]
+        qtarget(q, f.path)?
+        let before = if f.existed { qtx_stamp(b.original) } else { qtx_stamp(Image {}) }
+        if !qtx_equal(before, qtx_stamp(load(root, f.path, false)?)) { fail qtx_changed(f.path) }
+        let after = qtx_stamp(f.image)
+        if f.image.exists {
+            if after.mode == 0 { after.mode = tx.creation }
+            else if (after.mode & 0o170000) == 0o120000 {
+                if f.image.data.is_empty() || f.image.data.contains(0) { fail qtx_changed(f.path) }
+                after.mode = 0o120777
+            } else { after.mode = 0o100000 | (after.mode & 0o777) }
+        }
+        if !qtx_valid_mode(before.mode) || !qtx_valid_mode(after.mode) {
+            fail Problem { message: "Cannot preserve file mode for rollback", path: f.path.clone() }
+        }
+        let n = qtx_keep(root, f.path)?
+        qtx_add(q, mut tx, QTxEdit { path: f.path.clone(), keep: n, before, after, index })?
+    }
+    tx.steps.push(QTxStep { index, keep, first, end: tx.edits.len() })
+    qtx_publish(root, q, tx, false)?
+}
+
+priv fn qtx_finish(root: std.os.DirFd, q: Q)
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
+    let tx = qtx_read(root, q)?
+    let log = load(root, join_path(q.pc, "applied-patches"), false)?
+    if tx.undo || tx.pid != std.os.current_pid() || !qtx_matches(q, tx, log, tx.start + tx.steps.len()) {
+        fail qtx_bad()
+    }
+    qunlink(root, join_path(q.pc, ".bquilt-journal"))?
+}
+
+priv fn qtx_restore(root: std.os.DirFd, q: Q, tx: QTx, ids: [u64])
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
+    for i in ids {
+        let e = tx.edits[i]
+        if e.before.mode == 0 { qunlink(root, e.path)?; continue }
+        let backup = qbackup(q, q.names[e.index], e.path)
+        let original = read_image(root, backup, false)?
+        if !qtx_equal(qtx_stamp(original), e.before) { fail qtx_changed(backup) }
+        save(root, e.path, original, false, 65536, 0)?
+    }
+}
+
+priv fn qtx_rollback(root: std.os.DirFd, q: Q)
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
+    let tx = qtx_read(root, q)?
+    let log = join_path(q.pc, "applied-patches")
+    let current = load(root, log, false)?
+    let plan = qtx_plan(root, q, tx, current)?
+    if !tx.undo {
+        tx.undo = true
+        qtx_publish(root, q, tx, false)?
+    }
+    qtx_restore(root, q, tx, plan.restore)?
+    if !qtx_matches(q, tx, current, tx.start) {
+        if tx.log.exists { save(root, log, tx.log, false, 65536, 0)? }
+        else { qunlink(root, log)? }
+    }
+    // Keep every backup until the original files and log are back in place.
+    if !plan.temp.is_empty() {
+        stack_rename(root, plan.temp, join_path(q.pc, plan.temp[leaf_start(plan.temp)..]), false)?
+    }
+    let i = tx.steps.len()
+    while i != 0 {
+        i -= 1
+        let step = tx.steps[i]
+        let base = join_path(q.pc, q.names[step.index])
+        for e in tx.edits[step.first..step.end] {
+            let backup = join_path(base, e.path)
+            qunlink(root, backup)?
+            qtx_trim(root, backup, base.len() + 1)?
+            qtx_trim(root, e.path, e.keep)?
+        }
+        if step.first != step.end { qunlink(root, join_path(base, ".timestamp"))? }
+        qtx_trim(root, join_path(base, "x"), q.pc.len() + 1 + step.keep)?
+        qtx_absent(root, base)?
+    }
+    qunlink(root, join_path(q.pc, ".bquilt-journal"))?
+}

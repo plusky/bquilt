@@ -2,9 +2,9 @@ Package {
     name: "bquilt"
     version: "0.1.4"
     entry: "bquilt.main"
-    toolchain: "0.0.25"
+    toolchain: "0.0.28"
     ffi: Ffi { symbols: [
         "readlinkat", "symlinkat", "isatty", "renameat2", "fchdir", "setenv", "unsetenv", "syscall", "mallopt",
-        "sched_getcpu", "sched_getaffinity", "sched_setaffinity",
+        "sched_getcpu", "sched_getaffinity", "sched_setaffinity", "ioctl",
     ] }
 }

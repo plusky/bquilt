@@ -1,0 +1,586 @@
+namespace bquilt
+
+priv struct CheckOptions {
+    strict: bool = false,
+    report: bool = false,
+    json: bool = false,
+    push: QPush = QPush {},
+}
+
+priv fn check_args(args: [Vec<u8>]) -> CheckOptions fails { Problem } {
+    let opt = CheckOptions {}
+    for arg in args {
+        if arg == b"--strict" { opt.strict = true }
+        else if arg == b"--report" { opt.report = true }
+        else if arg == b"--json" { opt.json = true }
+        else if arg.view_of().starts_with("--fuzz=") {
+            let .Some(n) = number(arg[7..]) else { fail Problem { message: "Invalid fuzz factor" } }
+            opt.push.fuzz = n
+            opt.push.explicit_fuzz = true
+        } else { fail Problem { message: "Unknown check option", path: arg.clone() } }
+    }
+    opt
+}
+
+priv struct CheckPath {
+    image: Image = Image {},
+    loaded: bool = false,
+    directory: bool = false,
+    last: u64 = 0,
+    blocked: bool = false,
+    touched: bool = false,
+    staged: bool = false,
+    original: Image = Image {},
+    failed: bool = false,
+}
+
+priv struct CheckTree {
+    guard: Q,
+    sources: std.SecureMap<Vec<u8>, bool>,
+    ids: std.SecureMap<Vec<u8>, u64>,
+    files: Vec<CheckPath> = [],
+}
+
+@derive(Copy)
+priv struct CheckHunk {
+    expected: u64,
+    place: Placement,
+    alternative: u64 = 0,
+}
+
+priv struct CheckFile {
+    path: Vec<u8> = [],
+    rename_to: Vec<u8> = [],
+    binary: bool = false,
+    blocked: bool = false,
+    repeated: bool = false,
+    error: str = "",
+    hunks: Vec<CheckHunk> = [],
+}
+
+priv struct CheckPatch {
+    error: Problem = Problem { message: "" },
+    files: Vec<CheckFile> = [],
+    touched: Vec<u64> = [],
+    failed: bool = false,
+    blocked: bool = false,
+    no_op: bool = false,
+    possibly_already_applied: bool = false,
+}
+
+@derive(std.Json)
+priv struct CheckSummary {
+    applied: u64,
+    remaining: u64,
+    passed: u64 = 0,
+    warnings: u64 = 0,
+    failed: u64 = 0,
+    blocked: u64 = 0,
+    files: u64 = 0,
+    hunks: u64 = 0,
+    failed_hunks: u64 = 0,
+    offsets: u64 = 0,
+    fuzz: u64 = 0,
+    ambiguous: u64 = 0,
+    no_op: u64 = 0,
+    possibly_already_applied: u64 = 0,
+    dependencies: u64 = 0,
+}
+
+priv fn check_id(mut tree: CheckTree, name: Vec<u8>) -> u64 {
+    if tree.ids.index_of_slice_opt(name) is .Some(i) { return i }
+    let i = tree.files.len()
+    tree.ids.insert(name.clone(), i)
+    tree.files.push(CheckPath {})
+    i
+}
+
+priv fn check_target(tree: CheckTree, name: [u8]) fails { Problem } {
+    qtarget(tree.guard, name)?
+    if tree.sources.index_of_slice_opt(name).is_some() {
+        fail Problem { message: "Unsafe target path", path: bytes(name) }
+    }
+}
+
+priv fn check_load(root: std.os.DirFd, mut tree: CheckTree, id: u64)
+    needs { std.os.Libc, Posix } fails { Problem }
+{
+    let path = tree.ids.keys_view()[id]
+    if tree.files[id].directory { fail Problem { message: "Target is a directory", path: path.clone() } }
+    if tree.files[id].loaded || tree.files[id].blocked { return }
+    let pos = path.view_of().find_byte(0, path.len(), '/')
+    while pos < path.len() {
+        if tree.ids.index_of_slice_opt(path[..pos]) is .Some(parent) {
+            if tree.files[parent].image.exists {
+                fail Problem { message: "Parent is not a directory", path: bytes(path[..pos]) }
+            }
+            // A file deleted earlier may still obstruct the on-disk lookup.
+            if tree.files[parent].loaded {
+                tree.files[id].loaded = true
+                return
+            }
+        }
+        pos = path.view_of().find_byte(pos + 1, path.len(), '/')
+    }
+    let image = load(root, path, false) catch {
+        std.os.Errno { code } => fail Problem { message: "Cannot read target (errno $code)", path: path.clone() },
+    }
+    tree.files[id].image = move image
+    tree.files[id].loaded = true
+}
+
+priv fn check_parents(mut tree: CheckTree, touched: [u64]) -> Vec<u64> fails { Problem } {
+    let parents: Vec<u64> = []
+    for id in touched {
+        if tree.files[id].original.exists || !tree.files[id].image.exists { continue }
+        let path = tree.ids.keys_view()[id].clone()
+        let pos = path.view_of().find_byte(0, path.len(), '/')
+        while pos < path.len() {
+            let parent = check_id(mut tree, bytes(path[..pos]))
+            if tree.files[parent].touched {
+                fail Problem { message: "Overlapping backup paths", path: move path }
+            }
+            if tree.files[parent].image.exists {
+                fail Problem { message: "Parent is not a directory", path: bytes(path[..pos]) }
+            }
+            parents.push(parent)
+            pos = path.view_of().find_byte(pos + 1, path.len(), '/')
+        }
+    }
+    parents
+}
+
+priv fn check_change(mut file: CheckPath, move image: Image) {
+    let before = std.mem.replace(mut file.image, move image)
+    if !file.staged { file.original = move before; file.staged = true }
+}
+
+priv fn check_touch(mut tree: CheckTree, mut touched: Vec<u64>, id: u64) -> bool {
+    if !tree.files[id].touched { touched.push(id); tree.files[id].touched = true }
+    if tree.files[id].blocked || tree.files[id].failed { return true }
+    let path = tree.ids.keys_view()[id].view_of()
+    let pos = path.find_byte(0, path.len(), '/')
+    while pos < path.len() {
+        if tree.ids.index_of_slice_opt(path[..pos]) is .Some(parent) {
+            if tree.files[parent].blocked || tree.files[parent].failed {
+                if !tree.files[parent].touched { touched.push(parent); tree.files[parent].touched = true }
+                return true
+            }
+        }
+        pos = path.find_byte(pos + 1, path.len(), '/')
+    }
+    false
+}
+
+// Bound each search by neighbouring placements so an alternative keeps hunk order.
+priv fn check_hunks(file: FilePatch, reverse: bool, data: [u8], places: [Placement]) -> Vec<CheckHunk> {
+    let hunks: Vec<CheckHunk> = Vec.with_capacity(places.len())
+    let lines = line_offsets(data)
+    for i in 0..places.len() {
+        let p = places[i]
+        let h = file.hunks[i]
+        let before = if reverse { h.after.view_of() } else { h.before.view_of() }
+        let expected = if reverse { h.new_line } else { h.old_line }
+        if !before.is_empty() { expected += 1 }
+        hunks.push(CheckHunk { expected, place: p })
+        if !p.found || !p.movable || p.count == 0 { continue }
+        let start = if i > 0 && places[i - 1].found { places[i - 1].line + places[i - 1].count } else { 0u64 }
+        let end = if i + 1 < places.len() && places[i + 1].found { places[i + 1].line } else { lines.len() - 1 }
+        if start + p.count > end { continue }
+        for line in start..=end - p.count {
+            if line != p.line && same_lines(data, lines, line, h, before[p.skip..p.skip + p.count]) {
+                hunks[i].alternative = line + 1
+                break
+            }
+        }
+    }
+    hunks
+}
+
+// A context-free insertion can still succeed when its output is already at the stated line.
+priv fn check_repeat(file: FilePatch, image: Image, reverse: bool, opt: QPush) -> bool {
+    if !image.exists || file.rename || file.hunks.is_empty() { return false }
+    for h in file.hunks {
+        if reverse && !h.after.is_empty() || !reverse && !h.before.is_empty() { return false }
+    }
+    let back = qapply_file(file, image, !reverse, opt)
+    if back.failed { return false }
+    for p in back.places { if p.offset != 0 { return false } }
+    true
+}
+
+priv fn check_file(root: std.os.DirFd, mut tree: CheckTree, mut touched: Vec<u64>, file: FilePatch,
+                   reverse: bool, opt: QPush, probe: bool, mut detail: CheckFile)
+    needs { std.os.Libc, Posix } fails { Problem }
+{
+    check_target(tree, file.old)?
+    check_target(tree, file.new)?
+    let backwards = file.rename && reverse
+    let src = if backwards || file.old.is_empty() { check_id(mut tree, file.new) } else { check_id(mut tree, file.old) }
+    if !file.rename && !file.old.is_empty() && !file.new.is_empty() && file.old != file.new {
+        check_load(root, mut tree, src)?
+        if !tree.files[src].blocked && !tree.files[src].image.exists {
+            src = check_id(mut tree, file.new)
+        } else if file.new.len() < file.old.len() {
+            let other = check_id(mut tree, file.new)
+            check_load(root, mut tree, other)?
+            if tree.files[other].image.exists || tree.files[other].blocked { src = other }
+        }
+    }
+    let dst = if !file.rename { src } else if backwards { check_id(mut tree, file.old) }
+        else { check_id(mut tree, file.new) }
+    detail.path = tree.ids.keys_view()[src].clone()
+    if src != dst { detail.rename_to = tree.ids.keys_view()[dst].clone() }
+    detail.blocked = check_touch(mut tree, mut touched, src)
+    if src != dst && check_touch(mut tree, mut touched, dst) { detail.blocked = true }
+    if detail.blocked { return }
+    check_load(root, mut tree, src)?
+    if src != dst { check_load(root, mut tree, dst)? }
+    let image = tree.files[src].image
+    if !qstage_ready(file, reverse, image, detail.path, src != dst && tree.files[dst].image.exists, detail.rename_to)? {
+        detail.error = "Missing target"
+        return
+    }
+    let result = qapply_file(file, image, reverse, opt)
+    if !probe && !result.places.is_empty() {
+        if opt.loose {
+            let text: Vec<u8> = []
+            qspace_line(mut text, image.data)
+            detail.hunks = check_hunks(qnormalized(file), reverse, text, result.places)
+        } else { detail.hunks = check_hunks(file, reverse, image.data, result.places) }
+    }
+    if result.failed {
+        detail.error = if !image.exists { "Missing target" }
+            else if detail.binary { "Binary patch does not apply" }
+            else if file.hunks.is_empty() { "File metadata does not apply" }
+            else { "Patch does not apply" }
+        return
+    }
+    if !probe { detail.repeated = check_repeat(file, image, reverse, opt) }
+    let after = qstage_image(file, reverse, image.mode, opt, move result)
+    if after.exists && (after.mode & 0o170000) == 0o120000 && (after.data.is_empty() || after.data.contains(0)) {
+        detail.error = "Invalid symlink target"
+        return
+    }
+    if src != dst { check_change(mut tree.files[src], Image {}) }
+    check_change(mut tree.files[dst], move after)
+}
+
+priv fn check_run(root: std.os.DirFd, mut tree: CheckTree, patch: Patch, reverse: bool, opt: QPush, probe: bool)
+    -> CheckPatch needs { std.os.Libc, Posix }
+{
+    let report = CheckPatch { possibly_already_applied: !patch.files.is_empty() }
+    for file in patch.files {
+        let detail = CheckFile { binary: !file.binary.is_empty() }
+        check_file(root, mut tree, mut report.touched, file, reverse, opt, probe, mut detail) catch {
+            Problem { message, path } => {
+                detail.error = move message
+                if detail.path.is_empty() { detail.path = move path }
+            },
+        }
+        if !detail.error.is_empty() || detail.blocked {
+            if detail.blocked { report.blocked = true } else { report.failed = true }
+            for name in [detail.path.view_of(), detail.rename_to.view_of()] {
+                if tree.ids.index_of_slice_opt(name) is .Some(i) {
+                    if tree.files[i].touched { tree.files[i].failed = true }
+                }
+            }
+        }
+        if !detail.repeated { report.possibly_already_applied = false }
+        if !probe { report.files.push(move detail) }
+        else if report.failed || report.blocked { break }
+    }
+    if !report.failed && !report.blocked {
+        let parents = check_parents(mut tree, report.touched) catch {
+            Problem { message, path } => {
+                report.failed = true
+                report.error = Problem { message: move message, path: move path }
+                []
+            },
+        }
+        if !probe { for parent in parents { tree.files[parent].directory = true } }
+    }
+    // A push is atomic across its files. The reverse probe also starts from the original images.
+    let rollback = probe || report.failed || report.blocked
+    report.no_op = !rollback
+    for i in report.touched {
+        tree.files[i].touched = false
+        tree.files[i].failed = false
+        if !tree.files[i].staged { continue }
+        tree.files[i].staged = false
+        let before = std.mem.replace(mut tree.files[i].original, Image {})
+        if rollback { tree.files[i].image = move before; continue }
+        let after = tree.files[i].image
+        if before.exists != after.exists || (after.exists && (before.mode != after.mode || before.data != after.data)) {
+            report.no_op = false
+        }
+        if !after.exists { tree.files[i].image = Image {} }
+    }
+    report
+}
+
+priv fn check_source(base: std.os.DirFd, q: Q, i: u64, names: std.SecureMap<Vec<u8>, u64>)
+    -> QioTarget needs { std.os.Libc, Posix } fails { Problem }
+{
+    let name = q.names[i]
+    if !stack_valid(q, name) { fail Problem { message: "Invalid patch name" } }
+    if (names.get(name) ?? i) != i { fail Problem { message: "Duplicate patch name" } }
+    let pos = name.view_of().find_byte(0, name.len(), '/')
+    while pos < name.len() {
+        if names.index_of_slice_opt(name[..pos]).is_some() {
+            fail Problem { message: "Overlapping backup directories" }
+        }
+        pos = name.view_of().find_byte(pos + 1, name.len(), '/')
+    }
+    let path = if q.linked_patches.is_empty() { qpatch(q, name) } else { name.clone() }
+    let target = qio_resolve(base, path, .Read) catch {
+        std.os.Errno { code } => fail Problem { message: "Cannot resolve patch (errno $code)", path: move path },
+        _ => ?,
+    }
+    if target.mode == 0 { fail Problem { message: "Missing patch", path: move path } }
+    target
+}
+
+// The usual quilt filters spawn processes and write temporary files.
+priv fn check_read(base: std.os.DirFd, path: Vec<u8>, name: Vec<u8>) -> Vec<u8>
+    needs { std.os.Libc, Posix } fails { Problem }
+{
+    let image = read_image(base, path, false) catch {
+        std.os.Errno { code } => fail Problem { message: "Cannot read patch (errno $code)", path: path.clone() },
+    }
+    if (image.mode & 0o170000) != 0o100000 {
+        fail Problem { message: "Expected a regular patch file", path: path.clone() }
+    }
+    let tool = qio_tool(name)
+    if tool.is_empty() { return move image.data }
+    let bad = Problem { message: "Cannot decompress patch (256 MiB limit)", path: path.clone() }
+    if tool == "gzip" { return std.compress.gzip.decompress(image.data, MAX_BINARY) ?? { fail bad } }
+    if tool == "zstd" { return std.compress.zstd.decompress(image.data, MAX_BINARY) ?? { fail bad } }
+    fail Problem { message: "Unsupported patch compression: $tool", path: path.clone() }
+}
+
+priv fn check_one(root: std.os.DirFd, base: std.os.DirFd, mut tree: CheckTree, i: u64,
+                  source: Result<QioTarget, Problem>, mut entry: Entry, mut opt: QPush)
+    -> CheckPatch needs { std.os.Libc, Posix, std.sys.Env } fails { Problem }
+{
+    let pos = tree.guard.positions[i]
+    entry = qline_entry(tree.guard.raw[pos..line_end(tree.guard.raw, pos)])?
+    qseries_options(tree.guard, i, mut opt, mut entry)?
+    if !opt.directory.is_empty() {
+        check_target(tree, opt.directory[..opt.directory.len() - 1])?
+        let dir = parent_dir(root, qcat(opt.directory, "x", ""), false) catch {
+            std.os.Errno { .. } => fail Problem { message: "Cannot open patch directory", path: opt.directory.clone() },
+        }
+        std.os.DirFd.close_quiet(move dir)
+    }
+    let input = match source {
+        .Ok(target) => check_read(base, target.path, entry.name)?,
+        .Err(problem) => fail problem.clone(),
+    }
+    let patch = qparse(input, entry.strip) catch {
+        BadPatch { at, reason } => fail Problem { message: "$reason at byte $at" },
+    }
+    if patch.files.is_empty() && !input.is_empty() { fail Problem { message: "No patch found in input" } }
+    qscope_patch(mut patch, opt.directory)
+    let report = check_run(root, mut tree, patch, entry.reverse, opt, false)
+    if report.failed && !report.blocked {
+        let back = check_run(root, mut tree, patch, !entry.reverse, opt, true)
+        report.possibly_already_applied = !back.failed && !back.blocked
+    }
+    report
+}
+
+priv fn check_status(mut summary: CheckSummary, report: CheckPatch) -> str {
+    let warning = report.no_op || report.possibly_already_applied
+    summary.files += report.files.len()
+    if report.no_op { summary.no_op += 1 }
+    if report.possibly_already_applied { summary.possibly_already_applied += 1 }
+    for file in report.files {
+        summary.hunks += file.hunks.len()
+        for h in file.hunks {
+            let p = h.place
+            if !p.found { summary.failed_hunks += 1 }
+            if p.offset != 0 { summary.offsets += 1; warning = true }
+            if p.fuzz != 0 { summary.fuzz += 1; warning = true }
+            if h.alternative != 0 { summary.ambiguous += 1; warning = true }
+        }
+    }
+    if report.failed { summary.failed += 1; return "failed" }
+    if report.blocked { summary.blocked += 1; return "blocked" }
+    if warning { summary.warnings += 1; return "warning" }
+    summary.passed += 1
+    "passed"
+}
+
+// One code point per byte, including valid UTF-8 sequences.
+priv fn check_quote(mut out: Vec<u8>, value: [u8]) {
+    let hex: [u8] = "0123456789abcdef"
+    out.push('"')
+    for c in value {
+        if c < 32 || c >= 127 {
+            out.push_str("\\u00")
+            out.push(hex[(c >> 4).to_u64()])
+            out.push(hex[(c & 15).to_u64()])
+        } else {
+            if c == '"' || c == '\\' { out.push('\\') }
+            out.push(c)
+        }
+    }
+    out.push('"')
+}
+
+priv fn check_file_report(mut out: Vec<u8>, file: CheckFile, json: bool) {
+    out.push_str(if json { "{\"path\":" } else { "  " })
+    check_quote(mut out, file.path)
+    if !file.rename_to.is_empty() {
+        out.push_str(if json { ",\"rename_to\":" } else { " -> " })
+        check_quote(mut out, file.rename_to)
+    }
+    if json {
+        out.push_str(",\"binary\":${file.binary},\"blocked\":${file.blocked},\"error\":")
+        check_quote(mut out, file.error)
+        out.push_str(",\"hunks\":[")
+    } else {
+        if file.binary { out.push_str(" (binary)") }
+        if file.blocked { out.push_str(": blocked") }
+        if !file.error.is_empty() { out.push_str(": ${file.error}") }
+        out.push('\n')
+    }
+    for i in 0..file.hunks.len() {
+        let h = file.hunks[i]
+        let p = h.place
+        let alt = h.alternative
+        if json {
+            if i != 0 { out.push(',') }
+            out.push_str("{\"number\":${i + 1},\"expected_line\":${h.expected},\"matched\":${p.found}")
+            if p.found { out.push_str(",\"line\":${p.line + 1},\"offset\":${p.offset},\"fuzz\":${p.fuzz}") }
+            if alt != 0 { out.push_str(",\"alternative_line\":$alt") }
+            out.push('}')
+        } else if !p.found { out.push_str("    Hunk #${i + 1} FAILED at line ${h.expected}\n") }
+        else if p.offset != 0 || p.fuzz != 0 || alt != 0 {
+            out.push_str("    Hunk #${i + 1} at line ${p.line + 1}")
+            if p.offset != 0 { out.push_str(", offset ${p.offset}") }
+            if p.fuzz != 0 { out.push_str(", fuzz ${p.fuzz}") }
+            if alt != 0 { out.push_str(", ambiguous: also matches line $alt") }
+            out.push('\n')
+        }
+    }
+    if json { out.push_str("]}") }
+}
+
+priv fn check_report(mut out: Vec<u8>, q: Q, i: u64, status: str, report: CheckPatch, tree: CheckTree,
+                     entry: Entry, push: QPush, json: bool) {
+    if json {
+        if i != q.applied.len() { out.push(',') }
+        out.push_str("{\"index\":${i + 1},\"name\":")
+        check_quote(mut out, q.names[i])
+        out.push_str(",\"status\":\"$status\",\"reverse\":${entry.reverse},\"strip\":${entry.strip},\"fuzz\":${push.fuzz}")
+        out.push_str(",\"no_op\":${report.no_op},\"possibly_already_applied\":${report.possibly_already_applied}")
+        out.push_str(",\"error\":")
+        check_quote(mut out, report.error.message)
+        if !report.error.path.is_empty() { out.push_str(",\"path\":"); check_quote(mut out, report.error.path) }
+        out.push_str(",\"files\":[")
+    } else {
+        out.push_str("#${i + 1} ")
+        check_quote(mut out, q.names[i])
+        out.push_str(": $status")
+        if report.no_op { out.push_str(", no-op (possibly redundant)") }
+        if report.possibly_already_applied { out.push_str(", possibly already applied (reverse applies; heuristic)") }
+        if !report.error.message.is_empty() { out.push_str(": ${report.error.message}") }
+        if !report.error.path.is_empty() { out.push(' '); check_quote(mut out, report.error.path) }
+        out.push('\n')
+    }
+    for j in 0..report.files.len() {
+        if json && j != 0 { out.push(',') }
+        check_file_report(mut out, report.files[j], json)
+    }
+    if json { out.push_str("],\"dependencies\":[") }
+    let comma = false
+    for id in report.touched {
+        let prev = tree.files[id].last
+        if prev == 0 { continue }
+        let blocked = tree.files[id].blocked
+        if json {
+            if comma { out.push(',') }
+            comma = true
+            out.push_str("{\"index\":$prev,\"blocked\":$blocked,\"patch\":")
+        } else {
+            out.push_str(if blocked { "  blocked by " } else { "  possible dependency: " })
+            out.push_str("#$prev ")
+        }
+        check_quote(mut out, q.names[prev - 1])
+        out.push_str(if json { ",\"path\":" } else { " via " })
+        check_quote(mut out, tree.ids.keys_view()[id])
+        out.push(if json { '}' } else { '\n' })
+    }
+    if json { out.push_str("]}") }
+}
+
+priv fn q_check(root: std.os.DirFd, q: Q, args: [Vec<u8>]) -> u8
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Random }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let opt = check_args(args)?
+    let start = q.applied.len()
+    let summary = CheckSummary { applied: start, remaining: q.names.len() - start }
+    let base = if q.linked_patches.is_empty() { root.open_dir_at_bytes(".")? }
+        else { qsource_parent(root, q.patches, join_path(q.linked_patches, "x"))? }
+    defer std.os.DirFd.close_quiet(move base)
+    // Keep names out of qtarget's linear root-series lookup; index aliases before simulating any edit.
+    let guard = Q { pc: q.pc.clone(), series: q.series.clone(), patches: q.patches.clone(),
+                    positions: q.positions.clone(), raw: q.raw.clone() }
+    let tree = CheckTree { guard: move guard, sources: std.SecureMap.new()?, ids: std.SecureMap.new()? }
+    let names = std.SecureMap.new<Vec<u8>, u64>()?
+    for i in 0..q.names.len() {
+        if !names.contains(q.names[i]) { names.insert(q.names[i].clone(), i) }
+        if q.patches == b"." { tree.sources.insert(q.names[i].clone(), true) }
+    }
+    let inputs: Vec<Result<QioTarget, Problem>> = []
+    for i in 0..q.names.len() {
+        let source = try check_source(base, q, i, names)
+        if q.linked_patches.is_empty() && source is .Ok(target) { tree.sources.insert(target.path.clone(), true) }
+        if i >= start { inputs.push(move source) }
+        else if start < q.names.len() {
+            for path in qfiles(root, q, q.names[i])? {
+                let id = check_id(mut tree, path)
+                tree.files[id].last = i + 1
+            }
+        }
+    }
+    let refresh = start > 0 && qexists(root, qcat(join_path(q.pc, q.applied[start - 1]), "~refresh", ""))
+    let out: Vec<u8> = []
+    if opt.json {
+        out.push_str("{\"strict\":${opt.strict},\"name_encoding\":\"latin-1\",\"dependency_basis\":\"last patch touching the same file (heuristic)\",")
+        out.push_str("\"already_applied_basis\":\"reverse application succeeded (heuristic)\",\"patches\":[")
+    }
+    for i in start..q.names.len() {
+        let entry = Entry { name: [] }
+        let push = opt.push.clone()
+        let report = if refresh {
+            CheckPatch { blocked: true, error: Problem { message: "Topmost patch needs refresh", path: q.applied[start - 1].clone() } }
+        } else {
+            check_one(root, base, mut tree, i, inputs[i - start], mut entry, mut push) catch {
+                Problem { message, path } => CheckPatch { failed: true, error: Problem { message: move message, path: move path } },
+            }
+        }
+        let status = check_status(mut summary, report)
+        if opt.report || opt.json { check_report(mut out, q, i, status, report, tree, entry, push, opt.json) }
+        for id in report.touched {
+            if tree.files[id].last != 0 { summary.dependencies += 1 }
+            tree.files[id].last = i + 1
+            tree.files[id].blocked = report.failed || report.blocked
+        }
+        if out.len() >= 65536 { qout(out)?; out.clear() }
+    }
+    if opt.json {
+        out.push_str("],\"summary\":")
+        out.push_str(std.json.encode(summary))
+        out.push_str("}\n")
+    } else {
+        out.push_str("Remaining patches: ${summary.remaining} (passed: ${summary.passed}, warnings: ${summary.warnings}, failed: ${summary.failed}, blocked: ${summary.blocked})\n")
+        out.push_str("File edits: ${summary.files}, hunks checked: ${summary.hunks} (failed: ${summary.failed_hunks}, offsets: ${summary.offsets}, fuzz: ${summary.fuzz}, ambiguous: ${summary.ambiguous})\n")
+        out.push_str("No-op: ${summary.no_op}, possibly already applied: ${summary.possibly_already_applied}, possible file dependencies: ${summary.dependencies} (heuristic)\n")
+    }
+    qout(out)?
+    if summary.failed != 0 || summary.blocked != 0 || (opt.strict && summary.warnings != 0) { 1 } else { 0 }
+}

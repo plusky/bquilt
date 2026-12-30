@@ -11,15 +11,62 @@ keep backups.
 ```mermaid
 flowchart TD
     cli["push: select workflow"]
-    cli -->|Quilt| stack["Read the next patch"]
+    cli -->|Quilt| stack["Read the next patch or batch"]
     cli -->|Rapid| series["Read unapplied patches in batches"]
-    stack --> stage["Stage one patch in memory"]
+    stack --> stage["Stage independent patches in memory"]
     series --> groups["Apply independent path groups in parallel"]
-    stage --> quilt["Back up originals and save the patch"]
+    stage --> quilt["Back up originals and save in series order"]
     groups --> rapid["Save through the last successful patch"]
     quilt --> log["Update .pc/applied-patches"]
     rapid --> log
 ```
+
+## Where push saves work
+
+Consider 20 patches that each replace a few lines in a 256 KiB source
+file. Assume they apply cleanly in one batch, keep the file about the
+same size and need no intermediate backups. Rebuilding the whole file
+after each patch would copy about 5 MiB. Rapid mode can instead keep
+the original bytes, collect the replacement text and assemble a single
+256 KiB result. The worker still has to find and verify each match.
+The saving comes from leaving the unchanged bytes in place.
+
+For example, after two replacements in different parts of the file,
+the worker can describe the result with five ranges:
+
+```text
+original prefix | hunk 1 output | original middle | hunk 2 output | original tail
+```
+
+The next patch sees that result, including text added by the first
+two. Its line numbers refer to the current version. If a match crosses
+a range boundary, the worker can compare the pieces in place. If that
+could change which match wins, it assembles the file first and retries.
+[`defer_edits`](../src/patch/apply.blood) also declines another patch
+once there are 256 ranges or the added text reaches half the original
+size. This bounds the work spent walking a fragmented file.
+
+Several other costs depend on the shape of the series:
+
+| Workload | What bquilt does | Where the saving ends |
+|---|---|---|
+| Many short patches | [Read in blocks](#memory-and-replay) and store byte offsets until a worker needs the hunk lines. | Live file contents and requested backups can outlast the batch. |
+| Hunks near their stated lines | Scan forward, reuse the previous offset and try nearby lines. | Distant matches and fuzz can require a [full line index](#memory-and-replay). |
+| Edits spread across files | [Group related paths](#parallel-push) and give independent groups to workers. | Edits to one file stay ordered. A rename can join two groups. |
+| Many files in one Btrfs directory | [Assign the directory to one writer](#scheduling-writes-and-ranking-errors) and [exchange eligible files](#why-btrfs-uses-rename_exchange) to avoid starting writeback under the directory lock. | One busy directory can serialize the save even with idle cores. |
+
+With **quilt** the same 20 patches need 20 recoverable versions.
+`pop` after patch 20 must restore the result of patch 19. If all the
+workers stage against the initial file, only the first result is
+current. The writer has to redo later edits as it advances the stack.
+Independent files offer more opportunity for parallel staging, but
+backups and stack updates still happen in order. A serial push can
+therefore be faster on a chain of small edits.
+
+The [benchmark profiles](benchmarks-0.1.3.md#linux-profiles) separate
+elapsed time from CPU consumption. More workers can shorten a run
+while spending more total CPU time. The [peak memory measurements](benchmarks-0.1.3.md#memory-and-context-switches)
+come from separate runs of the complete command.
 
 ## From command line to patch
 
@@ -61,6 +108,54 @@ changing strip counts, reverse application, whitespace or fuzz handling.
 For a series entry with `-d`, `qscope_patch` prefixes the stripped names
 with the directory. Backups and work files use stack-relative paths.
 `refresh` removes the prefix from the patch labels.
+
+[`check`](../src/quilt/commands/check.blood) keeps an in-memory image
+for each path it reads. A failed patch discards its staged changes and
+blocks later patches touching those paths. The report links each path
+to its preceding patch. For a movable hunk, the ambiguity test looks
+for another match between the neighbouring placements.
+
+With `--threads N`, [`qparallel`](../src/quilt/commands/parallel.blood)
+stages windows of up to 64 patches using `std.tasks.for_n_bounded`.
+All readers finish before the first write. The writer tracks earlier
+inodes in the window and rechecks absent paths. It restages conflicts
+serially against the current tree. A patch that cannot be planned
+safely puts the rest of the window on the serial path. This includes
+compressed inputs, Git binary patches, patches over 64 KiB or 16 files
+and inputs totalling over 512 KiB per patch. Committing in order keeps
+each intermediate backup available to `pop`.
+
+The ordinary quilt writer replaces `.pc/applied-patches` on the first
+commit of a push. This separates any hard links and supplies a missing
+final newline. For later patches it checks that the log is still a
+regular file with one link, then appends just the new name. Starting
+from an empty stack, 1,000 successful patches need 1,000 log entries
+written in total. Replacing the list every time would write 500,500.
+
+### Transactional push
+
+`push --transactional` and `recover` take an exclusive advisory lock
+on the working directory. Other bquilt commands take a shared lock
+and check for a pending journal before opening the stack. Locking
+the directory lets `doctor` and `check` inspect an uninitialized tree
+without creating `.pc`. External tools must stay idle during a push.
+
+The serial push publishes a private [journal](../src/quilt/transaction_log.blood)
+before each `qpush_commit` and replaces the applied list atomically at
+each step. It records modes, content digests and absent paths. Recovery
+[validates the whole plan](../src/quilt/transaction_check.blood) before
+restoring the first backup of each changed file. It keeps the backups
+until the original files and log are in place, so an interrupted
+[rollback](../src/quilt/transaction.blood) can resume. Rewriting the
+journal and log per patch costs more as the stack grows.
+
+For regular files of at least 64 KiB, bquilt tries `FICLONE` on Btrfs
+and XFS to share data extents with the per-patch backup. It reads the
+clone back and compares it with the staged original, so a successful
+clone saves a data write but still costs a read. Unsupported clones
+fall back to writing the backup.
+The [recovery procedure](cli.md#recover-an-interrupted-push) covers
+process interruption. There is no `fsync` barrier for power failures.
 
 ## Parallel push
 
@@ -104,9 +199,11 @@ allowed CPUs and sibling pairs on your machine before copying a mask.
 
 [`rapid`](../src/main.blood) takes the requested count from `--threads`,
 then `RAPIDQUILT_THREADS`, then `Tasks.width()`. An explicit zero in the
-first two selects one worker. Blood 0.0.25 normally derives the pool width
-from the available CPUs and can reduce it for a Linux CPU quota.
-`BLOOD_THREADS` overrides the pool default. The count printed at startup
+first two selects one worker. Blood 0.0.28 derives the pool target from
+the available CPUs and can reduce it for a Linux CPU quota. The runtime
+can temporarily lend a worker slot when a CPU task runs past its time
+slice. Setting `BLOOD_THREADS` overrides the pool default and disables
+that CPU-time adjustment. The count printed at startup
 is the request. For example, with `BLOOD_THREADS=4` and `--threads 8`
 the banner says eight, but the streaming apply loop can run at most four
 groups concurrently.
@@ -234,8 +331,7 @@ It sets `M_MMAP_THRESHOLD` to 32 MiB and both `M_TRIM_THRESHOLD` and
 can retain more unused memory between batches. bquilt skips these calls
 if `GLIBC_TUNABLES`, `MALLOC_MMAP_THRESHOLD_`,
 `MALLOC_TRIM_THRESHOLD_` or `MALLOC_TOP_PAD_` is set. This affects only
-the running process. Blood 0.0.25 also sets its own allocation thresholds
-early in the process, independently of bquilt.
+the running process.
 
 If a later patch connects two groups that already have separate histories,
 the streaming pass discards its in-memory results. The full scheduler
@@ -297,8 +393,8 @@ one component at a time with `O_NOFOLLOW`. It creates missing directories
 only when requested. A symlink at the leaf is data: `append_leaf` uses
 `AT_SYMLINK_NOFOLLOW` and reads the link target with `readlinkat`.
 Keep the series, patches and working files stable while a command runs.
-There is no tree-wide lock, and the regular-file reader can stop once
-it has read the size reported by `fstat`.
+Ordinary commands share a lock and can run concurrently. The regular-file
+reader can stop once it has read the size reported by `fstat`.
 
 ### Why Btrfs uses `RENAME_EXCHANGE`
 

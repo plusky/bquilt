@@ -8,6 +8,8 @@ priv struct QPush {
     force: bool = false,
     rejects: bool = false,
     refresh: bool = false,
+    threads: u64 = 1,
+    transactional: bool = false,
     merge: bool = false,
     diff3: bool = false,
     color: bool = false,
@@ -51,6 +53,16 @@ priv fn qpush_args(args: [Vec<u8>]) -> QPush needs { Posix, std.sys.Env } fails 
         } else if std.bytes.eq(a, "--") { positional = true }
         else if std.bytes.eq(a, "--leave-rejects") { opt.rejects = true }
         else if std.bytes.eq(a, "--refresh") { opt.refresh = true }
+        else if std.bytes.eq(a, "--transactional") { opt.transactional = true }
+        else if std.bytes.eq(a, "--threads") || a.starts_with("--threads=") {
+            let value = if a.len() == 9 {
+                if i == args.len() { fail Problem { message: "Missing argument for --threads" } }
+                i += 1
+                args[i - 1].view_of()
+            } else { a[10..] }
+            let .Some(n) = number(value) else { fail Problem { message: "Invalid thread count" } }
+            opt.threads = std.num.max(1, n)
+        }
         else if std.bytes.eq(a, "--merge") || std.bytes.eq(a, "--merge=merge") { opt.merge = true; opt.diff3 = false }
         else if std.bytes.eq(a, "--merge=diff3") { opt.merge = true; opt.diff3 = true }
         else if std.bytes.eq(a, "--color") || std.bytes.eq(a, "--color=always") { opt.color = true }
@@ -83,6 +95,9 @@ priv fn qpush_args(args: [Vec<u8>]) -> QPush needs { Posix, std.sys.Env } fails 
         }
     }
     if opt.all && !opt.goal.is_empty() { fail Problem { message: "Cannot specify a patch with -a" } }
+    if opt.transactional && (opt.force || opt.rejects || opt.refresh || opt.threads > 1) {
+        fail Problem { message: "--transactional cannot be combined with -f, --leave-rejects, --refresh or multiple workers" }
+    }
     if opt.color {
         let colors = qenv("QUILT_COLORS")
         opt.red = qpush_color(colors, "patch_fail", "31")
@@ -197,7 +212,7 @@ priv fn qspace_line(mut out: Vec<u8>, data: [u8]) {
     }
 }
 
-priv fn qloose(file: FilePatch, data: [u8], exists: bool, reverse: bool, fuzz: u64) -> Applied {
+priv fn qnormalized(file: FilePatch) -> FilePatch {
     let normalized = FilePatch { old: file.old.clone(), new: file.new.clone(), new_file: file.new_file, deleted_file: file.deleted_file }
     for h in file.hunks {
         let n = Hunk { old_line: h.old_line, new_line: h.new_line, prefix: h.prefix, suffix: h.suffix, before: [], after: [] }
@@ -213,9 +228,13 @@ priv fn qloose(file: FilePatch, data: [u8], exists: bool, reverse: bool, fuzz: u
         }
         normalized.hunks.push(move n)
     }
+    normalized
+}
+
+priv fn qloose(file: FilePatch, data: [u8], exists: bool, reverse: bool, fuzz: u64) -> Applied {
     let text: Vec<u8> = []
     qspace_line(mut text, data)
-    let result = qapply_text(normalized, text, exists, reverse, fuzz)
+    let result = qapply_text(qnormalized(file), text, exists, reverse, fuzz)
     result.data = edited_data(file, reverse, data, line_offsets(data), result.places, true)
     result
 }
@@ -365,6 +384,24 @@ priv fn qtarget(q: Q, name: [u8]) fails { Problem } {
     }
 }
 
+priv fn qstage_ready(file: FilePatch, reverse: bool, image: Image, path: [u8], occupied: bool, dest: [u8])
+    -> bool fails { Problem }
+{
+    let expected = if reverse && file.new_mode != 0 { file.new_mode } else { file.old_mode }
+    if image.exists && ((image.mode & 0o170000) == 0o120000) != ((expected & 0o170000) == 0o120000) {
+        fail Problem { message: "Unexpected file type", path: bytes(path) }
+    }
+    if occupied { fail Problem { message: "Rename destination exists", path: bytes(dest) } }
+    image.exists || file.hunks.is_empty() || (if reverse { file.hunks[0].after.is_empty() } else { file.hunks[0].before.is_empty() })
+}
+
+priv fn qstage_image(file: FilePatch, reverse: bool, old_mode: u32, opt: QPush, move result: Applied) -> Image {
+    let mode = if reverse { file.old_mode } else { file.new_mode }
+    if mode == 0 { mode = old_mode }
+    let deleted = result.deleted || (opt.empty && result.data.is_empty())
+    Image { exists: !deleted, mode, data: move result.data }
+}
+
 priv fn qpush_stage(root: std.os.DirFd, q: Q, patch: Patch, src: [u8], reverse: bool, opt: QPush) -> State
     needs { std.os.Libc, Posix } fails { Problem }
 {
@@ -386,14 +423,8 @@ priv fn qpush_stage(root: std.os.DirFd, q: Q, patch: Patch, src: [u8], reverse: 
         let path = state.files[src_id].path.clone()
         let old_mode = state.files[src_id].image.mode
         let exists = state.files[src_id].image.exists
-        let expected = if reverse && file.new_mode != 0 { file.new_mode } else { file.old_mode }
-        if exists && ((old_mode & 0o170000) == 0o120000) != ((expected & 0o170000) == 0o120000) {
-            fail Problem { message: "Unexpected file type", path: move path }
-        }
-        if dst != src_id && state.files[dst].image.exists {
-            fail Problem { message: "Rename destination exists", path: state.files[dst].path.clone() }
-        }
-        if !exists && !file.hunks.is_empty() && (if reverse { !file.hunks[0].after.is_empty() } else { !file.hunks[0].before.is_empty() }) {
+        if !qstage_ready(file, reverse, state.files[src_id].image, path,
+                         dst != src_id && state.files[dst].image.exists, state.files[dst].path)? {
             qpush_missing(mut state.messages, src, file.hunks.len(), opt.quiet)
             state.failed = 0
             continue
@@ -413,11 +444,8 @@ priv fn qpush_stage(root: std.os.DirFd, q: Q, patch: Patch, src: [u8], reverse: 
             }
             if file.hunks.is_empty() || !exists || file.rename { continue }
         }
-        let mode = if reverse { file.old_mode } else { file.new_mode }
-        if mode == 0 { mode = old_mode }
         if src_id != dst { change(mut state, src_id, 0, Image {}, true) }
-        let deleted = result.deleted || (opt.empty && result.data.is_empty())
-        change(mut state, dst, 0, Image { exists: !deleted, mode, data: move result.data }, true)
+        change(mut state, dst, 0, qstage_image(file, reverse, old_mode, opt, move result), true)
     }
     state
 }

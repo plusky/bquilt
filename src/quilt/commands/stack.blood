@@ -86,7 +86,7 @@ priv fn stack_overlap(a: [u8], b: [u8]) -> bool {
 
 priv fn stack_reserved(name: [u8]) -> bool {
     let first = name[..name.find_byte(0, name.len(), '/')]
-    for key in ["applied-patches", ".version", ".quilt_patches", ".quilt_series", ".snap"] {
+    for key in ["applied-patches", ".version", ".quilt_patches", ".quilt_series", ".snap", ".bquilt-journal"] {
         if std.bytes.eq(first, key) { return true }
     }
     name.ends_with("~refresh")

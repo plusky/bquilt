@@ -169,6 +169,37 @@ test "pop restores deleted bytes and symlink targets and removes only backed cre
     }
 }
 
+test "pop removes a Git symlink after restoring its original target" {
+    provide { PopTest, std.os.Libc, Posix } {
+        for parallel in [false, true] {
+            let tmp = std.r#test.TempDir.with_prefix("bquilt-pop-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+            defer std.os.DirFd.close_quiet(move root)
+            qput(root, "patches/series", "create\nedit\n")?
+            qput(root, "patches/create", "diff --git a/to b/to\nnew file mode 120000\nindex 0000000..7937c68\n--- /dev/null\n+++ b/to\n@@ -0,0 +1 @@\n+g\n\\ No newline at end of file\n")?
+            qput(root, "patches/edit", "diff --git a/to b/to\nindex 7937c68..4d1ae35 120000\n--- a/to\n+++ b/to\n@@ -1 +1 @@\n-g\n\\ No newline at end of file\n+f\n\\ No newline at end of file\n")?
+            let q = Q {}
+            qload(root, mut q, "push")?
+            if parallel {
+                qdb(root, q)?
+                assert qparallel(root, q, 0, 2, QPush {}, 2)?
+            } else { assert q_push(root, q, "push", [b"-a"])? == 0 }
+            let link = read_image(root, "to", false)?
+            assert (link.mode & 0o170000) == 0o120000 && link.data == b"f"
+            assert read_image(root, ".pc/edit/to", false)?.data == b"g"
+            // Make the restored link newer than the creation patch on any filesystem clock.
+            let fd = root.open_at_bytes(".pc/create/.timestamp", std.os.O_WRONLY | std.os.O_CLOEXEC, 0)?
+            defer std.os.close_quiet(move fd)
+            let then = std.os.Timespec { sec: 1, nsec: 0 }
+            std.os.futimens(fd.borrow().raw_fd(), std.os.FileTimes { access: then, modified: then })?
+            qload(root, mut q, "pop")?
+            assert q_pop(root, q, "pop", [b"-a"])? == 0
+            assert !qexists(root, "to") && !qexists(root, ".pc/applied-patches")
+        }
+    }
+}
+
 test "pop restores earlier writes if the applied list cannot be updated" {
     provide { PopTest, std.os.Libc, Posix } {
         let tmp = std.r#test.TempDir.with_prefix("bquilt-pop-")?

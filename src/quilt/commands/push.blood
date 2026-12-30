@@ -1,5 +1,52 @@
 namespace bquilt
 
+priv fn qpush_clone(root: std.os.DirFd, path: [u8], backup: [u8], original: Image) -> bool
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    if original.data.len() < 65536 || (original.mode & 0o170000) != 0o100000 { return false }
+    let dest = parent_dir(root, backup, true)?
+    defer std.os.DirFd.close_quiet(move dest)
+    let magic = dest.linux_fs_magic() ?? 0
+    if magic != 0x9123683e && magic != 0x58465342 { return false }
+    let source = parent_dir(root, path, false)?
+    defer std.os.DirFd.close_quiet(move source)
+    let input = edit_open(source, path[leaf_start(path)..])?
+    defer std.os.close_quiet(move input)
+    let st = input.fstat()?
+    if std.sys.stat_mode(st).to_u32() != original.mode { fail std.os.Errno { code: std.os.EINVAL } }
+    let leaf = backup[leaf_start(backup)..]
+    let flags = std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC
+    for i in 0..128u64 {
+        let tmp = bytes(".bquilt.${std.os.current_pid()}.0.$i")
+        if std.bytes.eq(tmp, leaf) { continue }
+        let fd = dest.open_at_bytes(tmp, flags, 0o600) catch {
+            std.os.Errno { code } if code == std.os.EEXIST => { continue },
+            _ => ?,
+        }
+        errdefer discard_temp(dest, tmp)
+        if !qpush_reflink(move fd, input, st, original)? {
+            dest.unlink_at_bytes(tmp, 0)?
+            return false
+        }
+        dest.rename_at_bytes(tmp, dest, leaf)?
+        return true
+    }
+    false
+}
+
+priv fn qpush_reflink(move fd: std.os.Fd, input: std.os.Fd, st: std.sys.CStat, original: Image) -> bool
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    defer std.os.close(move fd)?
+    let ficlone = 0x40049409u64
+    if (try Posix.reflink(fd.borrow().raw_fd(), ficlone, input.borrow().raw_fd())).is_err() { return false }
+    // Detect a source change between staging and cloning.
+    if read_data(fd, false)? != original.data { fail std.os.Errno { code: std.os.EINVAL } }
+    std.os.fchmod(fd.borrow().raw_fd(), original.mode & 0o777)?
+    std.os.futimens(fd.borrow().raw_fd(), edit_times(st))?
+    true
+}
+
 priv fn qpush_backup(root: std.os.DirFd, path: [u8], backup: [u8], original: Image)
     needs { std.os.Libc, Posix } fails { std.os.Errno }
 {
@@ -53,7 +100,7 @@ priv fn qpush_log(root: std.os.DirFd, q: Q, index: u64)
     std.os.write_all(fd, qcat(q.names[index], "\n", ""))?
 }
 
-priv fn qpush_commit(root: std.os.DirFd, q: Q, index: u64, state: State, directory: [u8])
+priv fn qpush_commit(root: std.os.DirFd, q: Q, index: u64, state: State, directory: [u8], transactional: bool)
     needs { std.os.Libc, Posix } fails { std.os.Errno }
 {
     let name = q.names[index]
@@ -66,14 +113,16 @@ priv fn qpush_commit(root: std.os.DirFd, q: Q, index: u64, state: State, directo
     let marker = qcat(base, "~refresh", "")
     let forced = state.failed == 0
     errdefer {
-        if qpush_undo(root, state, saved, directory) {
+        if !transactional && qpush_undo(root, state, saved, directory) {
             dir.remove_tree_at_bytes(leaf) ?? {}
             if forced { qunlink(root, marker) ?? {} }
         }
     }
     for b in state.backups {
         let path = state.files[b.file].path
-        qpush_backup(root, path, join_path(base, path), b.original)?
+        let backup = join_path(base, path)
+        if transactional && qpush_clone(root, path, backup, b.original)? { continue }
+        qpush_backup(root, path, backup, b.original)?
     }
     for b in state.backups {
         let f = state.files[b.file]
@@ -83,7 +132,8 @@ priv fn qpush_commit(root: std.os.DirFd, q: Q, index: u64, state: State, directo
     }
     if !state.backups.is_empty() { qput(root, join_path(base, ".timestamp"), "")? }
     if forced { qput(root, marker, "")? } else { qunlink(root, marker)? }
-    qpush_log(root, q, index)?
+    if transactional { qlog(root, q, q.names[..index + 1])? }
+    else { qpush_log(root, q, index)? }
 }
 
 priv fn qpush_restore_messages(state: State) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -132,7 +182,8 @@ priv fn qpush_one(root: std.os.DirFd, q: Q, index: u64, defaults: QPush) -> bool
         if opt.verbose { qpush_restore_messages(reversed)? }
         return false
     }
-    qpush_commit(root, q, index, state, opt.directory)?
+    if opt.transactional { qtx_record(root, q, index, state)? }
+    qpush_commit(root, q, index, state, opt.directory, opt.transactional)?
     if !qexists(root, path) { qout(qcat("Patch ", label, " does not exist; applied empty patch\n"))? }
     else if state.backups.is_empty() { qout(qcat("Patch ", label, " appears to be empty; applied\n"))? }
     else if state.failed == 0 { qout(qcat("Applied patch ", label, " (forced; needs refresh)\n"))? }
@@ -140,7 +191,7 @@ priv fn qpush_one(root: std.os.DirFd, q: Q, index: u64, defaults: QPush) -> bool
 }
 
 priv fn q_push(root: std.os.DirFd, q: Q, cmd: [u8], args: [Vec<u8>]) -> u8
-    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random }
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random, std.tasks.Tasks }
     fails { Problem, std.os.Errno, std.sys.IoError }
 {
     let opt = qpush_args(args)?
@@ -204,16 +255,40 @@ priv fn q_push(root: std.os.DirFd, q: Q, cmd: [u8], args: [Vec<u8>]) -> u8
         std.os.DirFd.close_quiet(move dir)
     }
     qdb(root, q)?
+    if opt.threads > 1 && !opt.refresh && last - start > 1 {
+        if !qparallel(root, q, start, last, opt, opt.threads)? { return 1 }
+    } else {
+        let ok = qpush_serial(root, q, cmd, start, last, opt)?
+        if opt.transactional {
+            if ok { qtx_finish(root, q)? }
+            else { qtx_rollback(root, q)? }
+        }
+        if !ok { return 1 }
+    }
+    qout(qcat("Now at patch ", qdisplay(q, q.names[last - 1]), "\n"))?
+    0
+}
+
+priv fn qpush_serial(root: std.os.DirFd, q: Q, cmd: [u8], start: u64, last: u64, opt: QPush) -> bool
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    if opt.transactional { qtx_begin(root, q)? }
+    errdefer {
+        if opt.transactional {
+            let restored: Option<()> = try qtx_rollback(root, q)
+            if restored.is_none() { qerr("Rollback incomplete; run 'bquilt recover'\n") ?? {} }
+        }
+    }
     let active = if opt.refresh { q.clone() } else { Q {} }
     for i in start..last {
-        if !qpush_one(root, q, i, opt)? { return 1 }
+        if !qpush_one(root, q, i, opt)? { return false }
         if opt.refresh {
             active.applied.push(q.names[i].clone())
-            if q_refresh(root, active, "refresh", qargs("refresh", []))? != 0 { return 1 }
+            if q_refresh(root, active, "refresh", qargs("refresh", []))? != 0 { return false }
             if i + 1 < last { qload(root, mut active, cmd)? }
         }
         if !opt.quiet { qout("\n")? }
     }
-    qout(qcat("Now at patch ", qdisplay(q, q.names[last - 1]), "\n"))?
-    0
+    true
 }

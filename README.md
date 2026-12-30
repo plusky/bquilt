@@ -41,7 +41,33 @@ bquilt pop                   # Undo the patch
 bquilt push                  # Reapply it
 ```
 
-### Apply a series in parallel
+### Check a stack before pushing
+
+The development build can simulate the remaining series without writing
+files. Inspect offsets, fuzz, ambiguous matches and possible dependencies.
+A reverse match can flag a change that is already upstream.
+
+```sh
+bquilt check --strict --report
+bquilt check --strict --json > ../stack-report.json   # For CI
+```
+
+`--strict` makes warnings fail the check. The [report](docs/cli.md#check-a-series-before-pushing)
+distinguishes a failed patch from later patches blocked by it.
+
+### Choose how to apply an editable series
+
+- `bquilt --quilt push -a --threads 16` stages independent patches in
+  parallel and saves them in series order. GNU quilt can pop each patch,
+  even when several patches change the same file.
+- `bquilt --quilt push -a --transactional` applies patches serially and
+  rolls back the whole push on failure. After a process interruption,
+  run `bquilt doctor` to inspect the stack and
+  [`bquilt recover`](docs/cli.md#recover-an-interrupted-push) to undo
+  the journaled push. Recovery stops on unexpected edits. Keep separate
+  backups for power loss.
+
+### Apply a large series in rapid mode
 
 With a `series` file in the working directory and patches in `patches/`:
 
@@ -72,13 +98,19 @@ took 1.34 s with bquilt and 1.59 s with rapidquilt. See the
 
 ## Architecture
 
-Rapid mode processes independent files in parallel and keeps edits to
-each file in series order. XFS and tmpfs can use up to 64 writers.
-On Btrfs, up to four writers divide the work by directory. For large
-saves, an experimental [CPU placement policy](docs/architecture.md#placing-btrfs-writers)
-tries to keep those writers on cores sharing one L3 cache within the
-caller's CPU mask. See [how push works](docs/architecture.md) for the
-details, including memory use and recovery.
+Suppose 20 patches each change a few lines of the same large file.
+Rapid mode can keep the unchanged parts as byte ranges, collect the
+replacement text and write the final file once. While one worker
+handles those 20 edits in order, others can work on unrelated files.
+Quilt mode needs all 20 versions for `pop`, so it parallelizes the
+preparation and saves each patch in order.
+
+The fastest way to apply patches can be a poor way to write them.
+On Btrfs, several writers renaming files in one directory compete for
+the same lock. bquilt gives that directory to one writer and uses up
+to four across directories. XFS and tmpfs can use up to 64.
+See [where push saves work](docs/architecture.md#where-push-saves-work)
+for the matching, memory and scheduling decisions behind these limits.
 
 ## Compatibility notes
 
@@ -102,7 +134,7 @@ same failed `delete`. See [test results and compatibility details](docs/compatib
 
 ## Build
 
-Use [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25),
+Use [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28),
 Clang 16 or newer and Linux with glibc 2.28 or newer.
 
 ```sh

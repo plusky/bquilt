@@ -2,11 +2,15 @@ namespace bquilt
 
 priv const PATCH_COMMANDS: str = "applied delete files graph header next pop previous push refresh unapplied"
 
+priv fn completion_word(word: str) -> str {
+    std.text.replace(std.text.split(word, "[")[0], "=N", "=")
+}
+
 priv fn completion_flags(cmd: str) -> Vec<str> {
     let names: Vec<str> = []
     for pair in doc_options(cmd) {
         for word in std.text.split_whitespace(pair.0) {
-            if std.text.starts_with(word, "-") { names.push(std.text.split(word, "[")[0].clone()) }
+            if std.text.starts_with(word, "-") { names.push(completion_word(word)) }
         }
     }
     names
@@ -85,6 +89,7 @@ priv fn shell_completion(zsh: bool) -> str {
     out.push("                rapid:) choices=(push --help --version) ;;\n")
     out.push("                *:) choices=($COMMANDS $globals -h --help) ;;\n")
     out.push("                rapid:push) choices=(${std.text.join(rapid, " ")} -h --help) ;;\n")
+    out.push("                rapid:*) return 0 ;;\n")
     out.push("                auto:push) choices=(${std.text.join(both, " ")} -h --help) ;;\n")
     for name in std.text.split_whitespace(COMMANDS) {
         let flags = std.text.join(completion_flags(name), " ")
@@ -106,7 +111,11 @@ priv fn shell_completion(zsh: bool) -> str {
         dir) _files -/ ;;
         file) _files ;;
         patch) compadd -- "${(@f)$(command bquilt --quilt --quiltrc - series 2>/dev/null)}" ;;
-        *) compadd -- "${choices[@]}" ;;
+        *)
+            local ret=1
+            compadd -- "${(@)choices:#*=}" && ret=0
+            compadd -S '' -- "${(@M)choices:#*=}" && ret=0
+            return $ret ;;
     esac
 "#)
     } else {
@@ -123,7 +132,10 @@ priv fn shell_completion(zsh: bool) -> str {
         *)
             for candidate in "${choices[@]}"; do
                 [[ $candidate == "$cur"* ]] && COMPREPLY+=("$candidate")
-            done ;;
+            done
+            if [[ ${#COMPREPLY[@]} == 1 && ${COMPREPLY[0]} == *= ]]; then
+                compopt -o nospace 2>/dev/null || :
+            fi ;;
     esac
     return 0
 }
@@ -137,8 +149,9 @@ priv fn fish_flags(mut out: str, cmd: str, condition: str) {
     for pair in doc_options(cmd) {
         let spec = ""
         for word in std.text.split_whitespace(pair.0) {
-            let name = std.text.split(word, "[")[0].clone()
-            if name.starts_with("--") { spec.push(" -l ${std.text.strip_prefix(name, "--") ?? ""}") }
+            let name = completion_word(word)
+            if name.ends_with("=") { spec.push(" -f -a '$name'") }
+            else if name.starts_with("--") { spec.push(" -l ${std.text.strip_prefix(name, "--") ?? ""}") }
             else if name.starts_with("-") { spec.push(" -s ${std.text.strip_prefix(name, "-") ?? ""}") }
             else if name == "DIR" { spec.push(" -x -a '(__fish_complete_directories)'") }
             else if name == "FILE" || name == "MAIL" { spec.push(" -r -F") }
@@ -186,6 +199,7 @@ end
 complete -c bquilt -s h -l help -d 'Show usage'
 complete -c bquilt -n '__bquilt_at rapid:.' -f -a push
 complete -c bquilt -n '__bquilt_at rapid:.' -l version
+complete -c bquilt -n '__bquilt_at check doctor recover' -f
 complete -c bquilt -n '__bquilt_at completions' -f -a 'bash zsh fish'
 "#
     fish_flags(mut out, "", "__bquilt_at auto:. quilt:.")
@@ -193,8 +207,7 @@ complete -c bquilt -n '__bquilt_at completions' -f -a 'bash zsh fish'
     for name in std.text.split_whitespace(COMMANDS) {
         let info = manual_entry(name)
         out.push("complete -c bquilt -n '__bquilt_at auto:. quilt:. man' -f -a $name -d '${info.0}'\n")
-        let condition = if name == "push" { "__bquilt_at auto:push quilt:push" } else { "__bquilt_at $name" }
-        fish_flags(mut out, name, condition)
+        fish_flags(mut out, name, "__bquilt_at auto:$name quilt:$name")
     }
     out.push("complete -c bquilt -n '__bquilt_at $PATCH_COMMANDS' -f -a '(command bquilt --quilt --quiltrc - series 2>/dev/null)'\n")
     out

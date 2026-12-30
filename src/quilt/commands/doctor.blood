@@ -1,0 +1,345 @@
+namespace bquilt
+
+priv fn doctor_issue(mut out: Vec<u8>, message: str, path: [u8]) {
+    out.push_str("doctor: $message")
+    if path.len() > 0 { out.push_str(": "); out.push_bytes(path) }
+    out.push('\n')
+}
+
+priv fn doctor_metadata(root: std.os.DirFd, path: [u8]) -> Image
+    needs { std.os.Libc, Posix } fails { Problem }
+{
+    let file = load(root, path, false) catch {
+        std.os.Errno { code } => fail Problem { message: "cannot read metadata (errno $code)", path: bytes(path) },
+    }
+    if file.exists && ((file.mode & 0o170000) != 0o100000 || file.data.contains(0)) {
+        fail Problem { message: "expected a regular metadata file without NUL bytes", path: bytes(path) }
+    }
+    file
+}
+
+priv fn doctor_setting(root: std.os.DirFd, path: [u8]) -> Vec<u8>
+    needs { std.os.Libc, Posix } fails { Problem }
+{
+    let file = doctor_metadata(root, path)?
+    if !file.exists { return [] }
+    let value = move file.data
+    if value.view_of().ends_with("\n") { value.truncate(value.len() - 1) }
+    let confined: Option<Vec<u8>> = try qconfined(value)
+    let dot = path.ends_with("/.quilt_patches") && (value == b"." || value == b"./")
+    if value.is_empty() || value.contains('\n') || value.contains('\r') || (!dot && confined.is_none()) {
+        fail Problem { message: "invalid path setting", path: bytes(path) }
+    }
+    value
+}
+
+// Inspect settings before selecting a series. A damaged database cannot authorize a linked source tree.
+priv fn doctor_load(root: std.os.DirFd, mut q: Q, has_pc: bool) -> bool
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
+    let version = join_path(q.pc, ".version")
+    let format = doctor_metadata(root, version)?
+    if format.exists && format.data != b"2\n" && format.data != b"2" {
+        fail Problem { message: "invalid or unsupported quilt metadata version (expected 2)", path: move version }
+    }
+    let patches = doctor_setting(root, join_path(q.pc, ".quilt_patches"))?
+    let list = doctor_setting(root, join_path(q.pc, ".quilt_series"))?
+    let configured = !patches.is_empty() || !list.is_empty()
+    if !patches.is_empty() { q.patches = move patches }
+    if !list.is_empty() { q.series_name = move list }
+    if q.patches == b"./" { q.patches = b"." }
+    if q.patches != b"." {
+        q.patches = qconfined(q.patches)?
+        let mode = stack_mode(root, q.patches)? & 0o170000
+        if mode != 0 && mode != 0o040000 {
+            fail Problem { message: "expected a patch directory, refusing links", path: q.patches.clone() }
+        }
+    }
+    let name = qconfined(q.series_name)?
+    let local = join_path(q.pc, name)
+    q.series = if q.series_name.view_of().starts_with("/") { move name }
+        else if stack_mode(root, local)? != 0 { move local }
+        else if stack_mode(root, name)? != 0 { move name }
+        else { qpatch(q, name) }
+    if stack_overlap(q.pc, q.patches) || (stack_contains(q.pc, q.series) &&
+        (q.series == q.pc || stack_reserved(q.series[q.pc.len() + 1..]))) {
+        fail Problem { message: "patch paths conflict with stack metadata", path: q.series.clone() }
+    }
+    let file = doctor_metadata(root, q.series)?
+    if !file.exists { fail Problem { message: "missing series file", path: q.series.clone() } }
+    let path = join_path(q.pc, "applied-patches")
+    let log = doctor_metadata(root, path)?
+    let rapid = !format.exists && !configured && q.pc == b".pc" && q.series == b"series" && (!has_pc || log.exists)
+    if has_pc && !format.exists && !rapid {
+        fail Problem { message: "missing quilt metadata version", path: move version }
+    }
+    q.raw = move file.data
+    q.positions.clear()
+    q.names = qnames(q.raw, mut q.positions)?
+    let positions: Vec<u64> = []
+    q.applied = qnames(log.data, mut positions)?
+    for pos in positions {
+        let line = log.data[pos..line_end(log.data, pos)]
+        let at: u64 = 0
+        let _ = next_word(line, mut at)
+        if next_word(line, mut at).len() > 0 {
+            fail Problem { message: "expected one applied patch name per line", path: move path }
+        }
+    }
+    if rapid { let _ = series(q.raw)? }
+    rapid
+}
+
+@derive(Copy)
+priv struct DoctorName {
+    index: u64 = std.u64.MAX,
+    applied: bool = false,
+}
+
+priv struct DoctorIndex {
+    names: std.SecureMap<Vec<u8>, DoctorName>,
+    nested: Vec<Vec<u8>> = [],
+}
+
+priv fn doctor_index(q: Q, mut out: Vec<u8>) -> DoctorIndex
+    needs { std.sys.Random } fails { std.sys.IoError }
+{
+    let ids = DoctorIndex { names: std.SecureMap.with_capacity(q.names.len())? }
+    for i in 0..q.names.len() {
+        let name = q.names[i]
+        if ids.names.contains(name) { doctor_issue(mut out, "duplicate patch in series", name); continue }
+        ids.names.insert(name.clone(), DoctorName { index: i })
+    }
+    let mismatch = false
+    for i in 0..q.applied.len() {
+        let name = q.applied[i]
+        let entry = ids.names.get(name) ?? DoctorName {}
+        if entry.applied { doctor_issue(mut out, "duplicate patch in applied-patches", name) }
+        if !mismatch && (i >= q.names.len() || name != q.names[i]) {
+            doctor_issue(mut out, "applied-patches is not a series prefix at entry ${i + 1}", name)
+            mismatch = true
+        }
+        entry.applied = true
+        ids.names.insert(name.clone(), move entry)
+    }
+    for name in ids.names.keys_view() { if name.contains('/') { ids.nested.push(name.clone()) } }
+    ids.nested.sort()
+    ids
+}
+
+// Storing every directory prefix would take quadratic space for deeply nested names.
+priv fn doctor_below(ids: DoctorIndex, name: [u8]) -> bool {
+    if ids.nested.is_empty() { return false }
+    let prefix = qcat(name, "/", "")
+    (try ids.nested.view_of().binary_search_by { key =>
+        if key.view_of().starts_with(prefix) { .Equal } else { std.bytes.cmp(key, prefix) }
+    }).is_ok()
+}
+
+priv fn doctor_temporary(leaf: [u8]) -> bool {
+    if !leaf.starts_with(".bquilt") { return false }
+    if leaf.starts_with(".bquilt.") {
+        let sep = leaf.find_byte(8, leaf.len(), '.')
+        if leaf[sep..].starts_with(".journal.") {
+            return number(leaf[8..sep]).is_some() && number(leaf[sep + 9..]).is_some()
+        }
+    }
+    for prefix in [".bquilt-stack.", ".bquilt.keep.", ".bquilt.backup.", ".bquilt.diff.", ".bquilt.edit.",
+                   ".bquilt.pop.", ".bquilt.", ".bquilt-import.", ".bquilt-setup."] {
+        if leaf.starts_with(prefix) && leaf.len() > prefix.len() {
+            for c in leaf[prefix.len()..] { if c != '.' && (c < '0' || c > '9') { return false } }
+            return true
+        }
+    }
+    false
+}
+
+priv fn doctor_scan(root: std.os.DirFd, q: Q, ids: DoctorIndex, has_pc: bool, mut out: Vec<u8>)
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let dirs: Vec<Vec<u8>> = [b"."]
+    if has_pc { dirs.push(q.pc.clone()) }
+    if q.patches != b"." && stack_mode(root, q.patches)? != 0 { dirs.push(q.patches.clone()) }
+    let buf = std.bytes.Bytes.zeroed(16384)
+    while !dirs.is_empty() {
+        let path = dirs.pop() ?? { break }
+        let dir = if path == b"." { root.open_dir_at_bytes(".")? }
+            else { parent_dir(root, join_path(path, "x"), false)? }
+        defer std.os.DirFd.close_quiet(move dir)
+        let metadata = stack_contains(q.pc, path)
+        let sources = !metadata && (q.patches == b"." || stack_contains(q.patches, path))
+        let cursor = std.os.DirCursor.new()
+        while cursor.next(dir, mut buf, 16384)? is .Some(item) {
+            let leaf = buf.view_range(item.name_off, item.name_off + item.name_len)
+            if !metadata && !doctor_temporary(leaf) && (!sources || ids.nested.is_empty() || item.dtype == 8) { continue }
+            let full = if path == b"." { bytes(leaf) } else { join_path(path, leaf) }
+            if full == q.series { continue }
+            if !metadata {
+                if sources {
+                    let name = if q.patches == b"." { full.view_of() } else { full[q.patches.len() + 1..] }
+                    if ids.names.index_of_slice_opt(name).is_some() { continue }
+                    if !stack_overlap(q.pc, full) && doctor_below(ids, name) && qdir(dir, leaf) {
+                        dirs.push(move full)
+                        continue
+                    }
+                }
+                if doctor_temporary(leaf) { doctor_issue(mut out, "possible interrupted operation", full) }
+                continue
+            }
+            let name = full[q.pc.len() + 1..]
+            if path == q.pc && stack_reserved(leaf) && !leaf.ends_with("~refresh") && !std.bytes.eq(leaf, ".snap") { continue }
+            if ids.names.get_view(bytes(name)) is .Some(entry) && entry.applied { continue }
+            let kind = std.sys.stat_mode(dir.fstatat_bytes(leaf, std.os.AT_SYMLINK_NOFOLLOW)?) & 0o170000
+            if kind == 0o040000 && (doctor_below(ids, name) || stack_contains(full, q.series)) { dirs.push(move full) }
+            else if leaf.ends_with("~refresh") { doctor_issue(mut out, "pending refresh; inspect changes", full) }
+            else if doctor_temporary(leaf) { doctor_issue(mut out, "possible interrupted operation", full) }
+            else if kind == 0o040000 {
+                if std.bytes.eq(name, ".snap") { continue }
+                doctor_issue(mut out, "orphan backup directory", full)
+            } else { doctor_issue(mut out, "unexpected stack metadata", full) }
+        }
+    }
+}
+
+priv fn doctor_target(q: Q, ids: DoctorIndex, path: [u8]) fails { Problem } {
+    qtarget(q, path)?
+    if q.patches == b"." && ids.names.index_of_slice_opt(path).is_some() {
+        fail Problem { message: "target conflicts with patch source", path: bytes(path) }
+    }
+}
+
+priv fn doctor_patch(root: std.os.DirFd, q: Q, ids: DoctorIndex, name: [u8], entry: DoctorName,
+                     rapid: bool, mut out: Vec<u8>)
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Random }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let db = join_path(q.pc, name)
+    if !stack_valid(q, name) || stack_contains(qcat(db, "~refresh", ""), q.series) {
+        fail Problem { message: "patch name conflicts with metadata", path: bytes(name) }
+    }
+    if doctor_below(ids, name) || doctor_below(ids, qcat(name, "~refresh", "")) {
+        fail Problem { message: "overlapping patch names", path: bytes(name) }
+    }
+    let kind = if entry.applied { stack_mode(root, db)? & 0o170000 } else { 0 }
+    if entry.applied && kind != 0o040000 && (!rapid || kind != 0) {
+        doctor_issue(mut out, if kind == 0 { "missing backup directory" } else { "invalid backup directory" }, db)
+    }
+    if entry.index == std.u64.MAX { return }
+    let pos = q.positions[entry.index]
+    let patch = qline_entry(q.raw[pos..line_end(q.raw, pos)])?
+    let opt = QPush {}
+    if !rapid { qseries_options(q, entry.index, mut opt, mut patch)? }
+    let path = qpatch(q, name)
+    let src = if rapid { QioTarget { path: path.clone(), mode: stack_mode(root, path)? } }
+        else { qio_resolve(root, path, .Read)? }
+    if src.mode != 0 && ((src.mode & 0o170000) != 0o100000 || src.path == q.series || stack_contains(q.pc, src.path)) {
+        fail Problem { message: "invalid patch source", path: move path }
+    }
+    let backed = kind == 0o040000
+    let stamp = if backed { stack_mode(root, join_path(db, ".timestamp"))? & 0o170000 } else { 0 }
+    if stamp != 0 && stamp != 0o100000 { doctor_issue(mut out, "invalid timestamp", join_path(db, ".timestamp")) }
+    let files = if backed { qfiles(root, q, name)? } else { [] }
+    if src.mode == 0 {
+        // `new` and pushes of empty patches can have no patch file or timestamp.
+        if rapid || !backed || stamp != 0 || !files.is_empty() { doctor_issue(mut out, "missing patch source", path) }
+        return
+    }
+    if !backed { return }
+    let backups: std.SecureMap<Vec<u8>, u32> = std.SecureMap.with_capacity(files.len())?
+    for file in move files {
+        doctor_target(q, ids, file)?
+        qcheck_directory(opt.directory, file)?
+        let backup = join_path(db, file)
+        let mode = inspect_mode(root, backup)?
+        if mode != 0o100000 && mode != 0o120000 { doctor_issue(mut out, "invalid backup file", backup) }
+        backups.insert(move file, mode)
+    }
+    if stack_mode(root, qcat(db, "~refresh", ""))? != 0 { return }
+    let data = check_read(root, src.path, if rapid { [] } else { path })?
+    let parsed = try {
+        if rapid { parse_patch(data, patch.strip, .Scan)? } else { qparse(data, patch.strip)? }
+    } catch {
+        BadPatch { at, reason } => fail Problem { message: "invalid patch ($reason at byte $at)", path: move path },
+    }
+    qscope_patch(mut parsed, opt.directory)
+    for file in parsed.files {
+        doctor_target(q, ids, file.old)?
+        doctor_target(q, ids, file.new)?
+        let old = backups.contains(file.old)
+        let new = backups.contains(file.new)
+        if file.rename {
+            // Rapid can encounter an already renamed destination.
+            if !old && (!rapid || patch.reverse || !new) { doctor_issue(mut out, "missing backup", join_path(db, file.old)) }
+            if !new && (!rapid || !patch.reverse || !old) { doctor_issue(mut out, "missing backup", join_path(db, file.new)) }
+        } else if !old && !new {
+            let target = if file.old.is_empty() { file.new.view_of() } else { file.old.view_of() }
+            doctor_issue(mut out, "missing backup", join_path(db, target))
+        }
+        let source = if !old || (file.rename && patch.reverse) { file.new.view_of() } else { file.old.view_of() }
+        let expected = if patch.reverse && file.new_mode != 0 { file.new_mode } else { file.old_mode }
+        if (backups.get(bytes(source)) ?? 0) == 0o120000 && (expected & 0o170000) != 0o120000 {
+            doctor_issue(mut out, "unexpected symlink backup", join_path(db, source))
+        }
+        // Only the first change to a file sees the saved inode.
+        if old { backups.insert(file.old.clone(), 0) }
+        if new { backups.insert(file.new.clone(), 0) }
+    }
+    for file in backups.keys_view() {
+        if doctor_temporary(file[leaf_start(file)..]) && (backups.get(file) ?? 0) != 0 {
+            doctor_issue(mut out, "possible interrupted operation", join_path(db, file))
+        }
+    }
+}
+
+priv fn doctor_check(root: std.os.DirFd, mut q: Q, has_pc: bool, mut out: Vec<u8>)
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Random }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let rapid = doctor_load(root, mut q, has_pc)?
+    let ids = doctor_index(q, mut out)?
+    let total = q.names.len()
+    // qtarget's flat lookup for QUILT_PATCHES=. is handled by the index here.
+    q.names.clear()
+    doctor_scan(root, q, ids, has_pc, mut out)?
+    for name in ids.names.keys_view() {
+        let entry = ids.names.get(name) ?? { continue }
+        doctor_patch(root, q, ids, name, entry, rapid, mut out) catch {
+            Problem { message, path } => doctor_issue(mut out, message, if path.is_empty() { name } else { path }),
+            std.os.Errno { code } => doctor_issue(mut out, "cannot inspect patch or backups (errno $code)", name),
+            std.sys.IoError { .. } => doctor_issue(mut out, "cannot read patch", name),
+        }
+    }
+    if out.is_empty() {
+        let layout = if rapid { "rapid, backups optional" } else if has_pc { "quilt 2" } else { "no database" }
+        qout("doctor: OK ($layout, ${q.applied.len()} of $total applied)\n")?
+    }
+}
+
+priv fn q_doctor(root: std.os.DirFd, q: Q, args: [Vec<u8>]) -> u8
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Random }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    if args.len() != 0 { qerr("Usage: bquilt doctor\n")?; return 1 }
+    let mode = stack_mode(root, q.pc) catch {
+        std.os.Errno { code } => fail Problem { message: "cannot inspect metadata directory (errno $code)", path: q.pc.clone() },
+    }
+    if mode != 0 && (mode & 0o170000) != 0o040000 {
+        qerr(qcat("doctor: invalid metadata directory: ", q.pc, "\n"))?
+        return 1
+    }
+    let stack = q.clone()
+    let out: Vec<u8> = []
+    let journal = join_path(q.pc, ".bquilt-journal")
+    let kind = stack_mode(root, journal)? & 0o170000
+    if kind == 0o100000 {
+        doctor_issue(mut out, "pending transaction; run `bquilt recover`", journal)
+    } else if kind != 0 { doctor_issue(mut out, "invalid transaction journal", journal) }
+    doctor_check(root, mut stack, mode != 0, mut out) catch {
+        Problem { message, path } => doctor_issue(mut out, message, path),
+        std.os.Errno { code } => doctor_issue(mut out, "cannot inspect stack (errno $code)", q.pc),
+        _ => ?,
+    }
+    if out.is_empty() { return 0 }
+    qerr(out)?
+    1
+}

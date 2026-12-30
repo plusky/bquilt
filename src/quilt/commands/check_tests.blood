@@ -1,0 +1,221 @@
+namespace bquilt
+
+priv fn check_capture(root: std.os.DirFd, q: Q, args: [Vec<u8>]) -> QResult
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Random }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    provide { std.sys.Stdio.Capture } {
+        let code = q_check(root, q, args)?
+        assert std.sys.Stdio.CaptureControl.stderr_bytes().is_empty()
+        QResult { code, out: bytes(std.sys.Stdio.CaptureControl.stdout_bytes()) }
+    }
+}
+
+test "check follows the remaining series in memory and JSON names round trip as bytes" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "series", b"done\none\xff -p0 -d sub -R\ntwo -p2 -dsub\n")?
+        qput(root, ".pc/.version", "2\n")?
+        qput(root, ".pc/applied-patches", "done\n")?
+        qput(root, b".pc/done/sub/f\xfe", "before\n")?
+        qput(root, b"sub/f\xfe", "start\n")?
+        qput(root, b"one\xff", b"--- f\xfe\n+++ f\xfe\n@@ -1 +1 @@\n-next\n+start\n")?
+        qput(root, "two", b"--- a/x/f\xfe\n+++ b/x/f\xfe\n@@ -1 +1 @@\n-next\n+end\n")?
+        let q = Q { patches: b"." }
+        qload(root, mut q, "check")?
+        let result = check_capture(root, q, [b"--json", b"--strict"])?
+        assert result.code == 0
+        assert std.bytes.rfind(result.out, "one\\u00ff").is_some()
+        assert std.bytes.rfind(result.out, "sub/f\\u00fe").is_some()
+        let doc = std.json.Cursor.new(result.out)
+        assert doc.field("summary")?.field("passed")?.as_u64()? == 2
+        assert doc.field("summary")?.field("dependencies")?.as_u64()? == 2
+        let patches = doc.field("patches")?
+        assert patches.index(0)?.field("index")?.as_u64()? == 2
+        assert patches.index(1)?.field("dependencies")?.index(0)?.field("index")?.as_u64()? == 2
+        assert result.out == check_capture(root, q, [b"--report", b"--strict", b"--json"])?.out
+        assert load(root, b"sub/f\xfe", false)?.data == b"start\n"
+        assert load(root, ".pc/applied-patches", false)?.data == b"done\n"
+        assert !qexists(root, ".pc/two")
+    }
+}
+
+test "check distinguishes warnings, no-ops and ambiguous offsets, and honors explicit fuzz" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "patches/series", "one -l\ntwo -F1\nempty\nsame\n")?
+        qput(root, "f", "prefix\nold\tline\nold   line\n")?
+        qput(root, "g", "changed\nold\nchanged\n")?
+        qput(root, "patches/one", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old line\n+new\n")?
+        qput(root, "patches/two", "--- a/g\n+++ b/g\n@@ -1,3 +1,3 @@\n first\n-old\n+new\n last\n")?
+        qput(root, "patches/empty", "")?
+        qput(root, "patches/same", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-prefix\n+prefix\n")?
+        let q = Q {}
+        qload(root, mut q, "check")?
+        assert check_capture(root, q, [])?.code == 0
+        let result = check_capture(root, q, [b"--strict", b"--json"])?
+        assert result.code == 1
+        let doc = std.json.Cursor.new(result.out)
+        let summary = doc.field("summary")?
+        assert summary.field("warnings")?.as_u64()? == 4 && summary.field("failed")?.as_u64()? == 0
+        assert summary.field("offsets")?.as_u64()? == 1 && summary.field("fuzz")?.as_u64()? == 1
+        assert summary.field("ambiguous")?.as_u64()? == 1 && summary.field("no_op")?.as_u64()? == 2
+        let h = doc.field("patches")?.index(0)?.field("files")?.index(0)?.field("hunks")?.index(0)?
+        assert h.field("line")?.as_u64()? == 2 && h.field("alternative_line")?.as_u64()? == 3
+        assert check_capture(root, q, [b"--fuzz=0"])?.code == 1
+        assert (try check_args([b"--fuzz=-1"])).is_err()
+        assert (try check_args([b"--force"])).is_err()
+        assert !qexists(root, ".pc") && !qexists(root, "g.rej")
+    }
+}
+
+test "check blocks all paths of a failed patch and still finds independent failures" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "patches/series", "fail\nblocked\nagain\nindependent\nalready\nok\nchild\n")?
+        qput(root, "f", "x\n")?
+        qput(root, "g", "new\n")?
+        qput(root, "patches/fail", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-x\n+y\n--- a/missing\n+++ b/missing\n@@ -1 +1 @@\n-x\n+y\n")?
+        qput(root, "patches/blocked", "diff --git a/f b/moved\nrename from f\nrename to moved\n")?
+        qput(root, "patches/again", "--- a/moved\n+++ b/moved\n@@ -1 +1 @@\n-y\n+z\n")?
+        qput(root, "patches/independent", "--- a/g\n+++ b/g\n@@ -1 +1 @@\n-wrong\n+else\n")?
+        qput(root, "patches/already", "--- a/h\n+++ b/h\n@@ -1 +1 @@\n-old\n+new\n")?
+        qput(root, "h", "new\n")?
+        qput(root, "patches/ok", "--- /dev/null\n+++ b/extra\n@@ -0,0 +1 @@\n+added\n")?
+        qput(root, "patches/child", "--- /dev/null\n+++ b/moved/x\n@@ -0,0 +1 @@\n+added\n")?
+        let q = Q {}
+        qload(root, mut q, "check")?
+        let result = check_capture(root, q, [b"--json"])?
+        assert result.code == 1
+        let doc = std.json.Cursor.new(result.out)
+        let summary = doc.field("summary")?
+        assert summary.field("failed")?.as_u64()? == 3 && summary.field("blocked")?.as_u64()? == 3
+        assert summary.field("possibly_already_applied")?.as_u64()? == 1
+        assert summary.field("passed")?.as_u64()? == 1
+        assert doc.field("patches")?.index(2)?.field("status")?.as_str()? == "blocked"
+        let failed = doc.field("patches")?.index(3)?.field("files")?.index(0)?.field("hunks")?.index(0)?
+        assert !failed.field("matched")?.as_bool()? && failed.field("expected_line")?.as_u64()? == 1
+        assert doc.field("patches")?.index(6)?.field("dependencies")?.index(0)?.field("index")?.as_u64()? == 3
+        let report = check_capture(root, q, [b"--report"])?
+        assert std.bytes.rfind(report.out, "heuristic").is_some()
+        assert std.bytes.rfind(report.out, "blocked").is_some()
+        assert std.bytes.rfind(report.out, "Hunk #1").is_some()
+        assert load(root, "f", false)?.data == b"x\n"
+        assert !qexists(root, "extra") && !qexists(root, "moved") && !qexists(root, ".pc")
+    }
+}
+
+test "check replays binary edits, renames and deletions without materializing them" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "patches/series", "binary\nmove\nback -R\nreverse -R\ndelete -E\ncreate.gz\n")?
+        let binary = b"diff --git a/f b/f\nindex 590f360815c33f8ccae144342fdcd425d3fbc71b..fb09962bc6b5fede6ccec60f7848b1ff49d50249 100644\nGIT binary patch\nliteral 4\nLc$`aO_|F9Z1C#-5\n\nliteral 4\nLc$`aQ_{RkR1C9Y|\n\n"
+        let rename = b"diff --git a/f b/dir/g\nrename from f\nrename to dir/g\n"
+        qput(root, "patches/binary", binary)?
+        qput(root, "patches/move", rename)?
+        qput(root, "patches/back", rename)?
+        qput(root, "patches/reverse", binary)?
+        qput(root, "patches/delete", b"--- a/f\n+++ b/f\n@@ -1 +0,0 @@\n-a\x00\xfe\n")?
+        qput(root, "patches/create.gz", std.compress.gzip.compress(b"--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@\n+text\n"))?
+        qput(root, "f", b"a\x00\xfe\n")?
+        let q = Q {}
+        qload(root, mut q, "check")?
+        let result = check_capture(root, q, [b"--strict", b"--json"])?
+        assert result.code == 0
+        let doc = std.json.Cursor.new(result.out)
+        assert doc.field("summary")?.field("passed")?.as_u64()? == 6
+        assert doc.field("patches")?.index(0)?.field("files")?.index(0)?.field("binary")?.as_bool()?
+        assert doc.field("patches")?.index(2)?.field("files")?.index(0)?.field("rename_to")?.as_str()? == "f"
+        assert !qexists(root, "dir") && !qexists(root, ".pc")
+        assert load(root, "f", false)?.data == b"a\x00\xfe\n"
+    }
+}
+
+test "check rejects missing and invalid inputs and protects flat sources including resolved links" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "series", b"missing\nbad\nunsafe -d ../out\nabsent -d sub\nmeta\nsource\nalias\nlater\nquote\"\\\xff\n")?
+        qput(root, "bad", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n")?
+        qput(root, "meta", "--- /dev/null\n+++ b/.pc/log\n@@ -0,0 +1 @@\n+bad\n")?
+        qput(root, "source", "--- /dev/null\n+++ b/later\n@@ -0,0 +1 @@\n+bad\n")?
+        qput(root, "alias", "--- /dev/null\n+++ b/actual\n@@ -0,0 +1 @@\n+bad\n")?
+        qput(root, "actual", "")?
+        let _ = Posix.symlink(b"actual\x00", root.raw_fd(), b"later\x00")?
+        qput(root, b"quote\"\\\xff", "--- /dev/null\n+++ b/series\n@@ -0,0 +1 @@\n+bad\n")?
+        let q = Q { patches: b"." }
+        qload(root, mut q, "check")?
+        let result = check_capture(root, q, [b"--json"])?
+        assert result.code == 1
+        let doc = std.json.Cursor.new(result.out)
+        assert doc.field("summary")?.field("failed")?.as_u64()? == 8
+        let patches = doc.field("patches")?
+        assert patches.index(0)?.field("error")?.as_str()? == "Missing patch"
+        assert patches.index(2)?.field("error")?.as_str()? == "Unsafe patch directory"
+        assert patches.index(3)?.field("error")?.as_str()? == "Cannot open patch directory"
+        for i in [4u64, 5u64, 6u64, 8u64] {
+            assert patches.index(i)?.field("files")?.index(0)?.field("error")?.as_str()? == "Unsafe target path"
+        }
+        assert std.bytes.rfind(result.out, "quote\\\"\\\\\\u00ff").is_some()
+        assert load(root, "actual", false)?.data.is_empty() && !qexists(root, ".pc")
+    }
+}
+
+test "check respects implicit directories, deleted parents and colliding backup paths" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "patches/series", "remove\nchild\nparent\nfile\nbelow\ncollision\n")?
+        qput(root, "x", "old\n")?
+        qput(root, "patches/remove", "--- a/x\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n")?
+        qput(root, "patches/child", "--- /dev/null\n+++ b/x/y\n@@ -0,0 +1 @@\n+child\n")?
+        qput(root, "patches/parent", "--- /dev/null\n+++ b/x\n@@ -0,0 +1 @@\n+file\n")?
+        qput(root, "patches/file", "--- /dev/null\n+++ b/z\n@@ -0,0 +1 @@\n+file\n")?
+        qput(root, "patches/below", "--- /dev/null\n+++ b/z/y\n@@ -0,0 +1 @@\n+child\n")?
+        qput(root, "patches/collision", "--- /dev/null\n+++ b/w/y\n@@ -0,0 +1 @@\n+child\n--- /dev/null\n+++ b/w\n@@ -0,0 +1 @@\n+file\n")?
+        let q = Q {}
+        qload(root, mut q, "check")?
+        let result = check_capture(root, q, [b"--json"])?
+        let patches = std.json.Cursor.new(result.out).field("patches")?
+        for i in [0u64, 1u64, 3u64] { assert patches.index(i)?.field("status")?.as_str()? == "passed" }
+        for i in [2u64, 4u64, 5u64] { assert patches.index(i)?.field("status")?.as_str()? == "failed" }
+        assert load(root, "x", false)?.data == b"old\n" && !qexists(root, "w")
+    }
+}
+
+test "check warns when a context-free insertion already matches in reverse at the same line" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "patches/series", "repeat\nelsewhere\n")?
+        qput(root, "f", "same\nlast\n")?
+        qput(root, "patches/repeat", "--- a/f\n+++ b/f\n@@ -0,0 +1 @@\n+same\n")?
+        qput(root, "patches/elsewhere", "--- a/f\n+++ b/f\n@@ -0,0 +1 @@\n+last\n")?
+        let q = Q {}
+        qload(root, mut q, "check")?
+        let result = check_capture(root, q, [b"--json"])?
+        let summary = std.json.Cursor.new(result.out).field("summary")?
+        assert result.code == 0 && summary.field("possibly_already_applied")?.as_u64()? == 1
+        assert summary.field("passed")?.as_u64()? == 1 && summary.field("warnings")?.as_u64()? == 1
+        assert check_capture(root, q, [b"--strict"])?.code == 1
+        assert load(root, "f", false)?.data == b"same\nlast\n"
+    }
+}

@@ -52,7 +52,9 @@ priv fn series(data: [u8]) -> Vec<Entry> fails { Problem } {
         let p: u64 = 0
         let name = next_word(line, mut p)
         if name.len() == 0 || name[0] == '#' { continue }
-        if !safe_path(name) { fail Problem { message: "Invalid patch name", path: bytes(name) } }
+        if !safe_path(name) || stack_contains(".bquilt-journal", name) {
+            fail Problem { message: "Invalid patch name", path: bytes(name) }
+        }
         let entry = Entry { name: bytes(name) }
         while p < line.len() {
             let opt = next_word(line, mut p)

@@ -1,0 +1,219 @@
+namespace bquilt
+
+priv fn qtx_test_push(root: std.os.DirFd, q: Q, i: u64, src: [u8])
+    needs { std.os.Libc, Posix } fails { Problem, BadPatch, std.os.Errno }
+{
+    let state = qpush_stage(root, q, qparse(src, 1)?, src, false, QPush {})?
+    qtx_record(root, q, i, state)?
+    qpush_commit(root, q, i, state, "", true)?
+}
+
+priv fn qtx_test_refused(root: std.os.DirFd, q: Q) -> bool needs { std.os.Libc, Posix } {
+    let result: Option<()> = try qtx_rollback(root, q)
+    result.is_none()
+}
+
+test "transaction recovery restores the entire push after reloading the advanced stack" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { pc: b"metadata/pc" }
+        qput(root, q.series, "old\ngroup/one\ngroup/two\n")?
+        qdb(root, q)?
+        qput(root, "metadata/pc/applied-patches", "# preserve\nold")?
+        qput(root, "metadata/pc/old/a", "earlier\n")?
+        qload(root, mut q, "push")?
+        qmkdir(root, "existing")?
+        qput(root, "empty", "")?
+        save(root, "a", Image { exists: true, mode: 0o100751, data: b"start\n" }, true, 4096, 0)?
+        root.link_at_bytes("a", root, "other", 0)?
+        save(root, "link", Image { exists: true, mode: 0o120000, data: b"../\xff" }, true, 4096, 0)?
+        qtx_begin(root, q)?
+        qtx_test_push(root, q, 1, b"--- a/a\n+++ b/a\n@@ -1 +1 @@\n-start\n+middle\n--- /dev/null\n+++ b/existing/sub/\xff\n@@ -0,0 +1 @@\n+new\n--- a/empty\n+++ b/empty\n@@ -0,0 +1 @@\n+filled\n")?
+        qtx_test_push(root, q, 2, "diff --git a/a b/a\nold mode 100751\nnew mode 100644\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-middle\n+last\ndiff --git a/link b/moved\nrename from link\nrename to moved\nindex 0000000..1111111 120000\n")?
+        assert load(root, "a", false)?.data == b"last\n" && !qexists(root, "link")
+        let fresh = Q { pc: b"metadata/pc" }
+        qload(root, mut fresh, "pop")?
+        assert fresh.applied.len() == 3
+        qtx_rollback(root, fresh)?
+        let a = load(root, "a", false)?
+        assert a.data == b"start\n" && a.mode == 0o100751 && load(root, "other", false)?.data == a.data
+        let link = load(root, "link", false)?
+        assert link.data == b"../\xff" && link.mode == 0o120777 && !qexists(root, "moved")
+        assert qdir(root, "existing") && !qexists(root, "existing/sub")
+        assert qexists(root, "empty") && load(root, "empty", false)?.data.is_empty()
+        assert load(root, "metadata/pc/applied-patches", false)?.data == b"# preserve\nold"
+        assert load(root, "metadata/pc/old/a", false)?.data == b"earlier\n"
+        assert !qexists(root, "metadata/pc/group") && !qexists(root, "metadata/pc/.bquilt-journal")
+    }
+}
+
+test "transaction stops after recording, during backup, or between target writes" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { names: [b"one", b"two"] }
+        qdb(root, q)?
+        qput(root, "a", "initial\n")?
+        let pid = std.os.current_pid()
+        let tmpname = bytes(".bquilt.$pid.0.0")
+        for stop in 0..3u64 {
+            qtx_begin(root, q)?
+            qtx_test_push(root, q, 0, "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-initial\n+first\n")?
+            let src = b"--- a/a\n+++ b/a\n@@ -1 +1 @@\n-first\n+second\n--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\n+new\n"
+            let state = qpush_stage(root, q, qparse(src, 1)?, src, false, QPush {})?
+            qtx_record(root, q, 1, state)?
+            if stop == 1 { qput(root, join_path(".pc/two", tmpname), "partial")? }
+            if stop == 2 {
+                qput(root, ".pc/two/a", "first\n")?
+                qput(root, ".pc/two/new", "")?
+                qput(root, "new", "new\n")?
+                assert qtx_test_refused(root, q)
+                assert load(root, "a", false)?.data == b"first\n" && qexists(root, "new")
+                qunlink(root, "new")?
+                qput(root, "a", "second\n")?
+            }
+            qtx_rollback(root, q)?
+            assert load(root, "a", false)?.data == b"initial\n" && !qexists(root, "new")
+            assert !qexists(root, ".pc/applied-patches") && !qexists(root, ".pc/.bquilt-journal")
+            assert !qexists(root, ".pc/one") && !qexists(root, ".pc/two")
+            if stop == 1 { assert load(root, join_path(".pc", tmpname), false)?.data == b"partial" }
+        }
+    }
+}
+
+test "transaction checks every target, backup, applied list and unexpected directory before reverting" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { names: [b"one"] }
+        qdb(root, q)?
+        qput(root, "a", "old\n")?
+        qput(root, "sub/b", "old\n")?
+        qtx_begin(root, q)?
+        qtx_test_push(root, q, 0, "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n--- a/sub/b\n+++ b/sub/b\n@@ -1 +1 @@\n-old\n+new\n")?
+        for path in ["sub/b", ".pc/one/sub/b", ".pc/one/.timestamp", ".pc/applied-patches"] {
+            let original = read_image(root, path, false)?
+            qput(root, path, "edited\n")?
+            assert qtx_test_refused(root, q)
+            assert load(root, "a", false)?.data == b"new\n" && load(root, path, false)?.data == b"edited\n"
+            assert !qtx_read(root, q)?.undo
+            save(root, path, original, false, 4096, 0)?
+        }
+        let b = read_image(root, "sub/b", false)?
+        save(root, "sub/b", Image { exists: true, mode: 0o100755, data: b.data.clone() }, false, 4096, 0)?
+        assert qtx_test_refused(root, q)
+        assert load(root, "a", false)?.data == b"new\n" && !qtx_read(root, q)?.undo
+        save(root, "sub/b", b, false, 4096, 0)?
+        qmkdir(root, ".pc/one/extra")?
+        assert qtx_test_refused(root, q)
+        assert qdir(root, ".pc/one/extra") && load(root, "a", false)?.data == b"new\n"
+        root.unlink_at_bytes(".pc/one/extra", std.os.AT_REMOVEDIR)?
+        root.rename_at_bytes("sub", root, "elsewhere")?
+        save(root, "sub", Image { exists: true, mode: 0o120000, data: b"elsewhere" }, true, 4096, 0)?
+        assert qtx_test_refused(root, q)
+        assert load(root, "a", false)?.data == b"new\n" && load(root, "elsewhere/b", false)?.data == b"new\n"
+        qunlink(root, "sub")?
+        root.rename_at_bytes("elsewhere", root, "sub")?
+        qtx_rollback(root, q)?
+        assert load(root, "a", false)?.data == b"old\n" && load(root, "sub/b", false)?.data == b"old\n"
+    }
+}
+
+test "transaction retries interrupted undo and backup cleanup with the original empty applied list" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { names: [b"one"] }
+        qdb(root, q)?
+        qput(root, ".pc/applied-patches", "")?
+        qput(root, "a", "old\n")?
+        for cleanup in [false, true] {
+            qtx_begin(root, q)?
+            qtx_test_push(root, q, 0, "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\n+created\n")?
+            let tx = qtx_read(root, q)?
+            tx.undo = true
+            qtx_publish(root, q, tx, false)?
+            qput(root, "a", "old\n")?
+            if cleanup {
+                qunlink(root, "new")?
+                qput(root, ".pc/applied-patches", "")?
+                qunlink(root, ".pc/one/a")?
+            }
+            qtx_rollback(root, q)?
+            assert !qexists(root, ".pc/one") && !qexists(root, "new")
+            assert load(root, "a", false)?.data == b"old\n"
+            assert read_image(root, ".pc/applied-patches", false)?.data.is_empty()
+        }
+    }
+}
+
+test "transaction refuses pre-existing backup and refresh marker and preserves successful commits" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { names: [b"one", b"next"] }
+        qdb(root, q)?
+        for path in [".pc/next/user", ".pc/next~refresh"] {
+            qput(root, path, "keep")?
+            qtx_begin(root, q)?
+            let again: Option<()> = try qtx_begin(root, q)
+            assert again.is_none()
+            qtx_test_push(root, q, 0, "")?
+            let record: Option<()> = try qtx_record(root, q, 1, State {})
+            assert record.is_none()
+            qtx_rollback(root, q)?
+            assert load(root, path, false)?.data == b"keep" && !qexists(root, ".pc/one")
+            qunlink(root, path)?
+            if qdir(root, ".pc/next") { root.unlink_at_bytes(".pc/next", std.os.AT_REMOVEDIR)? }
+        }
+        qtx_begin(root, q)?
+        qtx_test_push(root, q, 0, "")?
+        qtx_finish(root, q)?
+        assert qdir(root, ".pc/one") && load(root, ".pc/applied-patches", false)?.data == b"one\n"
+        assert !qexists(root, ".pc/.bquilt-journal")
+    }
+}
+
+test "transaction rejects torn, foreign, symlinked and unsafe journals" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { names: [b"one"] }
+        qdb(root, q)?
+        qtx_begin(root, q)?
+        qtx_test_push(root, q, 0, "--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@\n+new\n")?
+        let path = b".pc/.bquilt-journal"
+        let tx = qtx_read(root, q)?
+        for bad in ["../f", "patches/f", ".pc/.version", "/absolute", "", "a//b"] {
+            tx.edits[0].path = bytes(bad)
+            qtx_publish(root, q, tx, false)?
+            assert qtx_test_refused(root, q)
+        }
+        tx.edits[0].path = b"f"
+        qtx_publish(root, q, tx, false)?
+        root.rename_at_bytes(path, root, "foreign")?
+        save(root, path, read_image(root, "foreign", false)?, false, 4096, 0)?
+        assert qtx_test_refused(root, q)
+        save(root, path, Image { exists: true, mode: 0o120000, data: b"../foreign" }, false, 4096, 0)?
+        assert qtx_test_refused(root, q)
+        root.rename_at_bytes("foreign", root, path)?
+        let fd = root.open_at_bytes(path, std.os.O_WRONLY, 0)?
+        defer std.os.close_quiet(move fd)
+        std.os.ftruncate(mut fd, 31)?
+        assert qtx_test_refused(root, q)
+        assert load(root, "f", false)?.data == b"new\n" && qdir(root, ".pc/one")
+    }
+}

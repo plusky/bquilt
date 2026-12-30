@@ -1,6 +1,6 @@
 namespace bquilt
 
-// Blood 0.0.25's symlink and exchange helpers accept only UTF-8.
+// Blood's symlink and exchange helpers accept only UTF-8.
 priv shareable extern service Posix {
     fn readlink(dir: i32, @ptr name: [u8], mut dst: [u8]) -> i64 fails { std.os.Errno } = "readlinkat"
     fn symlink(@ptr target: [u8], dir: i32, @ptr name: [u8]) -> i32 fails { std.os.Errno } = "symlinkat"
@@ -16,6 +16,7 @@ priv shareable extern service Posix {
     fn cpu() -> i32 = "sched_getcpu"
     fn get_affinity(pid: i32, size: u64, @ptr mut mask: [u8]) -> i32 = "sched_getaffinity"
     fn set_affinity(pid: i32, size: u64, @ptr mask: [u8]) -> i32 = "sched_setaffinity"
+    fn reflink(dst: i32, command: u64, ...src: i32) -> i32 fails { std.os.Errno } = "ioctl"
 }
 
 priv struct Image {

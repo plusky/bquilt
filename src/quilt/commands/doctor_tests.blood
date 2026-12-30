@@ -1,0 +1,234 @@
+namespace bquilt
+
+priv fn doctor_expect(root: std.os.DirFd, q: Q, code: u8, findings: [Vec<u8>]) -> bool
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Random }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    provide { std.sys.Stdio.Capture } {
+        let status = q_doctor(root, q, [])?
+        let out = std.sys.Stdio.CaptureControl.stdout_bytes()
+        let err = std.sys.Stdio.CaptureControl.stderr_bytes()
+        if status != code || (code == 0 && !err.is_empty()) || (code != 0 && !out.is_empty()) { return false }
+        let text = if code == 0 { out.view_of() } else { err.view_of() }
+        for finding in findings {
+            if text.find(0, text.len(), finding) == text.len() { return false }
+        }
+        true
+    }
+}
+
+test "doctor checks fresh, new and popped stacks without initializing or refreshing them" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-doctor-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q {}
+        assert q_doctor(root, q, [b"-f"])? == 1
+        assert doctor_expect(root, q, 1, [b"series"])?
+        qput(root, q.series, "# stack\n")?
+        assert doctor_expect(root, q, 0, [b"OK"])?
+        assert !qexists(root, q.pc)
+        assert q_stack(root, q, "new", [b"topic/empty"])? == 0
+        assert doctor_expect(root, q, 0, [b"OK", b"1 of 1"])?
+        assert !qexists(root, "patches/topic/empty") && !qexists(root, ".pc/topic/empty/.timestamp")
+        qput(root, "patches/topic/empty", "")?
+        qload(root, mut q, "pop")?
+        assert q_pop(root, q, "pop", [])? == 0
+        assert doctor_expect(root, Q {}, 0, [b"0 of 1"])?
+        assert !qexists(root, ".pc/applied-patches")
+    }
+}
+
+test "doctor checks scoped byte paths and both rename backups before and after repair" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-doctor-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { pc: b"state", patches: b"edits", series_name: b"order", series: b"state/sub/order" }
+        qdb(root, q)?
+        qput(root, "state/.quilt_series", "sub/order\n")?
+        qput(root, q.series, b"topic/p\xff -p0 -d src\nrename -R\n")?
+        qput(root, b"edits/topic/p\xff", b"--- f\xfd\n+++ f\xfd\n@@ -1 +1 @@\n-a\n+b\n")?
+        qput(root, "edits/rename", "diff --git a/old b/new\nsimilarity index 100%\nrename from old\nrename to new\n")?
+        qput(root, b"src/f\xfd", "a\n")?
+        qput(root, "new", "content\n")?
+        let start = Q { pc: b"state" }
+        let loaded = start.clone()
+        qload(root, mut loaded, "push")?
+        assert q_push(root, loaded, "push", [b"-a"])? == 0
+        qput(root, "state/.snap/other", "")?
+        assert doctor_expect(root, start, 0, [b"2 of 2"])?
+        let file = b"state/topic/p\xff/src/f\xfd"
+        qunlink(root, file)?
+        qunlink(root, "state/rename/old")?
+        assert doctor_expect(root, start, 1, [b"missing backup", bytes(file), b"state/rename/old"])?
+        assert !qexists(root, file) && !qexists(root, "state/rename/old")
+        assert read_image(root, "state/applied-patches", false)?.data == b"topic/p\xff\nrename\n"
+        assert read_image(root, b"src/f\xfd", false)?.data == b"b\n"
+        qput(root, file, "a\n")?
+        qput(root, "state/rename/old", "")?
+        assert doctor_expect(root, start, 0, [b"OK"])?
+    }
+}
+
+test "doctor distinguishes rapid backup policy from broken quilt metadata" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-doctor-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q {}
+        qput(root, "series", "a\nb\n")?
+        qput(root, "patches/a", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n")?
+        qput(root, "patches/b", "")?
+        qput(root, ".pc/applied-patches", "a")?
+        assert doctor_expect(root, q, 0, [b"rapid", b"1 of 2"])?
+        assert !qexists(root, ".pc/.version") && !qexists(root, ".pc/a")
+        qput(root, ".pc/.version", "3\n")?
+        assert doctor_expect(root, q, 1, [b".pc/.version"])?
+        qput(root, ".pc/.version", "2\n")?
+        assert doctor_expect(root, q, 1, [b"missing backup directory", b".pc/a"])?
+        qunlink(root, ".pc/.version")?
+        root.rename_at_bytes("series", root, "patches/series")?
+        assert doctor_expect(root, q, 1, [b"missing", b".pc/.version"])?
+    }
+}
+
+test "doctor reports conflicting names and applied log errors without trusting the order" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-doctor-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q {}
+        qdb(root, q)?
+        qput(root, q.series, "topic/p\nother\ntopic\nother\n")?
+        qput(root, ".pc/applied-patches", "other\nother\n")?
+        assert doctor_expect(root, q, 1, [b"duplicate", b"overlap", b"prefix", b"applied-patches"])?
+        qput(root, q.series, "series\n")?
+        qunlink(root, ".pc/applied-patches")?
+        assert doctor_expect(root, q, 1, [b"conflict", b"series"])?
+        qput(root, q.series, "p -pbad\n")?
+        assert doctor_expect(root, q, 1, [b"strip count"])?
+        qput(root, q.series, "p\n")?
+        qput(root, ".pc/applied-patches", "p extra\n")?
+        assert doctor_expect(root, q, 1, [b"applied-patches"])?
+        qunlink(root, ".pc/applied-patches")?
+        assert doctor_expect(root, q, 1, [b"missing patch source", b"patches/p"])?
+    }
+}
+
+test "doctor finds nested orphans, refresh markers, interrupted writes and a pending journal" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-doctor-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q {}
+        let _ = pop_test_stack(root, [b"topic/current"])?
+        qput(root, "patches/topic/current", "")?
+        qput(root, ".pc/topic/current~refresh", "dirty")?
+        qput(root, ".pc/topic/other/file", "old")?
+        qput(root, ".pc/.bquilt-stack.123.0", "previous")?
+        qput(root, ".pc/.bquilt.124.journal.0", "unpublished")?
+        assert doctor_temporary(".bquilt.124.journal.0")
+        assert !doctor_temporary(".bquilt.notes.journal.0")
+        qput(root, "patches/topic/.bquilt.keep.123.0.0.0", "source")?
+        assert doctor_expect(root, q, 1, [b"pending refresh", b"topic/current~refresh", b"orphan backup",
+            b".pc/topic/other", b"interrupted", b".pc/.bquilt-stack.123.0", b"patches/topic/.bquilt.keep.123.0.0.0"])?
+        qput(root, ".pc/.bquilt-journal", "pending")?
+        assert doctor_expect(root, q, 1, [b".pc/.bquilt-journal", b"bquilt recover"])?
+        assert read_image(root, ".pc/.bquilt-journal", false)?.data == b"pending"
+        assert read_image(root, ".pc/topic/current~refresh", false)?.data == b"dirty"
+        assert read_image(root, ".pc/topic/other/file", false)?.data == b"old"
+        assert read_image(root, ".pc/.bquilt-stack.123.0", false)?.data == b"previous"
+        assert read_image(root, "patches/topic/.bquilt.keep.123.0.0.0", false)?.data == b"source"
+    }
+}
+
+test "doctor rejects symlinks and malformed settings before consulting their destinations" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-doctor-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q {}
+        qdb(root, q)?
+        qput(root, "other/series", "do-not-read\n")?
+        for key in [".quilt_patches", ".quilt_series"] {
+            let path = join_path(q.pc, key)
+            for value in ["other\nbogus\n", "../outside\n", "\n", "foo\x00bar"] {
+                qput(root, path, value)?
+                assert doctor_expect(root, q, 1, [path.clone()])?
+            }
+            qunlink(root, path)?
+            save(root, path, Image { exists: true, mode: 0o120777, data: b"../other/series" }, false, 4096, 0)?
+            assert doctor_expect(root, q, 1, [path.clone()])?
+            assert read_image(root, path, false)?.data == b"../other/series"
+            qunlink(root, path)?
+        }
+        qput(root, q.series, "p\n")?
+        qput(root, "patches/p", "")?
+        qlog(root, q, [b"p"])?
+        save(root, ".pc/p", Image { exists: true, mode: 0o120777, data: b"../other" }, false, 4096, 0)?
+        assert doctor_expect(root, q, 1, [b".pc/p"])?
+        assert read_image(root, "other/series", false)?.data == b"do-not-read\n"
+        qunlink(root, ".pc/p")?
+        qmkdir(root, ".pc/p")?
+        assert doctor_expect(root, q, 0, [b"OK"])?
+    }
+}
+
+test "doctor treats a Git symlink backup as data but rejects a substituted link" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-doctor-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let _ = pop_test_stack(root, [b"p"])?
+        qput(root, "source", "--- a/link\n+++ b/link\n@@ -1 +1 @@\n-old\n+new\n")?
+        save(root, "patches/p", Image { exists: true, mode: 0o120777, data: b"../source" }, false, 4096, 0)?
+        save(root, ".pc/p/link", Image { exists: true, mode: 0o120777, data: b"old" }, false, 4096, 0)?
+        assert doctor_expect(root, Q {}, 1, [b"symlink", b".pc/p/link"])?
+        qput(root, "source", "diff --git a/link b/link\nindex 01..02 120000\n--- a/link\n+++ b/link\n@@ -1 +1 @@\n-old\n\\ No newline at end of file\n+new\n\\ No newline at end of file\n")?
+        assert doctor_expect(root, Q {}, 0, [b"OK"])?
+        assert read_image(root, ".pc/p/link", false)?.data == b"old"
+        assert read_image(root, "patches/p", false)?.data == b"../source"
+        qunlink(root, "patches/p")?
+        assert doctor_expect(root, Q {}, 1, [b"missing patch source", b"patches/p"])?
+    }
+}
+
+test "doctor refuses linked metadata and never proposes recovery through a symlink" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-doctor-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q {}
+        qput(root, q.series, "")?
+        qput(root, "store/.version", "2\n")?
+        let link = Image { exists: true, mode: 0o120777, data: b"store" }
+        save(root, ".pc", link, false, 4096, 0)?
+        assert doctor_expect(root, q, 1, [b".pc"])?
+        qunlink(root, ".pc")?
+        qdb(root, q)?
+        link.data = b"../store/.version"
+        for path in [".pc/.version", ".pc/applied-patches", "patches/series"] {
+            save(root, path, link, false, 4096, 0)?
+            assert doctor_expect(root, q, 1, [bytes(path)])?
+            qunlink(root, path)?
+            qput(root, path, if path == ".pc/.version" { "2\n" } else { "" })?
+        }
+        save(root, ".pc/.bquilt-journal", link, false, 4096, 0)?
+        std.sys.Stdio.CaptureControl.clear_stderr()
+        assert q_doctor(root, q, [])? == 1
+        assert std.bytes.eq(std.sys.Stdio.CaptureControl.stderr_bytes(),
+            "doctor: invalid transaction journal: .pc/.bquilt-journal\n")
+        assert read_image(root, "store/.version", false)?.data == b"2\n"
+        qunlink(root, ".pc/.bquilt-journal")?
+        assert doctor_expect(root, q, 0, [b"OK"])?
+    }
+}

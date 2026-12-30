@@ -239,6 +239,7 @@ priv fn qconfig_flags(cmd: str) -> QConfigFlags {
     match cmd {
         "add" | "annotate" | "remove" | "rename" | "revert" => QConfigFlags { values: "P" },
         "applied" => QConfigFlags { switches: "n" },
+        "check" => QConfigFlags { long_values: ["--fuzz"] },
         "delete" => QConfigFlags { switches: "nr" },
         "diff" => QConfigFlags { switches: "Rucz", values: "pPUC", long_values: ["--diff", "--combine"] },
         "files" => QConfigFlags { switches: "val", long_values: ["--combine"] },
@@ -257,7 +258,7 @@ priv fn qconfig_flags(cmd: str) -> QConfigFlags {
         "new" => QConfigFlags { values: "p" },
         "patches" | "series" => QConfigFlags { switches: "v" },
         "pop" => QConfigFlags { switches: "fRqva" },
-        "push" => QConfigFlags { switches: "fqva", optional: 'm', long_values: ["--fuzz"] },
+        "push" => QConfigFlags { switches: "fqva", optional: 'm', long_values: ["--fuzz", "--threads"] },
         "refresh" => QConfigFlags { switches: "ucf", values: "pUC", optional: 'z' },
         "setup" => QConfigFlags { switches: "v", values: "d", long_values: ["--sourcedir", "--fuzz", "--spec-filter"] },
         "snapshot" => QConfigFlags { switches: "d" },

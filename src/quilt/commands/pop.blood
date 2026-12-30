@@ -192,7 +192,8 @@ priv fn pop_matches(root: std.os.DirFd, path: [u8], expected: Image, actual: Ima
     if !actual.exists { return !expected.exists || (kind == 0o100000 && expected.data.is_empty()) }
     if !expected.exists { return false }
     if kind != (actual.mode & 0o170000) || expected.data != actual.data { return false }
-    if expected.mode == 0 || ((expected.mode ^ actual.mode) & 0o777) == 0 { return true }
+    // Git records symlinks as 120000; Linux reports 120777.
+    if kind == 0o120000 || expected.mode == 0 || ((expected.mode ^ actual.mode) & 0o777) == 0 { return true }
     // A plain refreshed diff cannot record an earlier chmod.
     let recorded = root.fstatat_bytes(stamp, std.os.AT_SYMLINK_NOFOLLOW) ?? { return false }
     let then = std.sys.stat_mtime(recorded)

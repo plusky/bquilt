@@ -2,7 +2,7 @@
 
 Download one Linux build and its matching `.sha256` file from the
 [latest release](https://github.com/plusky/bquilt/releases/latest).
-Each build includes `bquilt`, 34 manual pages and Bash, Zsh and Fish
+Each build includes `bquilt`, its manual pages and Bash, Zsh and Fish
 completions.
 
 | `uname -m` | openSUSE / Fedora | Debian / Ubuntu | Tar archive |

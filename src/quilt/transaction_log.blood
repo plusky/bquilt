@@ -1,0 +1,270 @@
+namespace bquilt
+
+// The quilt backups hold the bytes. The journal distinguishes absence from an
+// empty backup and checks both sides of each replacement for edits.
+priv struct QTxStamp {
+    mode: u32,
+    digest: Vec<u8>,
+}
+
+priv struct QTxEdit {
+    path: Vec<u8>,
+    keep: u64,
+    before: QTxStamp,
+    after: QTxStamp,
+    index: u64,
+}
+
+@derive(Copy)
+priv struct QTxStep {
+    index: u64,
+    keep: u64,
+    first: u64,
+    end: u64,
+}
+
+priv struct QTx {
+    log: Image,
+    start: u64,
+    pid: u32,
+    creation: u32 = 0,
+    undo: bool = false,
+    steps: Vec<QTxStep> = [],
+    edits: Vec<QTxEdit> = [],
+    first: Map<Vec<u8>, u64> = Map.new(),
+    last: Map<Vec<u8>, u64> = Map.new(),
+    parents: Set<Vec<u8>> = Set.new(),
+}
+
+priv fn qtx_bad() -> Problem {
+    Problem { message: "Invalid or mismatched bquilt transaction journal" }
+}
+
+priv fn qtx_changed(path: [u8]) -> Problem {
+    Problem { message: "Transaction cannot be recovered: unexpected contents or mode", path: bytes(path) }
+}
+
+priv fn qtx_stamp(file: Image) -> QTxStamp {
+    if !file.exists { return QTxStamp { mode: 0, digest: bytes(std.crypto.sha256("")) } }
+    QTxStamp { mode: file.mode, digest: bytes(std.crypto.sha256(file.data)) }
+}
+
+priv fn qtx_equal(a: QTxStamp, b: QTxStamp) -> bool {
+    a.mode == b.mode && a.digest == b.digest
+}
+
+priv fn qtx_valid_mode(mode: u32) -> bool {
+    mode == 0 || mode == 0o120777 || (mode >= 0o100400 && mode <= 0o100777)
+}
+
+priv fn qtx_add(q: Q, mut tx: QTx, move edit: QTxEdit) fails { Problem } {
+    let path = edit.path.view_of()
+    qtarget(q, path)?
+    if path.len() == 0 || edit.keep > leaf_start(path) || (edit.keep != 0 && path[edit.keep - 1] != '/')
+        || (edit.before.mode != 0 && edit.keep != leaf_start(path))
+        || !qtx_valid_mode(edit.before.mode) || !qtx_valid_mode(edit.after.mode)
+        || tx.parents.contains(edit.path) {
+        fail qtx_bad()
+    }
+    if tx.last.lookup(edit.path) is .Some(i) {
+        let last = tx.edits[i]
+        if last.index == edit.index || !qtx_equal(last.after, edit.before) { fail qtx_changed(path) }
+    } else {
+        let p = leaf_start(path)
+        while p > 0 {
+            let parent = path[..p - 1]
+            if tx.last.index_of_slice_opt(parent).is_some() { fail qtx_bad() }
+            let _ = tx.parents.insert(bytes(parent))
+            p = leaf_start(parent)
+        }
+        tx.first.insert(edit.path.clone(), tx.edits.len())
+    }
+    tx.last.insert(edit.path.clone(), tx.edits.len())
+    tx.edits.push(move edit)
+}
+
+priv fn qtx_start(q: Q, log: Image) -> u64 fails { Problem } {
+    if !qtx_valid_mode(log.mode) || (log.mode == 0 && !log.data.is_empty()) || log.mode == 0o120777 {
+        fail qtx_bad()
+    }
+    let positions: Vec<u64> = []
+    let names = qnames(log.data, mut positions)?
+    if names.len() > q.names.len() { fail qtx_bad() }
+    for i in 0..names.len() {
+        if names[i] != q.names[i] || !stack_valid(q, names[i]) { fail qtx_bad() }
+    }
+    names.len()
+}
+
+priv fn qtx_name(q: Q, index: u64, name: [u8], keep: u64) fails { Problem } {
+    if index >= q.names.len() || !std.bytes.eq(q.names[index], name) || !stack_valid(q, name)
+        || keep > leaf_start(name)
+        || (keep != 0 && name[keep - 1] != '/') { fail qtx_bad() }
+}
+
+priv fn qtx_put(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_u64_le(data.len())
+    out.push_bytes(data)
+}
+
+priv fn qtx_get(mut r: std.bytes.Reader) -> Vec<u8> fails { Problem } {
+    let n = r.u64_le() ?? { fail qtx_bad() }
+    if n > r.remaining() { fail qtx_bad() }
+    bytes(r.take(n) ?? { fail qtx_bad() })
+}
+
+priv fn qtx_get_stamp(mut r: std.bytes.Reader) -> QTxStamp fails { Problem } {
+    let mode = r.u32_le() ?? { fail qtx_bad() }
+    let digest = bytes(r.take(32) ?? { fail qtx_bad() })
+    if mode == 0 && !std.bytes.eq(digest, std.crypto.sha256("")) { fail qtx_bad() }
+    QTxStamp { mode, digest }
+}
+
+priv fn qtx_header(root: std.os.DirFd, q: Q, st: std.sys.CStat) -> std.bytes.Bytes
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let out = std.bytes.Bytes.new()
+    out.push_str("bquilt-tx\x01")
+    let tree = root.fstatat_bytes(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    out.push_u64_le(std.sys.stat_dev(tree))
+    out.push_u64_le(std.sys.stat_ino(tree))
+    out.push_u64_le(std.sys.stat_dev(st))
+    out.push_u64_le(std.sys.stat_ino(st))
+    qtx_put(mut out, q.pc)
+    qtx_put(mut out, q.patches)
+    qtx_put(mut out, q.series)
+    out.push_bytes(std.crypto.sha256(q.raw))
+    out
+}
+
+priv fn qtx_read(root: std.os.DirFd, q: Q) -> QTx
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
+    let dir = parent_dir(root, join_path(q.pc, ".bquilt-journal"), false)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let info = dir.fstatat_bytes(".bquilt-journal", std.os.AT_SYMLINK_NOFOLLOW)?
+    if std.sys.stat_mode(info) != 0o100600 { fail qtx_bad() }
+    let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd = dir.open_at_bytes(".bquilt-journal", flags, 0)?
+    defer std.os.close_quiet(move fd)
+    let st = fd.fstat()?
+    if std.sys.stat_mode(st) != 0o100600 || std.sys.stat_nlink(st) != 1
+        || std.sys.stat_uid(st) != std.sys.stat_uid(std.os.stat_bytes("/proc/self")?) { fail qtx_bad() }
+    let header = qtx_header(root, q, st)?
+    let prefix = std.bytes.Bytes.zeroed(header.len())
+    if fd.pread(mut prefix.slice_mut(0, header.len()), 0)? != header.len() || !std.bytes.eq(prefix, header) {
+        fail qtx_bad()
+    }
+    let data = read_data(fd, false)?
+    if data.len() < header.len() + 32 || !std.bytes.starts_with(data, header) { fail qtx_bad() }
+    let end = data.len() - 32
+    if !std.bytes.eq(data[end..], std.crypto.sha256(data[..end])) { fail qtx_bad() }
+    let r = std.bytes.Reader.new(data[header.len()..end])
+    let pid = r.u32_le() ?? { fail qtx_bad() }
+    let creation = r.u32_le() ?? { fail qtx_bad() }
+    let phase = r.u32_le() ?? { fail qtx_bad() }
+    if pid == 0 || (creation & 0o100666) != creation || creation < 0o100400 || phase > 1 { fail qtx_bad() }
+    let mode = r.u32_le() ?? { fail qtx_bad() }
+    let log = Image { exists: mode != 0, mode, data: qtx_get(mut r)? }
+    let start = qtx_start(q, log)?
+    let tx = QTx { log: move log, start, pid, creation, undo: phase == 1 }
+    while r.remaining() != 0 {
+        let index = start + tx.steps.len()
+        let name = qtx_get(mut r)?
+        let keep = r.u64_le() ?? { fail qtx_bad() }
+        qtx_name(q, index, name, keep)?
+        let count = r.u64_le() ?? { fail qtx_bad() }
+        let first = tx.edits.len()
+        for _ in 0..count {
+            let path = qtx_get(mut r)?
+            let n = r.u64_le() ?? { fail qtx_bad() }
+            let before = qtx_get_stamp(mut r)?
+            let after = qtx_get_stamp(mut r)?
+            qtx_add(q, mut tx, QTxEdit { path: move path, keep: n, before, after, index })?
+        }
+        tx.steps.push(QTxStep { index, keep, first, end: tx.edits.len() })
+    }
+    let names: Map<Vec<u8>, u64> = Map.new()
+    for name in q.names[..start + tx.steps.len()] { names.insert(name.clone(), 0) }
+    if names.len() != start + tx.steps.len() { fail qtx_bad() }
+    for name in names.keys_view() {
+        let pos = leaf_start(name)
+        while pos > 0 {
+            let parent = name[..pos - 1]
+            if names.index_of_slice_opt(parent).is_some() { fail qtx_bad() }
+            pos = leaf_start(parent)
+        }
+    }
+    tx
+}
+
+// Publish only complete journals. A killed writer can leave a private staging
+// file, but cannot tear the last record or expose a partially written undo flag.
+priv fn qtx_publish(root: std.os.DirFd, q: Q, tx: QTx, begin: bool)
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    let dir = parent_dir(root, join_path(q.pc, ".bquilt-journal"), false)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC
+    for i in 0..128u64 {
+        let tmp = bytes(".bquilt.${std.os.current_pid()}.journal.$i")
+        let creation = tx.creation
+        if begin {
+            // Observe the creation mask without ever exposing journal data on this inode.
+            let probe = dir.open_at_bytes(tmp, flags, 0o666) catch {
+                std.os.Errno { code } if code == std.os.EEXIST => { continue },
+                _ => ?,
+            }
+            defer std.os.close_quiet(move probe)
+            dir.unlink_at_bytes(tmp, 0)?
+            creation = std.sys.stat_mode(probe.fstat()?).to_u32()
+            if !qtx_valid_mode(creation) { fail std.os.Errno { code: std.os.EACCES } }
+        }
+        let fd = dir.open_at_bytes(tmp, flags, 0o600) catch {
+            std.os.Errno { code } if code == std.os.EEXIST => { continue },
+            _ => ?,
+        }
+        errdefer discard_temp(dir, tmp)
+        qtx_write(root, q, tx, creation, move fd)?
+        if begin {
+            let src = tmp.clone()
+            src.push(0)
+            let _ = Posix.exchange(dir.raw_fd(), src, dir.raw_fd(), b".bquilt-journal\x00", std.os.RENAME_NOREPLACE)?
+        } else { dir.rename_at_bytes(tmp, dir, ".bquilt-journal")? }
+        return
+    }
+    fail std.os.Errno { code: std.os.EEXIST }
+}
+
+priv fn qtx_write(root: std.os.DirFd, q: Q, tx: QTx, creation: u32, move fd: std.os.Fd)
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    defer std.os.close(move fd)?
+    let st = fd.fstat()?
+    if std.sys.stat_uid(st) != std.sys.stat_uid(std.os.stat_bytes("/proc/self")?) {
+        fail std.os.Errno { code: std.os.EACCES }
+    }
+    std.os.fchmod(fd.borrow().raw_fd(), 0o600)?
+    let out = qtx_header(root, q, st)?
+    out.push_u32_le(tx.pid)
+    out.push_u32_le(creation)
+    out.push_u32_le(if tx.undo { 1 } else { 0 })
+    out.push_u32_le(tx.log.mode)
+    qtx_put(mut out, tx.log.data)
+    for step in tx.steps {
+        qtx_put(mut out, q.names[step.index])
+        out.push_u64_le(step.keep)
+        out.push_u64_le(step.end - step.first)
+        for e in tx.edits[step.first..step.end] {
+            qtx_put(mut out, e.path)
+            out.push_u64_le(e.keep)
+            out.push_u32_le(e.before.mode)
+            out.push_bytes(e.before.digest)
+            out.push_u32_le(e.after.mode)
+            out.push_bytes(e.after.digest)
+        }
+    }
+    let digest = std.crypto.sha256(out)
+    out.push_bytes(digest)
+    std.os.write_all(fd, out)?
+}

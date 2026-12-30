@@ -1,0 +1,155 @@
+namespace bquilt
+
+test "parallel push reselects alternate names and backs up each intermediate image" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-parallel-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q {}
+        qput(root, q.series, "create -d sub\nindependent -p0 -R -s\nchoose -dsub\nappend -l\n")?
+        qput(root, "sub/long", "same\n")?
+        save(root, b"dir/.bquilt.tmp/\xff", Image { exists: true, mode: 0o100751, data: b"old\n" }, true, 4096, 0)?
+        qput(root, "patches/create", "--- /dev/null\n+++ b/x\n@@ -0,0 +1 @@\n+same\n")?
+        qput(root, "patches/independent", b"--- dir/.bquilt.tmp/\xff\n+++ dir/.bquilt.tmp/\xff\n@@ -1 +1 @@\n-new\n+old\n")?
+        qput(root, "patches/choose", "--- a/long\n+++ b/x\n@@ -1 +1 @@\n-same\n+two  words\n")?
+        qput(root, "patches/append", "--- a/sub/x\n+++ b/sub/x\n@@ -1 +1 @@\n-two words\n+end\n")?
+        qload(root, mut q, "push")?
+        qdb(root, q)?
+        assert qparallel(root, q, 0, 4, QPush {}, 4)?
+        assert std.bytes.eq(std.sys.Stdio.CaptureControl.stdout_bytes(), qcat(
+            "Applying patch create\npatching file sub/x\n\nApplying patch independent\n\n",
+            "Applying patch choose\npatching file sub/x\n\n", "Applying patch append\npatching file sub/x\n\n"))
+        assert qread(root, "sub/x")? == b"end\n" && qread(root, "sub/long")? == b"same\n"
+        assert qread(root, ".pc/choose/sub/x")? == b"same\n"
+        assert qread(root, ".pc/append/sub/x")? == b"two  words\n"
+        let edited = read_image(root, b"dir/.bquilt.tmp/\xff", false)?
+        assert edited.mode == 0o100751 && edited.data == b"new\n"
+        qload(root, mut q, "pop")?
+        assert q_pop(root, q, "pop", [b"-a"])? == 0
+        assert !qexists(root, "sub/x") && qread(root, b"dir/.bquilt.tmp/\xff")? == b"old\n"
+    }
+}
+
+test "parallel push stops at the first rejection even before a malformed patch" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-parallel-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q {}
+        qput(root, q.series, "one\ntwo\nthree\nbroken\n")?
+        qput(root, "patches/one", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n")?
+        qput(root, "patches/two", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+wrong\n")?
+        qput(root, "patches/three", "--- /dev/null\n+++ b/other\n@@ -0,0 +1 @@\n+later\n")?
+        qput(root, "patches/broken", "--- a/g\n+++ b/g\n@@ -1 +1 @@\n-truncated\n")?
+        qput(root, "f", "old\n")?
+        qload(root, mut q, "push")?
+        qdb(root, q)?
+        assert !qparallel(root, q, 0, 4, QPush { quiet: true, rejects: true }, 8)?
+        assert std.bytes.eq(std.sys.Stdio.CaptureControl.stdout_bytes(), qcat(
+            "Applying patch one\nApplying patch two\n", "1 out of 1 hunk FAILED -- saving rejects to file f.rej\n",
+            "Patch two does not apply (enforce with -f)\n"))
+        assert qread(root, "f")? == b"new\n" && qread(root, ".pc/one/f")? == b"old\n"
+        assert qread(root, "f.rej")? == b"--- f\n+++ f\n@@ -1 +1 @@\n-old\n+wrong\n"
+        assert qread(root, ".pc/applied-patches")? == b"one\n"
+        assert !qexists(root, ".pc/two") && !qexists(root, "other")
+        qload(root, mut q, "push")?
+        assert !qparallel(root, q, 1, 4, QPush { force: true, rejects: true }, 2)?
+        assert qexists(root, ".pc/two~refresh") && !qexists(root, ".pc/three")
+        assert qread(root, ".pc/applied-patches")? == b"one\ntwo\n"
+    }
+}
+
+test "parallel push reads linked sources in order and preserves missing and empty entries" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-parallel-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q {}
+        qput(root, q.series, "one\nlink\nlater\nmissing\nempty\n")?
+        qput(root, "patches/one", "--- a/source\n+++ b/source\n@@ -5 +5 @@\n-+stale\n++fresh\n")?
+        qput(root, "source", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+stale\n")?
+        save(root, "patches/link", Image { exists: true, mode: 0o120000, data: b"../source" }, true, 4096, 0)?
+        qput(root, "f", "old\n")?
+        qput(root, "patches/later", "--- a/f\n+++ b/f\n@@ -1,0 +2 @@\n+extra\n")?
+        qput(root, "patches/empty", "")?
+        qload(root, mut q, "push")?
+        qdb(root, q)?
+        assert qparallel(root, q, 0, 5, QPush { quiet: true }, 4)?
+        assert qread(root, "f")? == b"fresh\nextra\n" && qread(root, ".pc/later/f")? == b"fresh\n"
+        assert qread(root, ".pc/applied-patches")? == q.raw
+        assert std.bytes.ends_with(std.sys.Stdio.CaptureControl.stdout_bytes(), qcat(
+            "Applying patch missing\nPatch missing does not exist; applied empty patch\n",
+            "Applying patch empty\n", "Patch empty appears to be empty; applied\n"))
+    }
+}
+
+test "parallel push rolls back a late commit error and resumes after the committed prefix" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-parallel-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q {}
+        qput(root, q.series, "one\ntwo\nthree\n")?
+        qput(root, "patches/one", "--- /dev/null\n+++ b/first\n@@ -0,0 +1 @@\n+keep\n")?
+        qput(root, "patches/two", "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-before\n+after\n--- /dev/null\n+++ b/sub/y\n@@ -0,0 +1 @@\n+new\n")?
+        qput(root, "patches/three", "--- /dev/null\n+++ b/last\n@@ -0,0 +1 @@\n+later\n")?
+        qput(root, "x", "before\n")?
+        qload(root, mut q, "push")?
+        qdb(root, q)?
+        qmkdir(root, ".pc/two~refresh")?
+        let failed: Option<bool> = try qparallel(root, q, 0, 3, QPush {}, 4)
+        assert failed.is_none() && qread(root, ".pc/applied-patches")? == b"one\n"
+        assert qread(root, "first")? == b"keep\n" && qread(root, "x")? == b"before\n"
+        assert !qexists(root, ".pc/two") && !qexists(root, "sub") && !qexists(root, "last")
+        root.unlink_at_bytes(".pc/two~refresh", std.os.AT_REMOVEDIR)?
+        qload(root, mut q, "push")?
+        assert qparallel(root, q, 1, 3, QPush {}, 4)?
+        assert qread(root, "x")? == b"after\n" && qread(root, "last")? == b"later\n"
+        assert qread(root, ".pc/applied-patches")? == q.raw
+    }
+}
+
+test "parallel push rechecks a missing rename destination and its ancestors" {
+    provide { PopTest, std.os.Libc, Posix } {
+        for nested in [false, true] {
+            let tmp = std.r#test.TempDir.with_prefix("bquilt-parallel-")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+            defer std.os.DirFd.close_quiet(move root)
+            let q = Q {}
+            qput(root, q.series, "first\nmove\n")?
+            qput(root, "before", "keep\n")?
+            let dest = if nested { "after/child" } else { "after" }
+            if nested {
+                qmkdir(root, "outside")?
+                qput(root, "patches/first", qcat("diff --git a/after b/after\nnew file mode 120000\n",
+                    "--- /dev/null\n+++ b/after\n@@ -0,0 +1 @@\n", "+outside\n\\ No newline at end of file\n"))?
+            } else {
+                qput(root, "patches/first", "--- /dev/null\n+++ b/after\n@@ -0,0 +1 @@\n+occupied\n")?
+            }
+            qput(root, "patches/move", qcat("diff --git a/before b/$dest\n", "rename from before\n", "rename to $dest\n"))?
+            qload(root, mut q, "push")?
+            qdb(root, q)?
+            let blocked = qparallel(root, q, 0, 2, QPush {}, 2) catch {
+                Problem { message, path } => {
+                    assert path == bytes(dest)
+                    if nested { assert message.starts_with("Cannot read target") }
+                    else { assert message == "Rename destination exists" }
+                    true
+                },
+                _ => ?,
+            }
+            assert blocked && qread(root, ".pc/applied-patches")? == b"first\n"
+            assert !qexists(root, ".pc/move") && qread(root, "before")? == b"keep\n"
+            if nested {
+                let link = read_image(root, "after", false)?
+                assert (link.mode & 0o170000) == 0o120000 && link.data == b"outside"
+                assert !qexists(root, "outside/child")
+            } else { assert qread(root, "after")? == b"occupied\n" }
+        }
+    }
+}

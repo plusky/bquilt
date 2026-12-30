@@ -1,14 +1,16 @@
 namespace bquilt
 
-priv const COMMANDS: str = "add annotate applied completions delete diff edit files fold fork graph grep header import mail man new next patches pop previous push refresh remove rename revert series setup snapshot top unapplied upgrade vi"
+priv const COMMANDS: str = "add annotate applied check completions delete diff doctor edit files fold fork graph grep header import mail man new next patches pop previous push recover refresh remove rename revert series setup snapshot top unapplied upgrade vi"
 
 priv fn manual_entry(cmd: str) -> (str, str, str) {
     if cmd == "add" { return ("track files in a patch", "Save the current contents before editing. A file that does not exist yet can be added before creating it.", "add src/file.c") }
     if cmd == "annotate" { return ("show which patch introduced each line", "Read the file history through the selected patch. The numbers next to lines refer to the patch list.", "annotate src/file.c") }
     if cmd == "applied" { return ("list applied patches", "Print the applied prefix of the series, optionally through PATCH.", "applied") }
+    if cmd == "check" { return ("simulate the unapplied series", "Try the remaining patches in order without changing files or stack metadata. Report offsets, fuzz, ambiguous hunk matches, failed patches and patches blocked by earlier failures. The redundancy check is a heuristic. Review a flagged patch before dropping it.", "check --strict --report --fuzz=0") }
     if cmd == "completions" { return ("generate shell completions", "Write a completion script to standard output. Save it as bquilt for Bash, _bquilt for Zsh or bquilt.fish for Fish in the shell completion directory.", "completions bash > bquilt.bash") }
     if cmd == "delete" { return ("remove a patch from the series", "Default to the top patch. Restore its saved files before removing the entry. The patch file stays on disk unless requested otherwise.", "delete -n") }
     if cmd == "diff" { return ("show changes in tracked files", "Compare the working files with their backups. By default show changes belonging to the top patch. Limit the output by naming files.", "diff -z") }
+    if cmd == "doctor" { return ("diagnose stack inconsistencies", "Check the series and quilt metadata for inconsistencies. Report problems without changing the stack or working files.", "doctor") }
     if cmd == "edit" || cmd == "vi" { return ("track files and open an editor", "Add files to the top patch before editing them. Run refresh to record the edits.", "$cmd src/file.c") }
     if cmd == "files" { return ("list files touched by patches", "Default to the top patch. Use a patch name to inspect an earlier patch.", "files -al") }
     if cmd == "fold" { return ("apply a diff to the top patch", "Read a patch from standard input. Its changes become part of the working files. Review them with diff before running refresh.", "fold -p1 < fix.patch") }
@@ -24,7 +26,8 @@ priv fn manual_entry(cmd: str) -> (str, str, str) {
     if cmd == "patches" { return ("find patches affecting files", "List patches that touch any named file in series order.", "patches src/file.c") }
     if cmd == "pop" { return ("remove applied patches", "Restore files from backups. By default remove one patch. A number removes that many patches. A patch name leaves that patch on top.", "pop -a") }
     if cmd == "previous" { return ("print the preceding patch", "Show the entry immediately before PATCH or the top patch.", "previous") }
-    if cmd == "push" { return ("apply patches from the series", "Apply the next patch, a count of patches or all entries through PATCH. Quilt mode saves reversible backups and defaults to fuzz 2. Parallel mode defaults to fuzz 0 and saves backups only on failure.", "--rapid push -a --dry-run") }
+    if cmd == "push" { return ("apply patches from the series", "Apply the next patch, a count of patches or all entries through PATCH. Quilt mode saves reversible backups and defaults to fuzz 2. Rapid mode defaults to fuzz 0 and saves backups only on failure.", "--quilt push -a --threads 4") }
+    if cmd == "recover" { return ("roll back an interrupted transactional push", "Use the undo journal from push --transactional to restore the stack and working files. Recovery stops if a file no longer matches the journal. The journal cannot guarantee recovery after power loss.", "recover") }
     if cmd == "refresh" { return ("record tracked edits in a patch", "Regenerate PATCH or the top patch from its backups and the tracked files. Check the changes with diff before refreshing.", "refresh --no-timestamps") }
     if cmd == "remove" { return ("stop tracking files in a patch", "Restore the files from their backups and remove them from the patch. This discards changes made since add.", "remove src/file.c") }
     if cmd == "rename" { return ("change the name of a patch", "Rename the patch file and its entries in the stack. Default to the top patch.", "rename revised.patch") }
@@ -41,7 +44,7 @@ priv fn manual_entry(cmd: str) -> (str, str, str) {
 priv fn doc_options(cmd: str) -> Vec<(str, str)> {
     if cmd == "" { return [
         ("--quilt", "Use the reversible quilt workflow."),
-        ("--rapid", "Use the parallel push workflow."),
+        ("--rapid", "Use the rapidquilt push workflow."),
         ("--quiltrc FILE", "Read quilt settings from FILE. A single dash disables configuration files."),
         ("--trace", "Print the quilt command and its arguments."),
         ("--version", "Print the version."),
@@ -63,6 +66,12 @@ priv fn doc_options(cmd: str) -> Vec<(str, str)> {
         ("-v --verbose", "Print progress. Repeat for more detail."),
         ("--version", "Print the version."),
     ] }
+    if cmd == "check" { return [
+        ("--strict", "Return a nonzero status for warnings as well as errors."),
+        ("--report", "Show detailed findings and patch dependencies."),
+        ("--json", "Write a machine-readable JSON report to standard output."),
+        ("--fuzz=N", "Set the maximum fuzz factor for the simulation."),
+    ] }
     if cmd == "push" { return [
         ("-a", "Apply all remaining patches."),
         ("-f", "Keep successful hunks and mark a failed patch for refresh."),
@@ -70,6 +79,8 @@ priv fn doc_options(cmd: str) -> Vec<(str, str)> {
         ("-v", "Show additional diagnostics."),
         ("-m --merge[=diff3]", "Merge overlapping changes. Select diff3 to include the common ancestor."),
         ("--fuzz N", "Set the maximum fuzz factor."),
+        ("--threads N", "Stage changes with up to N workers and apply patches in series order."),
+        ("--transactional", "Keep an undo journal for the entire serial push. Incompatible with -f, --leave-rejects, --refresh and parallel staging."),
         ("--leave-rejects", "Write failed hunks to reject files."),
         ("--refresh", "Refresh patches after applying them."),
         ("--color[=WHEN]", "Choose always, auto or never."),
@@ -182,18 +193,20 @@ priv fn man_page(args: [Vec<u8>]) -> str fails { Problem } {
 .SH DESCRIPTION
 Quilt mode tracks an ordered series of patches and saves original files
 so that each change can be removed or refreshed.
-Parallel mode applies large series to independent files concurrently.
+Rapid mode applies large series to independent files concurrently.
 .PP
 An explicit workflow flag takes precedence over the executable name.
 The names quilt and rapidquilt select their respective workflows.
-For bquilt push, directory options select parallel mode first.
+For bquilt push, \-\-transactional selects quilt mode.
+Otherwise directory options select rapid mode.
 Quilt metadata or configured quilt paths select quilt mode.
-Otherwise a series in the current directory selects parallel mode,
+Otherwise a series in the current directory selects rapid mode,
 and patches/series selects quilt mode.
 .SH OPTIONS
 "#)
         man_options(mut out, "")
         out.push(".TP\n.B \\-h \\-\\-help\nPrint usage. Place after a command for its syntax.\n.SH COMMANDS\n")
+        out.push("In addition to the 31 GNU quilt commands, bquilt and its quilt alias provide check, doctor, recover, man and completions.\n")
         for name in names {
             let entry = manual_entry(name)
             out.push(".TP\n.B $name\n${roff(entry.0)}. See bquilt\\-$name(1).\n")
@@ -209,7 +222,13 @@ bquilt pop
 bquilt push
 .EE
 .PP
-Check a series without writing files:
+Inspect the remaining quilt patches before applying them:
+.EX
+bquilt check \-\-report
+bquilt \-\-quilt push \-a \-\-transactional
+.EE
+.PP
+Check a rapid series without writing files:
 .EX
 bquilt \-\-rapid push \-a \-\-dry\-run
 .EE
@@ -223,7 +242,7 @@ in a series entry to apply stripped paths under an existing directory
 relative to the stack root.
 .TP
 .B series
-Series for parallel push. Patch files default to the patches directory.
+Series for rapid push. Patch files default to the patches directory.
 .TP
 .B .pc/applied\-patches
 The applied prefix of the series. In quilt mode, .pc also holds per-patch backups.
@@ -244,7 +263,7 @@ Shell commands are not executed.
 Editor for tracked files and patch headers.
 .TP
 .BR RAPIDQUILT_THREADS ", " RAPIDQUILT_WRITE_BUFFER_SIZE
-Set the worker count and write buffer size in bytes for parallel push.
+Set the worker count and write buffer size in bytes for rapid push.
 "#)
     } else {
         let (summary, detail, example) = manual_entry(cmd)
@@ -257,13 +276,31 @@ Set the worker count and write buffer size in bytes for parallel push.
         if cmd == "push" { out.push(".SS Quilt\n") }
         man_options(mut out, cmd)
         if cmd == "push" {
-            out.push(".SS Parallel push\n")
+            out.push(".SS Rapid push\n")
             man_options(mut out, "rapid")
-            out.push(".SH FAILURES\nA failed hunk leaves the successful prefix applied. Parallel push writes reject files and records the last successful patch. Use quilt mode from the start for a reversible stack.\n")
+            out.push(r#".SH FAILURES
+By default, a failed hunk leaves the successful prefix applied.
+In quilt mode,
+.B \-\-transactional
+rolls back the entire push on failure. After an interruption, use
+.B bquilt recover
+to roll back from the journal. Recovery after power loss is not guaranteed.
+.PP
+Rapid push writes reject files and records the last successful patch.
+Use quilt mode from the start for a reversible stack.
+"#)
         }
         out.push(".SH EXAMPLE\n.EX\nbquilt ${roff(example)}\n.EE\n")
     }
-    out.push(".SH EXIT STATUS\nZero on success. A nonzero status indicates failure or an unsatisfied query.\n.SH SEE ALSO\n")
+    out.push(".SH EXIT STATUS\n")
+    if cmd == "check" {
+        out.push("Zero if there are no errors. With \\-\\-strict, warnings also cause a nonzero exit status.\n")
+    } else {
+        out.push("Zero on success. A nonzero status indicates failure or an unsatisfied query.\n")
+    }
+    out.push(".SH SEE ALSO\n")
+    if cmd == "push" { out.push(".BR bquilt\\-recover (1),\n") }
+    if cmd == "recover" || cmd == "check" { out.push(".BR bquilt\\-push (1),\n") }
     out.push(if cmd == "" { ".BR bquilt\\-push (1),\n.BR bquilt\\-pop (1),\n.BR bquilt\\-refresh (1)\n" } else { ".BR bquilt (1)\n" })
     out
 }

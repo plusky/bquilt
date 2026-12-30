@@ -10,6 +10,21 @@ priv fn invocation(name: [u8]) -> Workflow {
     .Auto
 }
 
+// Lock the directory itself: a read-only check must not create metadata.
+priv fn stack_guard(root: std.os.DirFd, pc: [u8], exclusive: bool, allow_pending: bool)
+    needs { std.os.Libc } fails { Problem, std.os.Errno }
+{
+    let mode = if exclusive { std.os.LOCK_EX } else { std.os.LOCK_SH }
+    let _ = std.os.Libc.flock(root.raw_fd(), mode | std.os.LOCK_NB) catch {
+        std.os.Errno { code } if code == std.os.EAGAIN => fail Problem { message: "Working tree is busy" },
+        std.os.Errno { code } if !exclusive && (code == std.os.ENOSYS || code == std.os.ENOTSUP) => 0,
+        _ => ?,
+    }
+    if !allow_pending && edit_stat(root, join_path(pc, ".bquilt-journal"))?.is_some() {
+        fail Problem { message: "Unfinished push; run 'bquilt doctor' or 'bquilt recover'" }
+    }
+}
+
 priv fn detect(args: [std.bytes.Bytes]) -> Workflow needs { std.os.Libc, std.sys.Env } fails { std.os.Errno } {
     if args.len() == 0 { return .Quilt }
     let cmd = args[0].view_of()
@@ -19,11 +34,15 @@ priv fn detect(args: [std.bytes.Bytes]) -> Workflow needs { std.os.Libc, std.sys
             && !std.bytes.eq(cmd, "-h") && !std.bytes.eq(cmd, "--help") { return .Rapid }
         return .Quilt
     }
+    let rapid_dir = false
     for arg in args[1..] {
         let s = arg.view_of()
+        if std.bytes.eq(s, "--") { break }
+        if std.bytes.eq(s, "--transactional") { return .Quilt }
         if s.starts_with("-d") || s.starts_with("--directory") || s.starts_with("-p")
-            || s.starts_with("--patch-directory") { return .Rapid }
+            || s.starts_with("--patch-directory") { rapid_dir = true }
     }
+    if rapid_dir { return .Rapid }
     let here = std.os.DirFd.open_dir_bytes(".")?
     defer std.os.DirFd.close_quiet(move here)
     if qexists(here, ".pc/.version") || !qenv("QUILT_PC").is_empty()
@@ -32,6 +51,7 @@ priv fn detect(args: [std.bytes.Bytes]) -> Workflow needs { std.os.Libc, std.sys
     if qexists(here, "patches/series") || qdir(here, ".pc") { return .Quilt }
     for arg in args[1..] {
         let s = arg.view_of()
+        if std.bytes.eq(s, "--") { break }
         if s.starts_with("--threads") || s.starts_with("--dry-run") || s.starts_with("--stats")
             || s.starts_with("--backup") || s.starts_with("--mmap") || s.starts_with("-F")
             || s.starts_with("-b") || s.starts_with("-A") { return .Rapid }
@@ -48,8 +68,8 @@ Usage: bquilt [--quilt | --rapid] [--quiltrc FILE] COMMAND [OPTIONS]
 Stack:   new  push  pop  top  next  previous  series  applied  unapplied
          delete  fork  rename  import  fold  refresh  setup  upgrade
 Files:   add  remove  edit  vi  revert  snapshot  files  patches
-Review:  diff  header  annotate  graph  grep  mail
-Tools:   man  completions
+Review:  check  diff  header  annotate  graph  grep  mail
+Tools:   doctor  recover  man  completions
 
 Use bquilt COMMAND -h for command syntax or bquilt --rapid push -h for
 parallel push. The names quilt and rapidquilt select the corresponding
@@ -66,7 +86,9 @@ workflow. Otherwise bquilt detects the layout of the working tree.
 priv fn qsyntax(cmd: [u8]) -> str {
     if std.bytes.eq(cmd, "man") { return "[--list|COMMAND]" }
     if std.bytes.eq(cmd, "completions") { return "bash|zsh|fish" }
-    if std.bytes.eq(cmd, "push") { return "[-afqvm] [--merge[=diff3]] [--fuzz=N] [--refresh] [--leave-rejects] [--color[=WHEN]] [N|PATCH]" }
+    if std.bytes.eq(cmd, "check") { return "[--strict] [--report] [--json] [--fuzz=N]" }
+    if std.bytes.eq(cmd, "doctor") || std.bytes.eq(cmd, "recover") { return "[-h]" }
+    if std.bytes.eq(cmd, "push") { return "[-afqvm] [--merge[=diff3]] [--fuzz=N] [--refresh] [--leave-rejects] [--color[=WHEN]] [--threads N|--transactional] [N|PATCH]" }
     if std.bytes.eq(cmd, "pop") { return "[-afRqv] [--refresh] [N|PATCH]" }
     if std.bytes.eq(cmd, "new") { return "[-p N] PATCH" }
     if std.bytes.eq(cmd, "delete") { return "[-r] [--backup] [PATCH|-n]" }
@@ -141,12 +163,33 @@ priv fn run() -> u8
     qprepare(mut q)?
     let root = if std.bytes.eq(cmd, "setup") { setup_root(mut q, args)? } else { qroot(mut q)? }
     defer std.os.DirFd.close_quiet(move root)
-    qload(root, mut q, cmd)?
+    let recover = cmd == b"recover"
+    let doctor = cmd == b"doctor"
+    let exclusive = recover
+    if cmd == b"push" {
+        for arg in args {
+            if arg == b"--" { break }
+            if arg == b"--transactional" { exclusive = true; break }
+        }
+    }
+    stack_guard(root, q.pc, exclusive, doctor || recover)?
+    if !doctor { qload(root, mut q, cmd)? }
     if trace {
         qerr(qcat("+ ", cmd, ""))?
         for arg in args { qerr(qcat(" ", arg, ""))? }
         qerr("\n")?
     }
+    if doctor { return q_doctor(root, q, args)? }
+    if recover {
+        if !args.is_empty() { fail Problem { message: "Usage: bquilt recover" } }
+        if edit_stat(root, join_path(q.pc, ".bquilt-journal"))?.is_none() {
+            fail Problem { message: "No interrupted transaction to recover" }
+        }
+        qtx_rollback(root, q)?
+        qout("Recovery complete\n")?
+        return 0
+    }
+    if cmd == b"check" { return q_check(root, q, args)? }
     if std.bytes.eq(cmd, "push") { return q_push(root, q, cmd, args)? }
     if std.bytes.eq(cmd, "pop") || std.bytes.eq(cmd, "fold") { return q_pop(root, q, cmd, args)? }
     if std.bytes.eq(cmd, "new") || std.bytes.eq(cmd, "fork") || std.bytes.eq(cmd, "rename")

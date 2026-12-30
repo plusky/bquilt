@@ -1,0 +1,123 @@
+namespace bquilt
+
+priv struct QTxPlan {
+    restore: Vec<u64> = [],
+    temp: Vec<u8> = [],
+}
+
+priv fn qtx_check_image(root: std.os.DirFd, path: [u8], expected: QTxStamp, optional: bool)
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
+    let image = load(root, path, false)?
+    if optional && !image.exists { return }
+    if !qtx_equal(qtx_stamp(image), expected) { fail qtx_changed(path) }
+}
+
+// An interrupted save may strand its staging file. Preserve it outside the
+// backup under its own name with RENAME_NOREPLACE; never infer its contents.
+priv fn qtx_temp(root: std.os.DirFd, q: Q, pid: u32, leaf: [u8], path: [u8], mut plan: QTxPlan)
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
+    let prefix = bytes(".bquilt.$pid.0.")
+    if !plan.temp.is_empty() || !leaf.starts_with(prefix) { fail qtx_changed(path) }
+    let i = number(leaf[prefix.len()..]) ?? { fail qtx_changed(path) }
+    if i >= 128 || !std.bytes.eq(leaf, ".bquilt.$pid.0.$i") || qindex(q.names, leaf) != q.names.len() {
+        fail qtx_changed(path)
+    }
+    let dest = join_path(q.pc, leaf)
+    if stack_overlap(dest, q.series) { fail qtx_changed(path) }
+    qtx_absent(root, dest)?
+    let _ = read_image(root, path, false)?
+    plan.temp = bytes(path)
+}
+
+priv fn qtx_backups(root: std.os.DirFd, q: Q, tx: QTx, step: QTxStep, optional: bool,
+                    last: bool, mut plan: QTxPlan)
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
+    let base = join_path(q.pc, q.names[step.index])
+    qtx_absent(root, qcat(base, "~refresh", ""))?
+    let empty = qtx_stamp(Image { exists: true, mode: tx.creation })
+    let allowed: Map<Vec<u8>, bool> = Map.new()
+    for edit in tx.edits[step.first..step.end] {
+        let backup = join_path(base, edit.path)
+        if edit.before.mode == 0 { qtx_check_image(root, backup, empty, optional)? }
+        else { qtx_check_image(root, backup, edit.before, optional)? }
+        allowed.insert(backup.clone(), false)
+        let pos = leaf_start(backup)
+        while pos > base.len() + 1 {
+            let parent = backup[..pos - 1]
+            allowed.insert(bytes(parent), true)
+            pos = leaf_start(parent)
+        }
+    }
+    if step.first != step.end {
+        let stamp = join_path(base, ".timestamp")
+        qtx_check_image(root, stamp, empty, optional || last)?
+        allowed.insert(move stamp, false)
+    }
+    let todo: Vec<Vec<u8>> = [base.clone()]
+    let buf = std.bytes.Bytes.zeroed(16384)
+    while !todo.is_empty() {
+        let path = todo.pop() ?? { break }
+        let dir = parent_dir(root, join_path(path, "x"), false) catch {
+            std.os.Errno { code } if optional && code == std.os.ENOENT => { continue },
+            _ => ?,
+        }
+        defer std.os.DirFd.close_quiet(move dir)
+        let cursor = std.os.DirCursor.new()
+        loop {
+            let .Some(d) = cursor.next(dir, mut buf, 16384)? else { break }
+            let leaf = buf.view_range(d.name_off, d.name_off + d.name_len)
+            let full = join_path(path, leaf)
+            if allowed.lookup(full) is .Some(directory) {
+                if directory { todo.push(move full) }
+            } else if last { qtx_temp(root, q, tx.pid, leaf, full, mut plan)? }
+            else { fail qtx_changed(full) }
+        }
+    }
+}
+
+priv fn qtx_plan(root: std.os.DirFd, q: Q, tx: QTx, log: Image) -> QTxPlan
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
+    let count = tx.start + tx.steps.len()
+    let pending = count > tx.start && qtx_matches(q, tx, log, count - 1)
+    let original = qtx_matches(q, tx, log, tx.start)
+    if !pending && !qtx_matches(q, tx, log, count) && !(tx.undo && original) {
+        fail qtx_changed(join_path(q.pc, "applied-patches"))
+    }
+    let plan = QTxPlan {}
+    let written: u64 = 0
+    let untouched = tx.edits.len()
+    for first in tx.first.values_view() {
+        let e = tx.edits[first]
+        let id = tx.last.lookup(e.path) ?? { fail qtx_bad() }
+        let last = tx.edits[id]
+        let now = qtx_stamp(load(root, e.path, false)?)
+        let restored = qtx_equal(now, e.before)
+        if tx.undo && restored { continue }
+        let staged = pending && last.index + 1 == count
+        let before = staged && qtx_equal(now, last.before)
+        let after = qtx_equal(now, last.after)
+        if !before && !after { fail qtx_changed(e.path) }
+        if staged && !before { written = std.num.max(written, id + 1) }
+        if staged && !after { untouched = std.num.min(untouched, id) }
+        if !restored {
+            if e.before.mode != 0 && qtx_keep(root, e.path)? != leaf_start(e.path) { fail qtx_changed(e.path) }
+            plan.restore.push(first)
+        }
+    }
+    // A stopped commit may only have published a prefix, in backup order.
+    if written > untouched { fail qtx_bad() }
+    if untouched < tx.edits.len() && !tx.undo {
+        qtx_absent(root, qbackup(q, q.names[count - 1], ".timestamp"))?
+    }
+    let cleanup = tx.undo && original && plan.restore.is_empty()
+    if tx.undo && original && !cleanup && !pending { fail qtx_changed(join_path(q.pc, "applied-patches")) }
+    for step in tx.steps {
+        let last = step.index + 1 == count && (pending || cleanup)
+        qtx_backups(root, q, tx, step, cleanup || (last && written == 0), last, mut plan)?
+    }
+    plan
+}

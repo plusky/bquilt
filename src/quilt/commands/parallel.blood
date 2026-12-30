@@ -1,0 +1,111 @@
+namespace bquilt
+
+priv struct QParallelPatch {
+    existing: Vec<u64> = [],
+    missing: Vec<Vec<u8>> = [],
+    directory: Vec<u8> = [],
+    state: State = State {},
+}
+
+priv fn qparallel_stage(root: std.os.DirFd, q: Q, i: u64, defaults: QPush, reverse: bool) -> QParallelPatch
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno, BadPatch }
+{
+    let pos = q.positions[i]
+    let entry = qline_entry(q.raw[pos..line_end(q.raw, pos)])?
+    if reverse { entry.reverse = true }
+    let opt = defaults.clone()
+    qentry_options(q, i, mut opt, mut entry)?
+    let path = qpatch(q, entry.name)
+    // Links may resolve into the working set. Filters and binary deltas can expand without a small bound.
+    if !qio_tool(path).is_empty() || qd_size(root, path)? > 65536 { return QParallelPatch {} }
+    let image = read_image(root, path, false)?
+    let src = move image.data
+    if (image.mode & 0o170000) != 0o100000 || std.bytes.find(src, 0, src.len(), "GIT binary patch") < src.len() {
+        return QParallelPatch {}
+    }
+    let patch = qparse(src, entry.strip)?
+    if patch.files.len() > 16 { return QParallelPatch {} }
+    qscope_patch(mut patch, opt.directory)
+    let staged = QParallelPatch {}
+    let remaining: u64 = 512 * 1024
+    for file in patch.files {
+        // A shorter new name can win once an earlier patch creates it.
+        for side in 0..2u64 {
+            if side == 1 && file.old == file.new { continue }
+            let name = if side == 0 { file.old.view_of() } else { file.new.view_of() }
+            if name.is_empty() { continue }
+            qtarget(q, name)?
+            if edit_stat(root, name)? is .Some(st) {
+                let kind = std.sys.stat_mode(st) & 0o170000
+                if kind != 0o100000 && kind != 0o120000 { return QParallelPatch {} }
+                let size = std.sys.stat_size(st).to_u64()
+                if size > remaining { return QParallelPatch {} }
+                remaining -= size
+                staged.existing.push(std.sys.stat_ino(st))
+            } else { staged.missing.push(bytes(name)) }
+        }
+    }
+    let state = qpush_stage(root, q, patch, src, entry.reverse, opt) ?? { return move staged }
+    if state.failed != 0 && !state.backups.is_empty() {
+        staged.state = move state
+        staged.directory = move opt.directory
+    }
+    staged
+}
+
+priv fn qparallel_fresh(root: std.os.DirFd, item: QParallelPatch, earlier: std.SecureMap<u64, bool>) -> bool
+    needs { std.os.Libc }
+{
+    // Compare inodes from the same pre-commit tree. Collisions across mounts just cost a retry.
+    for id in item.existing { if earlier.contains(id) { return false } }
+    // A prior patch may have created the leaf, a parent file or a symlink.
+    for path in item.missing {
+        let now = edit_stat(root, path) ?? { return false }
+        if now.is_some() { return false }
+    }
+    true
+}
+
+priv fn qparallel(root: std.os.DirFd, q: Q, start: u64, last: u64, opt: QPush, threads: u64) -> bool
+    needs { std.tasks.Tasks, std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let seen: Option<std.SecureMap<u64, bool>> = if last - start < 2 || !q.linked_patches.is_empty() {
+        .None
+    } else { try std.SecureMap.new() }
+    let .Some(earlier) = move seen else {
+        for i in start..last {
+            if !qpush_one(root, q, i, opt)? { return false }
+            if !opt.quiet { qout("\n")? }
+        }
+        return true
+    }
+    let defaults = opt.clone()
+    let entry = Entry { name: [] }
+    qpatch_defaults(mut defaults, mut entry)?
+    let i = start
+    while i < last {
+        let count = std.num.min(64, last - i)
+        // Join all readers before any write, including temporary names, rejects and .pc.
+        let batch = std.tasks.for_n_bounded(count, threads) { offset =>
+            qparallel_stage(root, q, i + offset, defaults, entry.reverse) ?? QParallelPatch {}
+        }
+        earlier.clear()
+        let serial = false
+        for item in move batch {
+            // An unplanned entry can change arbitrary inputs in the rest of this window.
+            if item.existing.is_empty() && item.missing.is_empty() { serial = true }
+            if serial || item.state.backups.is_empty() || !qparallel_fresh(root, item, earlier) {
+                if !qpush_one(root, q, i, opt)? { return false }
+            } else {
+                qout(qcat("Applying patch ", qdisplay(q, q.names[i]), "\n"))?
+                qout(item.state.messages)?
+                qpush_commit(root, q, i, item.state, item.directory, false)?
+            }
+            if !opt.quiet { qout("\n")? }
+            if !serial { for id in item.existing { earlier.insert(id, true) } }
+            i += 1
+        }
+    }
+    true
+}

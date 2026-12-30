@@ -1,5 +1,46 @@
 namespace bquilt
 
+test "a cloned undo image is independent of later writes" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let here = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move here)
+        let base = qd_temp(here)?
+        defer here.remove_tree_at_bytes(base)?
+        let root = here.open_dir_at_bytes(base)?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "f", Vec.filled(65536, 0x81u8))?
+        let original = read_image(root, "f", false)?
+        if !qpush_clone(root, "f", "undo/f", original)? {
+            assert !qexists(root, "undo/f")
+            qpush_backup(root, "f", "undo/f", original)?
+        }
+        let fd = root.open_at_bytes("f", std.os.O_WRONLY, 0)?
+        defer std.os.close_quiet(move fd)
+        std.os.write_all(fd, "new")?
+        let backup = read_image(root, "undo/f", false)?
+        assert backup.mode == original.mode && backup.data == original.data
+        assert read_image(root, "f", false)?.data != backup.data
+    }
+}
+
+test "reversible push accepts explicit worker limits and protects transaction boundaries" {
+    provide { std.sys.Host, Posix } {
+        let defaults = qpush_args([])?
+        assert defaults.threads == 1 && !defaults.transactional
+        let parallel = qpush_args([b"--threads", b"4", b"-a"])?
+        assert parallel.all && parallel.threads == 4
+        assert qpush_args([b"--threads=0"])?.threads == 1
+        assert qpush_args([b"--transactional", b"--threads=1"])?.transactional
+        assert qpush_args([b"--", b"--transactional"])?.goal == b"--transactional"
+        assert (try qpush_args([b"--threads"])).is_err()
+        assert (try qpush_args([b"--threads=-1"])).is_err()
+        assert (try qpush_args([b"--threads=18446744073709551616"])).is_err()
+        for arg in ["-f", "--refresh", "--leave-rejects", "--threads=2"] {
+            assert (try qpush_args([b"--transactional", bytes(arg)])).is_err()
+        }
+    }
+}
+
 test "push --refresh keeps earlier series edits with and without -d" {
     provide { PopTest, std.os.Libc, Posix } {
         let root = std.os.DirFd.open_dir_bytes(".")?

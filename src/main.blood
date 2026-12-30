@@ -57,6 +57,7 @@ priv fn rapid(args: [std.bytes.Bytes]) -> u8
     }
     let root = std.os.DirFd.open_dir_bytes(opt.directory)?
     defer std.os.DirFd.close_quiet(move root)
+    stack_guard(root, ".pc", false, false)?
     let list = read_image(root, "series", false) catch {
         std.os.Errno { code } => fail Problem { message: "When reading \"series\" file (errno $code)" },
     }

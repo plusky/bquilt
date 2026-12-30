@@ -50,10 +50,10 @@ jobs:
         include:
           - arch: x86_64
             runner: ubuntu-24.04
-            sha256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+            sha256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
           - arch: arm64
             runner: ubuntu-24.04-arm
-            sha256: 68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249
+            sha256: 657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -116,6 +116,8 @@ jobs:
           zsh -n zsh/site-functions/_bquilt
           fish --no-config -c 'source fish/vendor_completions.d/bquilt.fish; complete -C "bquilt --rapid push --dry"' \
             | grep '^--dry-run'
+          fish --no-config -c 'source fish/vendor_completions.d/bquilt.fish; complete -C "bquilt check --fu"' \
+            | grep '^--fuzz='
       - name: Test the packaged binary
         run: |
           work=$(mktemp -d)
@@ -127,6 +129,12 @@ jobs:
           COMP_CWORD=3
           _bquilt
           [[ "${COMPREPLY[*]}" == --dry-run ]]
+          COMP_WORDS=(bquilt --quilt push --thr)
+          _bquilt
+          [[ "${COMPREPLY[*]}" == --threads ]]
+          COMP_WORDS=(bquilt --quilt push --tra)
+          _bquilt
+          [[ "${COMPREPLY[*]}" == --transactional ]]
           mkdir patches
           printf 'one.patch\n' > series
           printf 'before\n' > file
@@ -140,6 +148,10 @@ jobs:
           ln -s bquilt quilt
           ln -s bquilt rapidquilt
           export QUILTRC=-
+          for cmd in check doctor recover; do
+            ./quilt man "$cmd" | cmp - "share/man/man1/bquilt-$cmd.1"
+            ./quilt "$cmd" -h
+          done
           mkdir stack
           cp -r series patches stack/
           cd stack
@@ -161,7 +173,18 @@ jobs:
           ../bquilt refresh
           ../bquilt pop -a
           printf 'before\n' | cmp - file
-          ../bquilt push -a
+          ../bquilt check --strict --json | python3 -m json.tool > /dev/null
+          ../bquilt push -a --threads 2
+          printf 'after\n' | cmp - .pc/two.patch/file
+          printf 'updated\n' | cmp - file
+          ../bquilt doctor
+          ../quilt pop -a
+          printf 'bad.patch\n' >> patches/series
+          printf '%s\n' '--- a/file' '+++ b/file' '@@ -1 +1 @@' '-missing' '+oops' > patches/bad.patch
+          if ../bquilt push -a --transactional; then exit 1; fi
+          [[ ! -e .pc/.bquilt-journal && ! -s .pc/applied-patches ]]
+          printf 'before\n' | cmp - file
+          ../quilt push --transactional 2
           printf 'updated\n' | cmp - file
       - name: Build and check RPM and DEB payloads
         env:

@@ -1,0 +1,64 @@
+namespace bquilt
+
+test "transactional push and diagnostics select quilt; rapid cannot claim the journal" {
+    provide { std.sys.Host, std.os.Libc } {
+        for cmd in ["doctor", "check", "recover"] {
+            assert detect([std.bytes.Bytes.from_vec(bytes(cmd))])? == .Quilt
+        }
+        let args: Vec<std.bytes.Bytes> = []
+        for word in ["push", "--threads", "1", "--transactional"] {
+            args.push(std.bytes.Bytes.from_vec(bytes(word)))
+        }
+        assert detect(args)? == .Quilt
+        assert (try series(".bquilt-journal\n")).is_err()
+        assert (try series(".bquilt-journal/one\n")).is_err()
+        assert series("sub/.bquilt-journal\n")?.len() == 1
+    }
+}
+
+test "a transaction excludes competing commands without creating a lock file" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let here = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move here)
+        let base = qd_temp(here)?
+        defer here.remove_tree_at_bytes(base)?
+        let reader = here.open_dir_at_bytes(base)?
+        defer std.os.DirFd.close_quiet(move reader)
+        let other = here.open_dir_at_bytes(base)?
+        defer std.os.DirFd.close_quiet(move other)
+        stack_guard(reader, ".pc", false, false)?
+        let busy: Option<()> = try stack_guard(other, ".pc", true, false)
+        assert busy.is_none()
+        stack_guard(other, ".pc", false, false)?
+        assert !qexists(reader, ".pc")
+        qmkdir(reader, ".pc/.bquilt-journal")?
+        let pending: Option<()> = try stack_guard(other, ".pc", false, false)
+        assert pending.is_none()
+        stack_guard(reader, ".pc", false, true)?
+        assert stack_reserved(".bquilt-journal")
+        assert stack_reserved(".bquilt-journal/one")
+        assert !stack_reserved("sub/.bquilt-journal")
+    }
+}
+
+test "check reads a rapid applied list without upgrading it" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let here = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move here)
+        let base = qd_temp(here)?
+        defer here.remove_tree_at_bytes(base)?
+        let root = here.open_dir_at_bytes(base)?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "series", "one\ntwo\n")?
+        qput(root, ".pc/applied-patches", "one\n")?
+        let q = Q {}
+        qload(root, mut q, "check")?
+        assert q.names.len() == 2 && q.applied.len() == 1
+        assert !qexists(root, ".pc/.version")
+        let denied: Option<()> = try qload(root, mut q, "push")
+        assert denied.is_none()
+        qput(root, ".pc/.version", "3\n")?
+        let future: Option<()> = try qload(root, mut q, "check")
+        assert future.is_none()
+    }
+}

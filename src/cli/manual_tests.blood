@@ -3,7 +3,9 @@ namespace bquilt
 test "each listed command has a synopsis and a manual page" {
     let index = man_page([])?
     let names = std.text.lines(man_page([b"--list"])?)
-    assert names.len() == 33
+    let extensions = ["check", "completions", "doctor", "man", "recover"]
+    assert names.len() == 31 + extensions.len()
+    for name in extensions { assert names.contains(name) }
     for name in names {
         let syntax = qsyntax(name)
         assert syntax != ""
@@ -15,6 +17,11 @@ test "each listed command has a synopsis and a manual page" {
     }
     let push = man_page([b"push"])?
     assert push.contains("\\-\\-merge") && push.contains("\\-\\-dry\\-run")
+    assert push.contains("\\-\\-transactional") && push.contains("bquilt\\-recover")
+    let check = man_page([b"check"])?
+    for flag in ["--strict", "--report", "--json", "--fuzz=N"] {
+        assert check.contains(".B ${roff(flag)}\n")
+    }
     assert (try man_page([b"bad\n.SH INPUT"])).is_err()
     assert (try man_page([b"push", b"pop"])).is_err()
 }
@@ -24,10 +31,20 @@ test "completions cover quilt and parallel push options" {
         let script = completions([shell.clone()])?
         for name in std.text.split_whitespace(COMMANDS) { assert script.contains(name) }
         for key in b"adpbFAqvh\x01\x02\x03\x04\x05\x06\x07" { assert script.contains(option_name(key)) }
+        for flag in ["strict", "report", "json", "transactional"] { assert script.contains(flag) }
         assert script.contains("strip-trailing-whitespace")
         assert script.contains("multiapply") && script.contains("onfail")
     }
     assert (try completions([])).is_err()
     assert (try completions([b"sh"])).is_err()
     assert (try completions([b"fish", b"bash"])).is_err()
+}
+
+test "quilt check and push completions keep rapid push options separate" {
+    let check = completion_flags("check")
+    for flag in ["--strict", "--report", "--json", "--fuzz="] { assert check.contains(flag) }
+    let quilt = completion_flags("push")
+    let rapid = completion_flags("rapid")
+    assert quilt.contains("--transactional") && !rapid.contains("--transactional")
+    assert quilt.contains("--threads") && rapid.contains("--threads")
 }
