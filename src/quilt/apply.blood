@@ -7,6 +7,8 @@ priv struct QPush {
     verbose: bool = false,
     force: bool = false,
     rejects: bool = false,
+    rejects_to: Vec<u8> = [],
+    reject_sources: Vec<Vec<u8>> = [],
     refresh: bool = false,
     threads: u64 = 1,
     transactional: bool = false,
@@ -52,6 +54,18 @@ priv fn qpush_args(args: [Vec<u8>]) -> QPush needs { Posix, std.sys.Env } fails 
             opt.goal = bytes(a)
         } else if std.bytes.eq(a, "--") { positional = true }
         else if std.bytes.eq(a, "--leave-rejects") { opt.rejects = true }
+        else if std.bytes.eq(a, "--rejects-to") || a.starts_with("--rejects-to=") {
+            if !opt.rejects_to.is_empty() { fail Problem { message: "Only one --rejects-to directory is allowed" } }
+            let value = if a.len() == 12 {
+                if i == args.len() || args[i].view_of().starts_with("-") {
+                    fail Problem { message: "Missing argument for --rejects-to" }
+                }
+                i += 1
+                args[i - 1].view_of()
+            } else { a[13..] }
+            if value.len() == 0 || value[0] == '/' { fail Problem { message: "Expected a relative --rejects-to directory" } }
+            opt.rejects_to = bytes(value)
+        }
         else if std.bytes.eq(a, "--refresh") { opt.refresh = true }
         else if std.bytes.eq(a, "--transactional") { opt.transactional = true }
         else if std.bytes.eq(a, "--threads") || a.starts_with("--threads=") {
@@ -95,6 +109,9 @@ priv fn qpush_args(args: [Vec<u8>]) -> QPush needs { Posix, std.sys.Env } fails 
         }
     }
     if opt.all && !opt.goal.is_empty() { fail Problem { message: "Cannot specify a patch with -a" } }
+    if !opt.rejects_to.is_empty() && (opt.rejects || opt.merge || opt.transactional || opt.refresh || opt.threads > 1) {
+        fail Problem { message: "--rejects-to cannot be combined with -f, --leave-rejects, --merge, --transactional, --refresh or multiple workers" }
+    }
     if opt.transactional && (opt.force || opt.rejects || opt.refresh || opt.threads > 1) {
         fail Problem { message: "--transactional cannot be combined with -f, --leave-rejects, --refresh or multiple workers" }
     }
@@ -341,6 +358,10 @@ priv fn qpush_missing(mut out: Vec<u8>, src: [u8], count: u64, quiet: bool) {
     out.push_str("$count out of $count $unit ignored\n")
 }
 
+priv fn qpush_line(h: Hunk, reverse: bool) -> u64 {
+    std.num.min(if reverse { h.old_line } else { h.new_line }, std.i64.MAX.to_u64()) + 1
+}
+
 priv fn qpush_hunks(mut out: Vec<u8>, path: [u8], file: FilePatch, applied: Applied, reverse: bool, opt: QPush) {
     let failed: u64 = 0
     let clear = opt.clear
@@ -349,7 +370,7 @@ priv fn qpush_hunks(mut out: Vec<u8>, path: [u8], file: FilePatch, applied: Appl
         let p = applied.places[i]
         let h = file.hunks[i]
         let n = i + 1
-        let at = std.num.min(if reverse { h.old_line } else { h.new_line }, std.i64.MAX.to_u64()) + 1
+        let at = qpush_line(h, reverse)
         if !p.found {
             failed += 1
             if !opt.quiet { out.push_str("${red}Hunk #$n FAILED at $at.$clear\n") }
@@ -371,7 +392,7 @@ priv fn qpush_hunks(mut out: Vec<u8>, path: [u8], file: FilePatch, applied: Appl
     let unit = if total == 1 { "hunk" } else { "hunks" }
     out.push_str("$red$failed out of $total $unit FAILED")
     if opt.rejects { out.push_bytes(qcat(" -- saving rejects to file ", path, ".rej")) }
-    else if !opt.quiet { out.push_bytes(qcat(" -- rejects in file ", path, "")) }
+    else if !opt.quiet && opt.rejects_to.is_empty() { out.push_bytes(qcat(" -- rejects in file ", path, "")) }
     out.push_str("$clear\n")
 }
 
@@ -405,10 +426,20 @@ priv fn qstage_image(file: FilePatch, reverse: bool, old_mode: u32, opt: QPush, 
 priv fn qpush_stage(root: std.os.DirFd, q: Q, patch: Patch, src: [u8], reverse: bool, opt: QPush) -> State
     needs { std.os.Libc, Posix } fails { Problem }
 {
+    let ignored = QRejects {}
+    qpush_stage_collect(root, q, patch, src, reverse, opt, mut ignored)?
+}
+
+priv fn qpush_stage_collect(root: std.os.DirFd, q: Q, patch: Patch, src: [u8], reverse: bool, opt: QPush,
+                            mut report: QRejects) -> State needs { std.os.Libc, Posix } fails { Problem }
+{
     let state = State {}
     for file in patch.files {
         qtarget(q, file.old)?
         qtarget(q, file.new)?
+        if report.collect && (stack_overlap(opt.rejects_to, file.old) || stack_overlap(opt.rejects_to, file.new)) {
+            fail Problem { message: "Reject directory overlaps a patch target", path: opt.rejects_to.clone() }
+        }
         let backwards = file.rename && reverse
         let first = if backwards || file.old.is_empty() { track(root, mut state, file.new, false)? }
             else { track(root, mut state, file.old, false)? }
@@ -439,8 +470,12 @@ priv fn qpush_stage(root: std.os.DirFd, q: Q, patch: Patch, src: [u8], reverse: 
         if !merge { qpush_hunks(mut state.messages, path, file, result, reverse, opt) }
         if result.failed {
             state.failed = 0
-            if !merge && opt.rejects && !file.hunks.is_empty() {
-                state.rejects.push(Reject { file: src_id, path: qcat(path, ".rej", ""), data: qreject(file, result.rejected, reverse) })
+            if !merge && !file.hunks.is_empty() {
+                if report.collect && result.rejected.contains(true) {
+                    qreject_record(mut report, path, file, result.rejected, reverse)
+                } else if opt.rejects {
+                    state.rejects.push(Reject { file: src_id, path: qcat(path, ".rej", ""), data: qreject(file, result.rejected, reverse) })
+                }
             }
             if file.hunks.is_empty() || !exists || file.rename { continue }
         }

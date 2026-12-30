@@ -1,0 +1,216 @@
+namespace bquilt
+
+test "rejects-to requires a single destination and an unforced serial push" {
+    provide { std.sys.Host, Posix } {
+        assert qpush_args([b"--", b"--rejects-to"])?.goal == b"--rejects-to"
+        assert (try qpush_args([b"--rejects-to"])).is_err()
+        assert (try qpush_args([b"--rejects-to="])).is_err()
+        assert (try qpush_args([b"--rejects-to", b"-f"])).is_err()
+        for arg in ["-af", "--refresh", "--transactional", "--leave-rejects", "--merge", "-mdiff3", "--threads=2", "--rejects-to=other"] {
+            assert (try qpush_args([bytes(arg), b"--rejects-to", b"run"])).is_err()
+        }
+    }
+}
+
+test "rejects-to isolates successive failed hunks and preserves the applied prefix on retry" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q {}
+        qput(root, q.series, "ok\nbad\nlater\n")?
+        qput(root, "patches/ok", "--- a/g\n+++ b/g\n@@ -1 +1 @@\n-old\n+new\n")?
+        let one = bytes("@@ -1 +1 @@\n-one\n+ONE\n")
+        let two = bytes("@@ -3 +3 @@\n-three\n+THREE\n")
+        let input = qcat("--- a/f\n+++ b/f\n", one, two)
+        qput(root, "patches/bad", input)?
+        qput(root, "patches/later", "--- /dev/null\n+++ b/extra\n@@ -0,0 +1 @@\n+later\n")?
+        qput(root, "g", "old\n")?
+        qput(root, "f.rej", "unrelated\n")?
+        for i in 1..=2u64 {
+            let before = bytes(if i == 1 { "changed\nkeep\nthree\n" } else { "one\nkeep\nchanged\n" })
+            qput(root, "f", before)?
+            qload(root, mut q, "push")?
+            let args: Vec<Vec<u8>> = if i == 1 { [b"-a", b"--rejects-to=first"] } else { [b"-aq", b"--rejects-to", b"second"] }
+            assert q_push(root, q, "push", args)? == 1
+            let dir = if i == 1 { "first" } else { "second" }
+            assert std.bytes.rfind(std.sys.Stdio.CaptureControl.stdout_bytes(), "Rejects saved to $dir/manifest.json\n").is_some()
+            let raw = qread(root, join_path(dir, "manifest.json"))?
+            let doc = std.json.Cursor.new(raw)
+            assert doc.field("patch")?.as_str()? == "bad"
+            let rejects = doc.field("rejects")?
+            assert (try rejects.index(1)).is_err()
+            let reject = rejects.index(0)?
+            assert reject.field("target")?.as_str()? == "f" && reject.field("file")?.as_str()? == "1.rej"
+            let hunks = reject.field("hunks")?
+            assert (try hunks.index(1)).is_err()
+            assert hunks.index(0)?.field("number")?.as_u64()? == i
+            assert hunks.index(0)?.field("line")?.as_u64()? == i * 2 - 1
+            let hunk = if i == 1 { one.view_of() } else { two.view_of() }
+            assert qread(root, join_path(dir, "1.rej"))? == qcat("--- f\n+++ f\n", hunk, "")
+            assert qread(root, "g")? == b"new\n" && qread(root, ".pc/ok/g")? == b"old\n"
+            assert qread(root, ".pc/applied-patches")? == b"ok\n" && !qexists(root, ".pc/bad")
+            assert !qexists(root, ".pc/bad~refresh") && !qexists(root, "extra")
+            assert qread(root, "f")? == before && qread(root, "f.rej")? == b"unrelated\n"
+        }
+        qput(root, "f", "one\nkeep\nthree\n")?
+        let reused: Option<u8> = try q_push(root, q, "push", [b"--rejects-to=first"])
+        assert reused.is_none() && qread(root, "f")? == b"one\nkeep\nthree\n"
+        assert q_push(root, q, "push", [b"--rejects-to=clean", b"-a"])? == 0
+        assert !qexists(root, "clean") && qread(root, "f")? == b"ONE\nkeep\nTHREE\n"
+        assert qread(root, "patches/bad")? == input && qread(root, "extra")? == b"later\n"
+        qload(root, mut q, "pop")?
+        assert q_pop(root, q, "pop", [b"-a"])? == 0
+        assert qread(root, "g")? == b"old\n" && qread(root, "f")? == b"one\nkeep\nthree\n"
+        assert qread(root, "first/1.rej")? == qcat("--- f\n+++ f\n", one, "")
+        assert qread(root, "f.rej")? == b"unrelated\n"
+    }
+}
+
+test "rejects-to keeps byte names and repeated reverse file sections distinct" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { subdir: b"sub/", prefix: true }
+        qput(root, q.series, b"p\xff -R -d sub\n")?
+        let header = b"--- a/f\xfe\n+++ b/f\xfe\n"
+        let first = qcat(header, "@@ -4 +1 @@\n-a\n+b\n@@ -6 +3 @@\n-c\n+d\n", header)
+        qput(root, b"patches/p\xff", qcat(first, "@@ -1 +1 @@\n-e\n+f\n", ""))?
+        qput(root, b"sub/f\xfe", "other\n")?
+        qload(root, mut q, "push")?
+        assert q_push(root, q, "push", [b"--rejects-to", b"run\xfd"])? == 1
+        let raw = qread(root, b"sub/run\xfd/manifest.json")?
+        let doc = std.json.Cursor.new(raw)
+        assert doc.field("name_encoding")?.as_str()? == "latin-1" && doc.field("reverse")?.as_bool()?
+        assert std.bytes.rfind(raw, "\"patch\":\"p\\u00ff\"").is_some()
+        assert std.bytes.rfind(raw, "\"target\":\"sub/f\\u00fe\"").is_some()
+        let rejects = doc.field("rejects")?
+        assert rejects.index(0)?.field("hunks")?.index(1)?.field("line")?.as_u64()? == 6
+        assert rejects.index(1)?.field("file")?.as_str()? == "2.rej"
+        assert std.bytes.rfind(qread(root, b"sub/run\xfd/1.rej")?, b"--- sub/f\xfe\n+++ sub/f\xfe\n@@ -1 +4 @@").is_some()
+        assert std.bytes.rfind(qread(root, b"sub/run\xfd/2.rej")?, "-f\n").is_some()
+        assert !qexists(root, b"sub/f\xfe.rej") && !qexists(root, ".pc/applied-patches")
+    }
+}
+
+test "rejects-to refuses unsafe destinations before applying a clean patch" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { pc: b"state/db" }
+        qput(root, q.series, "ok\n")?
+        qput(root, "patches/ok", "--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@\n+added\n")?
+        qput(root, "existing/old.rej", "old\n")?
+        qmkdir(root, "empty")?
+        let _ = Posix.symlink(b"existing\x00", root.raw_fd(), b"link\x00")?
+        let _ = Posix.symlink(b"missing\x00", root.raw_fd(), b"dangling\x00")?
+        qload(root, mut q, "push")?
+        for dir in ["/out", "..", "empty/../run", "missing/run", ".pc", "state", "state/db/run", "series",
+                    "patches/run", "existing", "existing/old.rej", "empty", "link", "link/run", "dangling"] {
+            let refused: Option<u8> = try q_push(root, q, "push", [b"--rejects-to", bytes(dir)])
+            assert refused.is_none() && !qexists(root, "f") && !qexists(root, "state")
+        }
+        assert !qexists(root, "existing/run") && qread(root, "existing/old.rej")? == b"old\n"
+    }
+}
+
+test "rejects-to skips ignored hunks and refuses flat patch sources and working targets" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { patches: b"." }
+        qput(root, "series", "one\nreserved/1.rej\n")?
+        qput(root, "one", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-missing\n+new\n")?
+        qload(root, mut q, "push")?
+        let unsafe: Option<u8> = try q_push(root, q, "push", [b"--rejects-to=reserved"])
+        assert unsafe.is_none() && !qexists(root, ".pc")
+        assert q_push(root, q, "push", [b"--rejects-to=ignored"])? == 1
+        assert !qexists(root, "ignored") && !qexists(root, ".pc/one")
+        qput(root, "one", "--- /dev/null\n+++ b/run/1.rej\n@@ -0,0 +1 @@\n+target\n")?
+        let clash: Option<u8> = try q_push(root, q, "push", [b"--rejects-to=run"])
+        assert clash.is_none() && !qexists(root, "run") && !qexists(root, ".pc/one")
+        qput(root, "f.rej", "old\n")?
+        qput(root, "one", "--- a/f.rej\n+++ b/f.rej\n@@ -1 +1 @@\n-old\n+new\n")?
+        let stale: Option<u8> = try q_push(root, q, "push", [b"--rejects-to=run"])
+        assert stale.is_none() && qread(root, "f.rej")? == b"old\n" && !qexists(root, ".pc/one")
+    }
+}
+
+test "rejects-to never fabricates text hunks for binary, deletion or parse failures" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q {}
+        qput(root, q.series, "one\n")?
+        qload(root, mut q, "push")?
+        qput(root, "patches/one", "diff --git a/f b/f\nindex 590f360815c33f8ccae144342fdcd425d3fbc71b..fb09962bc6b5fede6ccec60f7848b1ff49d50249 100644\nGIT binary patch\nliteral 4\nLc$`aO_|F9Z1C#-5\n\nliteral 4\nLc$`aQ_{RkR1C9Y|\n\n")?
+        assert q_push(root, q, "push", [b"--rejects-to=run"])? == 1
+        assert !qexists(root, "run")
+        qput(root, "f", "old\nextra\n")?
+        qput(root, "patches/one", "--- a/f\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n")?
+        assert q_push(root, q, "push", [b"--rejects-to=run"])? == 1
+        assert !qexists(root, "run")
+        qput(root, "patches/one", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n")?
+        let broken: Option<u8> = try q_push(root, q, "push", [b"--rejects-to=run"])
+        assert broken.is_none() && !qexists(root, "run") && !qexists(root, ".pc/one")
+        assert qread(root, "f")? == b"old\nextra\n"
+    }
+}
+
+test "rejects-to publishes only into a still vacant destination" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let opt = QPush { rejects_to: b"run" }
+        qreject_preflight(root, Q {}, mut opt)?
+        let dest = move opt.rejects_to
+        let report = QRejects { files: [b"new"] }
+        let entry = Entry { name: b"one" }
+        qmkdir(root, dest)?
+        assert (try qreject_publish(root, dest, entry, report)).is_err()
+        assert !qexists(root, "run/manifest.json")
+        qput(root, "run/1.rej", "old")?
+        assert (try qreject_publish(root, dest, entry, report)).is_err()
+        assert qread(root, "run/1.rej")? == b"old"
+        let _ = Posix.symlink(b"run\x00", root.raw_fd(), b"link\x00")?
+        assert (try qreject_publish(root, "link/run", entry, report)).is_err()
+        assert !qexists(root, "run/run")
+    }
+}
+
+test "rejects-to protects linked patch sources and paths needed by pop" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q {}
+        qput(root, q.series, "remove\nchange\nlink\n")?
+        qput(root, "gone", "old\n")?
+        qput(root, "patches/remove", "--- a/gone\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n")?
+        qput(root, "patches/change", "--- a/source\n+++ b/source\n@@ -1 +1 @@\n-old\n+new\n")?
+        qput(root, "source", "old\n")?
+        let _ = Posix.symlink(b"../source\x00", root.raw_fd(), b"patches/link\x00")?
+        qload(root, mut q, "push")?
+        assert q_push(root, q, "push", [b"--rejects-to=clean"])? == 0
+        assert !qexists(root, "gone")
+        qload(root, mut q, "push")?
+        let tracked: Option<u8> = try q_push(root, q, "push", [b"--rejects-to=gone"])
+        assert tracked.is_none() && !qexists(root, "gone")
+        let alias: Option<u8> = try q_push(root, q, "push", [b"--rejects-to=run"])
+        assert alias.is_none() && qread(root, "source")? == b"old\n"
+        assert qread(root, ".pc/applied-patches")? == b"remove\n" && !qexists(root, ".pc/change")
+        assert q_pop(root, q, "pop", [])? == 0 && qread(root, "gone")? == b"old\n"
+    }
+}

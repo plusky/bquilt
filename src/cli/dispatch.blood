@@ -45,6 +45,7 @@ priv fn detect(args: [std.bytes.Bytes]) -> Workflow needs { std.os.Libc, std.sys
         let end: u64 = 1
         if s.starts_with("--") {
             end = s.find_byte(2, s.len(), '=')
+            if std.bytes.eq(s[..end], "--refresh-only") || std.bytes.eq(s[..end], "--rejects-to") { return .Quilt }
             if !std.bytes.eq(s[..end], "--directory") && !std.bytes.eq(s[..end], "--patch-directory") { continue }
         } else {
             while end < s.len() && (s[end] is 'a' | 'q' | 'v' | 'h') { end += 1 }
@@ -99,11 +100,11 @@ workflow. Otherwise bquilt detects the layout of the working tree.
 priv fn qsyntax(cmd: [u8]) -> str {
     if std.bytes.eq(cmd, "man") { return "[--list|COMMAND]" }
     if std.bytes.eq(cmd, "completions") { return "bash|zsh|fish" }
-    if std.bytes.eq(cmd, "check") { return "[--strict] [--report] [--json] [--fuzz=N] [--prefix|--explain PATCH]" }
+    if std.bytes.eq(cmd, "check") { return "[--strict] [--report] [--json] [--fuzz=N] [--prefix|--explain PATCH|--omit-next|--profile=dpkg-source] | --refresh-plan [--json]" }
     if std.bytes.eq(cmd, "doctor") { return "[--json]" }
     if std.bytes.eq(cmd, "recover") { return "[-h]" }
     if std.bytes.eq(cmd, "reorder") { return "[--apply]" }
-    if std.bytes.eq(cmd, "push") { return "[-afqvm] [--merge[=diff3]] [--fuzz=N] [--refresh] [--leave-rejects] [--color[=WHEN]] [--threads N|--transactional] [N|PATCH] | --until-failure" }
+    if std.bytes.eq(cmd, "push") { return "[-afqvm] [--merge[=diff3]] [--fuzz=N] [--refresh] [--leave-rejects|--rejects-to DIR] [--color[=WHEN]] [--threads N|--transactional] [N|PATCH] | -a --refresh-only PATCH... | --until-failure" }
     if std.bytes.eq(cmd, "pop") { return "[-afRqv] [--refresh] [N|PATCH]" }
     if std.bytes.eq(cmd, "new") { return "[-p N] PATCH" }
     if std.bytes.eq(cmd, "delete") { return "[-r] [--backup] [PATCH|-n]" }
@@ -115,15 +116,16 @@ priv fn qsyntax(cmd: [u8]) -> str {
     if std.bytes.eq(cmd, "top") || std.bytes.eq(cmd, "upgrade") { return "[-h]" }
     if std.bytes.eq(cmd, "next") || std.bytes.eq(cmd, "previous")
         || std.bytes.eq(cmd, "applied") || std.bytes.eq(cmd, "unapplied") { return "[PATCH]" }
-    if std.bytes.eq(cmd, "add") || std.bytes.eq(cmd, "remove") || std.bytes.eq(cmd, "revert") { return "[-P PATCH] FILE..." }
+    if std.bytes.eq(cmd, "add") { return "[-P PATCH] FILE... | --new [--apply] FILE... | --from ORIGINAL [--apply] FILE" }
+    if std.bytes.eq(cmd, "remove") || std.bytes.eq(cmd, "revert") { return "[-P PATCH] FILE..." }
     if std.bytes.eq(cmd, "edit") || std.bytes.eq(cmd, "vi") { return "FILE..." }
     if std.bytes.eq(cmd, "snapshot") { return "[-d]" }
     if std.bytes.eq(cmd, "import") { return "[-p N] [-R] [-P NAME] [-f] [-d o|a|n] FILE..." }
-    if std.bytes.eq(cmd, "fold") { return "[-Rqf] [-p N] < PATCH" }
+    if std.bytes.eq(cmd, "fold") { return "[-Rqf] [-p N] < PATCH | --next [--headers=both|old|new|edit] [--apply]" }
     if std.bytes.eq(cmd, "annotate") { return "[-P PATCH] FILE" }
-    if std.bytes.eq(cmd, "diff") { return "[-p N|ab] [-u|-U N|-c|-C N] [--combine PATCH|-z] [-R] [-P PATCH] [--snapshot] [--diff=TOOL] [--no-timestamps] [--no-index] [--sort] [--color[=WHEN]] [FILE...]" }
-    if std.bytes.eq(cmd, "refresh") { return "[-p N|ab] [-u|-U N|-c|-C N] [-z[NAME]] [-f] [--no-timestamps] [--no-index] [--diffstat] [--sort] [--backup] [--strip-trailing-whitespace] [PATCH]" }
-    if std.bytes.eq(cmd, "header") { return "[-a|-r|-e] [--backup] [--strip-diffstat] [--strip-trailing-whitespace] [PATCH]" }
+    if std.bytes.eq(cmd, "diff") { return "[-p N|ab] [-u|-U N|-c|-C N] [--combine PATCH|-z] [-R] [-P PATCH] [--snapshot] [--record-exec] [--diff=TOOL] [--no-timestamps] [--no-index] [--sort] [--color[=WHEN]] [FILE...]" }
+    if std.bytes.eq(cmd, "refresh") { return "[-p N|ab] [-u|-U N|-c|-C N] [-z[NAME]] [-f] [--preview] [--record-exec] [--no-timestamps] [--no-index] [--diffstat] [--sort] [--backup] [--strip-trailing-whitespace] [PATCH]" }
+    if std.bytes.eq(cmd, "header") { return "[-a|-r|-e [--dep3|--template FILE]] [--backup] [--strip-diffstat] [--strip-trailing-whitespace] [PATCH]" }
     if std.bytes.eq(cmd, "graph") { return "[--all] [--reduce] [--lines[=N]] [--edge-labels=files] [-T FORMAT] [PATCH]" }
     if std.bytes.eq(cmd, "grep") { return "[OPTIONS] PATTERN [FILE...]" }
     if std.bytes.eq(cmd, "mail") { return "(--mbox FILE|--send) [-m TEXT|-M FILE] [--prefix PREFIX] [--sender ADDRESS] [--from ADDRESS] [--to ADDRESS] [--cc ADDRESS] [--bcc ADDRESS] [--subject SUBJECT] [--reply-to MAIL] [--charset CHARSET] [--signature FILE] [FIRST [LAST]]" }
@@ -213,12 +215,10 @@ priv fn run_stack(cmd: Vec<u8>, move words: Vec<Vec<u8>>, rc: [u8], trace: bool,
     let recover = cmd == b"recover"
     let doctor = cmd == b"doctor"
     let exclusive = recover || (reorder && args.len() == 1 && args[0] == b"--apply")
-    if cmd == b"push" {
-        for arg in args {
-            if arg == b"--" { break }
-            if arg == b"--transactional" { exclusive = true; break }
-        }
-    }
+    if cmd == b"push" { exclusive = qhas_option(args, ["--transactional", "--refresh-only", "--rejects-to"]) }
+    if cmd == b"add" || cmd == b"fold" { exclusive = qhas_option(args, ["--apply"]) }
+    if cmd == b"refresh" { exclusive = qhas_option(args, ["--record-exec"]) && !qhas_option(args, ["--preview"]) }
+    if cmd == b"header" { exclusive = qhas_option(args, ["--template", "--dep3"]) }
     stack_guard(root, q.pc, exclusive, doctor || recover)?
     if !doctor {
         if preview || reorder { qload(root, mut q, "check")? }
@@ -239,9 +239,11 @@ priv fn run_stack(cmd: Vec<u8>, move words: Vec<Vec<u8>>, rc: [u8], trace: bool,
         qout("Recovery complete\n")?
         return 0
     }
+    if cmd == b"check" && qhas_option(args, ["--refresh-plan"]) { return q_refresh_plan(root, q, args)? }
     if cmd == b"check" { return q_check(root, q, args)? }
     if preview { return q_check(root, q, [b"--prefix"])? }
     if reorder { return q_reorder(root, q, args)? }
+    if cmd == b"push" && qhas_option(args, ["--refresh-only"]) { return q_refresh_only(root, q, args)? }
     if std.bytes.eq(cmd, "push") { return q_push(root, q, cmd, args)? }
     if std.bytes.eq(cmd, "pop") || std.bytes.eq(cmd, "fold") { return q_pop(root, q, cmd, args)? }
     if std.bytes.eq(cmd, "new") || std.bytes.eq(cmd, "fork") || std.bytes.eq(cmd, "rename")

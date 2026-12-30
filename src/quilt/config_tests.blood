@@ -104,6 +104,26 @@ test "quilt defaults precede literal arguments and preserve escaped, empty and r
     }
 }
 
+test "command defaults cannot authorize a preview or inject a new operation" {
+    provide { std.sys.Env.Test } {
+        for (cmd, flag) in [("add", "--new"), ("add", "--from=f"), ("fold", "--next"),
+            ("header", "--template=t"), ("header", "--dep3"), ("refresh", "--preview"),
+            ("refresh", "--record-exec"), ("diff", "--record-exec"), ("push", "--refresh-only=B"),
+            ("push", "--rejects-to=out"), ("check", "--refresh-plan"), ("check", "--omit-next"),
+            ("check", "--profile=dpkg-source")] {
+            let key = "QUILT_${std.text.ascii_upper_str(cmd)}_ARGS"
+            std.sys.Env.TestControl.set(key, "--apply")
+            let explicit: Vec<Vec<u8>> = [bytes(flag)]
+            assert qargs(cmd, explicit) == explicit
+            std.sys.Env.TestControl.set(key, "$flag --apply")
+            assert qargs(cmd, []).is_empty()
+        }
+        std.sys.Env.TestControl.set("QUILT_PUSH_ARGS", "-f")
+        let literal: Vec<Vec<u8>> = [b"-f", b"--", b"--rejects-to=out"]
+        assert qargs("push", [b"--", b"--rejects-to=out"]) == literal
+    }
+}
+
 test "quilt bundled flags honor required, optional and dash-prefixed parameter values" {
     provide { std.sys.Env.Test } {
         std.sys.Env.TestControl.set("QUILT_PUSH_ARGS", "-qv")

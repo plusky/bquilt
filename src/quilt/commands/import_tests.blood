@@ -68,6 +68,223 @@ test "header creates a missing listed patch and commits only successful editor c
     }
 }
 
+test "header template requires edit and a single explicit seed" {
+    provide { std.sys.Stdio.Capture } {
+        let invalid: Vec<Vec<Vec<u8>>> = [
+            [b"--dep3"], [b"--template=project"], [b"-r", b"--dep3"], [b"-a", b"--template", b"project"],
+            [b"-e", b"--template"], [b"-e", b"--template="], [b"-e", b"--template", b""],
+            [b"-e", b"--dep3=x"], [b"-e", b"--dep3", b"--template=project"],
+            [b"-e", b"--template", b"one", b"--template=two"], [b"-e", b"--dep3", b"--dep3"],
+        ]
+        for args in invalid { assert qimport_options(true, args)?.is_none() }
+        assert qimport_options(false, [b"--template=project"])?.is_none()
+        assert qimport_options(false, [b"--dep3"])?.is_none()
+        let .Some(opt) = qimport_options(true, [b"-e", b"--", b"--dep3"])? else { assert false; return }
+        assert opt.files[0] == b"--dep3"
+    }
+}
+
+test "header template edits literal project bytes and keeps the raw diff and backup" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-header-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { patches: b"stack", subdir: b"src/", names: [b"topic"], applied: [b"topic"] }
+        let body = b"--- a/f\r\n+++ b/f\r\n@@ -1 +1 @@\r\n-\xff \r\n+new  "
+        qput(root, "stack/topic", body)?
+        root.link_at_bytes("stack/topic", root, "original", 0)?
+        let script = qcat(b"#!/bin/sh\ntouch ", tmp.path(), b"/ran\nSubject: $(touch ")
+        script.push_bytes(tmp.path())
+        script.push_bytes(b"/ran) `false` $HOME \xfe")
+        save(root, b"src/a b\xff.gz", Image { exists: true, mode: 0o100755, data: script.clone() }, true, 4096, 0)?
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("EDITOR", "true")
+            std.sys.Env.Test.set("QUILT_BACKUP", "1")
+            assert q_import(root, q, "header", [b"-e", b"--template=a b\xff.gz"])? == 0
+        }
+        assert read_image(root, "stack/topic", false)?.data == qcat(script, "\n", body)
+        assert read_image(root, "stack/topic~", false)?.data == body
+        assert read_image(root, "original", false)?.data == body
+        assert read_image(root, b"src/a b\xff.gz", false)?.data == script
+        assert !qexists(root, "ran")
+    }
+}
+
+test "header template seeds a missing patch, filters editor output and never replaces an existing header" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-header-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q {}
+        qput(root, q.series, "draft.patch\n")?
+        qload(root, mut q, "header")?
+        qput(root, "patches/template", "Subject: draft  \n f | 2 +-\n 1 file changed\n")?
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("EDITOR", "sed -i s/draft/final/")
+            assert q_import(root, q, "header", [b"--template", b"patches/template", b"-e", b"--backup",
+                b"--strip-trailing-whitespace", b"--strip-diffstat", b"draft"])? == 0
+            assert read_image(root, "patches/draft.patch", false)?.data == b"Subject: final\n"
+            assert !qexists(root, "patches/draft.patch~")
+            std.sys.Env.Test.set("EDITOR", "sed -i s/final/revised/")
+            assert q_import(root, q, "header", [b"-e", b"--template=missing", b"draft"])? == 0
+            assert read_image(root, "patches/draft.patch", false)?.data == b"Subject: revised\n"
+            std.sys.Env.Test.set("EDITOR", "true")
+            assert q_import(root, q, "header", [b"-e", b"--dep3", b"--backup", b"draft"])? == 0
+            assert !qexists(root, "patches/draft.patch~")
+            assert read_image(root, "patches/draft.patch", false)?.data == b"Subject: revised\n"
+        }
+        assert read_image(root, q.series, false)?.data == q.raw
+    }
+}
+
+test "header template DEP-3 fields use placeholders and preserve a compressed patch" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-header-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { names: [b"p.gz"] }
+        let body = b"diff --git a/x b/x\nold mode 100644\nnew mode 100755"
+        qwrite(root, "patches/p.gz", body)?
+        let raw = read_image(root, "patches/p.gz", false)?.data
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("EDITOR", "true")
+            std.sys.Env.Test.set("DEBFULLNAME", "Unrelated Person")
+            std.sys.Env.Test.set("DEBEMAIL", "unrelated@example.org")
+            assert q_import(root, q, "header", [b"-e", b"--dep3", b"--backup", b"p"])? == 0
+        }
+        assert read_image(root, "patches/p.gz~", false)?.data == raw
+        let patch = qread(root, "patches/p.gz")?
+        let split = qimport_split(patch)
+        assert std.bytes.eq(patch[split.body..], body)
+        let head = patch[..split.head]
+        assert head.starts_with("Description: ")
+        for field in ["Author: <", "Origin: ", "Bug-Debian: ", "Forwarded: ", "Last-Update: <YYYY-MM-DD>"] {
+            assert head.find(0, head.len(), field) < head.len()
+        }
+        assert head.find(0, head.len(), "Unrelated Person") == head.len()
+        assert head.find(0, head.len(), "unrelated@example.org") == head.len()
+    }
+}
+
+test "header template cancellation and competing edits leave the patch and previous backup alone" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-header-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { names: [b"p"] }
+        let args: Vec<Vec<u8>> = [b"-e", b"--dep3", b"--backup", b"p"]
+        qput(root, "patches/p", "Index: old\n")?
+        qput(root, "patches/p~", "previous")?
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            for editor in ["false", "truncate -s0"] {
+                std.sys.Env.Test.set("EDITOR", editor)
+                assert q_import(root, q, "header", args)? == 1
+                assert read_image(root, "patches/p", false)?.data == b"Index: old\n"
+            }
+            std.sys.Env.Test.set("EDITOR", "sed -i s/old/new/ ${tmp.path()}/patches/p")
+            assert (q_import(root, q, "header", args) ?? 1) == 1
+            assert read_image(root, "patches/p", false)?.data == b"Index: new\n"
+            assert read_image(root, "patches/p~", false)?.data == b"previous"
+            std.sys.Env.Test.set("EDITOR", "sed -i s/previous/changed/ ${tmp.path()}/patches/p~")
+            assert (q_import(root, q, "header", args) ?? 1) == 1
+            assert read_image(root, "patches/p", false)?.data == b"Index: new\n"
+        }
+        assert read_image(root, "patches/p~", false)?.data == b"changed"
+        let current = root.open_dir_at_bytes(".")?
+        defer std.os.DirFd.close_quiet(move current)
+        assert current.list_dir()?.len() == 1
+    }
+}
+
+test "header template keeps nonstandard diff markers out of the editor" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-header-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { names: [b"p"] }
+        let body = b"---  a/f\n+++  b/f\n@@ -1 +1 @@\n-old\n+new\n"
+        qput(root, "patches/p", body)?
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("EDITOR", "sed -i 1,4d")
+            assert (q_import(root, q, "header", [b"-e", b"--dep3", b"p"]) ?? 1) == 1
+            assert read_image(root, "patches/p", false)?.data == body
+        }
+    }
+}
+
+test "header template rejects unsafe sources, patch links, injected diffs and backup collisions" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-header-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let parent = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move parent)
+        qput(parent, "outside", "private\n")?
+        qput(parent, "tree/patches/p", "Index: old\n")?
+        let root = parent.open_dir_at_bytes("tree")?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { pc: b"state", names: [b"p", b"p~", b"alias"] }
+        qput(root, "state/private", "local\n")?
+        qput(root, ".pc/private", "metadata\n")?
+        qput(root, q.series, "p\np~\nalias\n")?
+        qput(root, "patches/p~", "other patch\n")?
+        qput(root, "seed", "Subject: wrong file\n")?
+        qput(root, "injection", "Subject: foo\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n")?
+        qput(root, "indented", "---  a/f\n+++  b/f\n@@ -1 +1 @@\n-old\n+new\n")?
+        save(root, "link", Image { exists: true, mode: 0o120000, data: b"../outside" }, true, 4096, 0)?
+        save(root, "dir", Image { exists: true, mode: 0o120000, data: b".." }, true, 4096, 0)?
+        save(root, "patches/alias", Image { exists: true, mode: 0o120000, data: b"../state/private" }, true, 4096, 0)?
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("EDITOR", "true")
+            let bad: Vec<Vec<u8>> = [
+                b"missing", b"../outside", b"link", b"dir/outside", b"state/private", b".pc/private",
+                b"patches/series", b"patches/p~", b"injection", b"indented", b"patches", b"dir/../seed",
+            ]
+            for file in bad {
+                assert (q_import(root, q, "header", [b"-e", b"--template", file.clone(), b"p"]) ?? 1) == 1
+            }
+            assert (q_import(root, q, "header", [b"-e", b"--dep3", b"alias"]) ?? 1) == 1
+            assert (q_import(root, q, "header", [b"-e", b"--dep3", b"--backup", b"p"]) ?? 1) == 1
+        }
+        assert read_image(root, "patches/p", false)?.data == b"Index: old\n"
+        assert read_image(root, "patches/p~", false)?.data == b"other patch\n"
+        assert read_image(root, "state/private", false)?.data == b"local\n"
+        assert read_image(parent, "outside", false)?.data == b"private\n"
+    }
+}
+
+test "header template protects patch aliases and a series changed in the editor" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-header-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q {}
+        qput(root, q.series, "p\nalias\n")?
+        qload(root, mut q, "header")?
+        qput(root, "patches/p", "Index: file\n")?
+        qput(root, "patches/p~", "old\n")?
+        let args: Vec<Vec<u8>> = [b"-e", b"--dep3", b"--backup", b"p"]
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("EDITOR", "true")
+            for dest in ["p", "p~"] {
+                save(root, "patches/alias", Image { exists: true, mode: 0o120000, data: bytes(dest) }, false, 4096, 0)?
+                assert (q_import(root, q, "header", args) ?? 1) == 1
+            }
+            qunlink(root, "patches/alias")?
+            std.sys.Env.Test.set("EDITOR", "sed -i s/alias/other/ ${tmp.path()}/patches/series")
+            assert (q_import(root, q, "header", args) ?? 1) == 1
+            assert read_image(root, q.series, false)?.data == b"p\nother\n"
+        }
+        assert read_image(root, "patches/p", false)?.data == b"Index: file\n"
+        assert read_image(root, "patches/p~", false)?.data == b"old\n"
+    }
+}
+
 test "import reads absolute and parent-relative sources, keeps order and clears stale backups" {
     provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bquilt-import-")?

@@ -46,11 +46,21 @@ priv fn shell_completion(zsh: bool) -> str {
             break
         elif [[ $cmd == push ]]; then
             if [[ $word == --until-failure ]]; then return 0; fi
-            omit=--until-failure
+            omit="$omit --until-failure"
+            if [[ $mode != rapid ]]; then
+                case $word in
+                    --refresh-only|--refresh-only=*) mode=selected ;;
+                    --rejects-to|--rejects-to=*) mode=quilt; omit="$omit -f -m --merge --transactional --threads --leave-rejects --rejects-to --refresh --refresh-only" ;;
+                esac
+            fi
         elif [[ $cmd == check ]]; then
             case $word in
-                --prefix|--report|--json) omit=--explain ;;
-                --explain) omit='--prefix --report --json --explain' ;;
+                --json) omit="$omit --explain" ;;
+                --report) omit="$omit --explain --refresh-plan" ;;
+                --strict|--fuzz|--fuzz=*) omit="$omit --refresh-plan" ;;
+                --prefix|--profile|--profile=*|--omit-next) omit="$omit --prefix --explain --refresh-plan --profile --omit-next" ;;
+                --refresh-plan) omit="$omit --strict --report --fuzz= --prefix --explain --refresh-plan --profile --omit-next" ;;
+                --explain) omit='--prefix --report --json --explain --refresh-plan --profile --omit-next' ;;
             esac
         fi
         prev=$word
@@ -73,8 +83,8 @@ priv fn shell_completion(zsh: bool) -> str {
     }
     out.push(r#"    if [[ -z $kind ]]; then
         case "$cmd:$prev" in
-            :--quiltrc|mail:--mbox|mail:--signature|mail:--reply-to|mail:-M) kind='file' ;;
-            push:-d|push:-p|push:--directory|push:--patch-directory|setup:-d|setup:--sourcedir) kind='dir' ;;
+            :--quiltrc|add:--from|header:--template|mail:--mbox|mail:--signature|mail:--reply-to|mail:-M) kind='file' ;;
+            push:-d|push:-p|push:--directory|push:--patch-directory|push:--rejects-to|setup:-d|setup:--sourcedir) kind='dir' ;;
             push:--threads|push:-F|*:--fuzz|*:-U|*:-C) choices=() ;;
             push:-b|push:--backup) choices=(always onfail never) ;;
             push:--backup-count) choices=(all) ;;
@@ -86,7 +96,9 @@ priv fn shell_completion(zsh: bool) -> str {
             setup:--spec-filter) choices=(obs) ;;
             import:-d) choices=(o a n) ;;
             import:-P) kind='file' ;;
-            check:--explain)
+            fold:--headers) choices=(both old new edit) ;;
+            check:--profile) choices=(dpkg-source) ;;
+            check:--explain|push:--refresh-only)
                 if [[ $mode == rapid ]]; then return 0; fi
                 kind='patch'
                 patch_list=unapplied ;;
@@ -102,6 +114,7 @@ priv fn shell_completion(zsh: bool) -> str {
     out.push("                rapid:) choices=(push --help --version) ;;\n")
     out.push("                *:) choices=($COMMANDS $globals -h --help) ;;\n")
     out.push("                rapid:push) choices=(${std.text.join(rapid, " ")} -h --help) ;;\n")
+    out.push("                selected:push) choices=(-a --refresh-only -h --help) ;;\n")
     out.push("                rapid:*) return 0 ;;\n")
     out.push("                auto:push) choices=(${std.text.join(both, " ")} -h --help) ;;\n")
     for name in std.text.split_whitespace(COMMANDS) {
@@ -111,7 +124,7 @@ priv fn shell_completion(zsh: bool) -> str {
         out.push("                *:$name) choices=($choices) ;;\n")
     }
     let patches = std.text.replace(PATCH_COMMANDS, " ", "|")
-    out.push("            esac\n            if [[ $$cur != -* ]]; then\n                case $$cmd in\n")
+    out.push("            esac\n            if [[ $$cur != -* && $$mode != selected ]]; then\n                case $$cmd in\n")
     out.push("                    $patches) kind='patch' ;;\n")
     out.push(r#"                    add|remove|revert|edit|vi|diff|annotate|patches|grep|import|setup) kind='file' ;;
                 esac
@@ -168,14 +181,31 @@ complete -F _bquilt bquilt
 priv fn fish_flags(mut out: str, cmd: str, condition: str) {
     for pair in doc_options(cmd) {
         let when = condition.clone()
+        if cmd == "push" {
+            if pair.0 == "-a" || pair.0 == "--refresh-only PATCH" { when.push(" selected:push") }
+            if pair.0 is "-a" | "-q" | "-v" | "--fuzz N" | "--color[=WHEN]" | "--rejects-to DIR" { when.push(" isolated:push") }
+        }
         if pair.0 == "--until-failure" { when.push("; and test (commandline -opc)[-1] = push") }
         if cmd == "check" {
             if pair.0 == "--explain PATCH" {
-                when.push(r#"; and not string match -qr -- "^--(prefix|report|json)\$" (commandline -opc)"#)
+                when.push(r#"; and not string match -qr -- "^--(prefix|report|json|refresh-plan|profile(=.*)?|omit-next)\$" (commandline -opc)"#)
                 when.push("; and not contains -- --explain (commandline -opc)[1..-2]")
             }
-            else if pair.0 == "--report" || pair.0 == "--json" || pair.0 == "--prefix" {
+            else if pair.0 == "--report" || pair.0 == "--json" {
                 when.push("; and not contains -- --explain (commandline -opc)")
+            }
+            else if pair.0 == "--profile NAME" {
+                when.push(r#"; and not string match -qr -- "^--(explain|prefix|refresh-plan|profile=.*|omit-next)\$" (commandline -opc)"#)
+                when.push("; and not contains -- --profile (commandline -opc)[1..-2]")
+            }
+            else if pair.0 != "--strict" && pair.0 != "--fuzz=N" {
+                when.push(r#"; and not string match -qr -- "^--(explain|prefix|refresh-plan|profile(=.*)?|omit-next)\$" (commandline -opc)"#)
+            }
+            if pair.0 == "--refresh-plan" {
+                when.push(r#"; and not string match -qr -- "^--(report|strict|fuzz(=.*)?)\$" (commandline -opc)"#)
+            }
+            if pair.0 is "--strict" | "--fuzz=N" | "--report" {
+                when.push("; and not contains -- --refresh-plan (commandline -opc)")
             }
         }
         let spec = ""
@@ -187,7 +217,7 @@ priv fn fish_flags(mut out: str, cmd: str, condition: str) {
             else if name == "DIR" { spec.push(" -x -a '(__fish_complete_directories)'") }
             else if name == "FILE" || name == "MAIL" { spec.push(" -r -F") }
             else if name == "PATCH" {
-                let query = if cmd == "check" { "unapplied" } else { "series" }
+                let query = if cmd == "check" || pair.0 == "--refresh-only PATCH" { "unapplied" } else { "series" }
                 spec.push(" -x -a '(command bquilt --quilt --quiltrc - $query 2>/dev/null)'")
             }
             else { spec.push(" -x") }
@@ -197,6 +227,8 @@ priv fn fish_flags(mut out: str, cmd: str, condition: str) {
         if pair.0 == "-A --analyze ANALYSIS" { spec.push(" -a multiapply") }
         if pair.0 == "--color WHEN" { spec.push(" -a 'always auto never'") }
         if pair.0 == "--spec-filter FILTER" { spec.push(" -a obs") }
+        if pair.0 == "--headers MODE" { spec.push(" -a 'both old new edit'") }
+        if pair.0 == "--profile NAME" { spec.push(" -a dpkg-source") }
         if pair.0 == "-T FORMAT" { spec.push(" -a ps") }
         if pair.0 == "--edge-labels LABELS" { spec.push(" -a files") }
         if pair.0 == "-p LEVEL" { spec.push(" -a '0 1 ab'") }
@@ -216,6 +248,14 @@ priv fn fish_completion() -> str {
             if test "$word" = --until-failure
                 set cmd preview
                 break
+            end
+            if test $mode != rapid
+                switch $word
+                    case --refresh-only '--refresh-only=*'
+                        set mode selected
+                    case --rejects-to '--rejects-to=*'
+                        set mode isolated
+                end
             end
             continue
         end
@@ -251,7 +291,7 @@ complete -c bquilt -n '__bquilt_at completions' -f -a 'bash zsh fish'
         out.push("complete -c bquilt -n '__bquilt_at auto:. quilt:. man' -f -a $name -d '${info.0}'\n")
         fish_flags(mut out, name, "__bquilt_at auto:$name quilt:$name")
     }
-    out.push("complete -c bquilt -n '__bquilt_at $PATCH_COMMANDS' -f -a '(command bquilt --quilt --quiltrc - series 2>/dev/null)'\n")
+    out.push("complete -c bquilt -n '__bquilt_at $PATCH_COMMANDS; and not __bquilt_at selected:push' -f -a '(command bquilt --quilt --quiltrc - series 2>/dev/null)'\n")
     out
 }
 

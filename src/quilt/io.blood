@@ -229,6 +229,21 @@ priv fn qread(root: std.os.DirFd, path: [u8]) -> Vec<u8>
     qio_filter(tool, path, image.data, true)?
 }
 
+priv fn qio_protect_sources(root: std.os.DirFd, q: Q, path: [u8], backup: [u8])
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
+    let seen = false
+    for name in q.names {
+        let source = qpatch(q, name)
+        if !seen && std.bytes.eq(source, path) { seen = true; continue }
+        let target = qio_resolve(root, source, .Read)?
+        if stack_overlap(target.path, path) || (backup.len() != 0 &&
+           (stack_overlap(source, backup) || stack_overlap(target.path, backup))) {
+            fail Problem { message: "Edit would change another patch", path: move source }
+        }
+    }
+}
+
 priv fn qwrite(root: std.os.DirFd, path: [u8], data: [u8])
     needs { std.os.Libc, Posix, std.sys.Process } fails { Problem, std.os.Errno, std.sys.IoError }
 {

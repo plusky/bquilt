@@ -94,12 +94,21 @@ the next patch. Even `push -a` advances the stack one patch at a time.
 its edits in memory. An unmatched hunk can produce a reject file. By
 default the failed patch leaves the stack position unchanged. With `-f`,
 bquilt can save the matching hunks and mark the patch for `refresh`.
+[`--rejects-to`](../src/quilt/rejects.blood) collects failed text hunks
+during staging, before the reverse check. One directory rename publishes
+the numbered rejects and their manifest together.
 
 `qpush_commit` saves the originals under `.pc/<patch>/` before changing
 the working files. It updates the applied list last. If a write fails,
 `qpush_undo` attempts to restore the files already changed. `pop` uses
 the backups to recover prior contents. `diff` and `refresh` use the
 same history to distinguish edits to different patches.
+
+[`fold --next`](../src/quilt/commands/fold.blood) replays the top patch
+from its backups, checks the working files and stages the next patch.
+It [verifies the combined diff](../src/quilt/commands/fold_patch.blood)
+against those originals before replacing the top patch. Files first
+touched by the incoming patch need new backups under the top patch.
 
 Adding or deleting a text file needs just one unified diff hunk. For
 files up to 1 MiB, [`diff` and `refresh`](../src/quilt/commands/diff.blood)
@@ -160,8 +169,10 @@ written in total. Replacing the list every time would write 500,500.
 ### Transactional push
 
 `push --transactional`, `recover` and `reorder --apply` take an exclusive
-advisory lock on the working directory. Other stack commands take a shared
-lock. Only `doctor` and `recover` allow a pending journal. Locking
+advisory lock on the working directory. The same lock protects `add --apply`,
+`fold --next --apply`, template editing, `refresh --record-exec` writes,
+`push --refresh-only` and `push --rejects-to`. Other stack commands take
+a shared lock. Only `doctor` and `recover` allow a pending journal. Locking
 the directory lets `doctor` and `check` inspect an uninitialized tree
 without creating `.pc`. Keep external tools idle until a transaction
 finishes or recovery completes.
@@ -188,6 +199,12 @@ restoring the first backup of each changed file. It sets modification
 times on staged regular files before replacing the targets. It keeps the backups
 until the original files and log are in place, so an interrupted
 [rollback](../src/quilt/transaction.blood) can resume.
+
+[`push --refresh-only`](../src/quilt/commands/refresh_plan.blood) compares
+two in-memory trees after each patch: the original series and a zero-fuzz
+replay with the proposed replacements. The push uses the journal above.
+Patch files are replaced last, with the original inodes kept for rollback
+on write errors. The journal does not cover those source replacements.
 
 For regular files of at least 64 KiB, bquilt tries `FICLONE` on Btrfs
 and XFS to share data extents with the per-patch backup. It reads the

@@ -9,7 +9,7 @@ bquilt [--quilt | --rapid] [--quiltrc FILE] COMMAND [OPTIONS]
 
 ```console
 $ bquilt --quilt push -h
-Usage: bquilt push [-afqvm] [--merge[=diff3]] [--fuzz=N] [--refresh] [--leave-rejects] [--color[=WHEN]] [--threads N|--transactional] [N|PATCH] | --until-failure
+Usage: bquilt push [-afqvm] [--merge[=diff3]] [--fuzz=N] [--refresh] [--leave-rejects|--rejects-to DIR] [--color[=WHEN]] [--threads N|--transactional] [N|PATCH] | -a --refresh-only PATCH... | --until-failure
 $ bquilt pop -h
 Usage: bquilt pop [-afRqv] [--refresh] [N|PATCH]
 ```
@@ -24,7 +24,7 @@ Usage: bquilt pop [-afRqv] [--refresh] [N|PATCH]
 
 | Condition, in order | Workflow |
 |---|---|
-| `--transactional` or `--until-failure` | Quilt |
+| `--transactional`, `--until-failure`, `--refresh-only` or `--rejects-to` | Quilt |
 | `-d` / `--directory` or `-p` / `--patch-directory` | Rapid |
 | `.pc/.version` or a nonempty `QUILT_PC`, `QUILT_PATCHES` or `QUILT_SERIES` | Quilt |
 | `series` in the current directory | Rapid |
@@ -66,6 +66,12 @@ Stored patch and series paths take priority when reopening a stack.
 See [compatibility notes](compatibility.md#gnu-quilt-069) for the
 supported configuration and setup syntax.
 
+The new 0.1.5 options below require explicit arguments. bquilt ignores
+the command's `QUILT_<COMMAND>_ARGS` if either the command line or that
+variable requests one of these extensions. This keeps defaults from
+authorizing a write, selecting other patches or forcing a failed push.
+Pass the same formatting flags when previewing and saving.
+
 ### Create, refresh and undo a patch
 
 Run this example in an empty directory. `add` records the original file,
@@ -91,6 +97,95 @@ shows the last applied patch. Use `push --leave-rejects` to inspect
 rejected hunks. With `push -f`, resolve rejects and run `refresh`
 before continuing. Use `push --merge` or `push --merge=diff3` to merge
 overlapping changes.
+
+### Track a file after editing
+
+```sh
+bquilt add --new scripts/build             # Preview creation
+bquilt add --new --apply scripts/build
+bquilt refresh
+```
+
+Use `--new` only if the file really was absent: **pop will remove it**.
+For an existing file, supply an original that matches the tree just
+before this patch. bquilt cannot reconstruct the old bytes from the edit.
+
+```sh
+bquilt add --from original/Makefile Makefile
+bquilt add --from original/Makefile --apply Makefile
+bquilt refresh
+```
+
+Both forms preview by default. `--apply` records the baseline in the
+top patch and leaves the working files as you wrote them. Use untracked,
+nonempty regular text files inside the tree, without other hard links.
+`--new` can register several files together. `--from` takes one original
+and one edited file. Use `refresh --record-exec` if their executable bits
+differ. If you already ran ordinary `add`, save your edits separately
+before using `remove`: it restores the backup. A snapshot only covers
+previously tracked files.
+
+### Record executable changes
+
+```sh
+bquilt add scripts/build
+chmod +x scripts/build
+bquilt diff --record-exec
+bquilt refresh --record-exec --preview
+bquilt refresh --record-exec
+```
+
+Use `--record-exec` to include a change between `0644` and `0755` on
+an existing regular file, even when its contents are identical. Git
+mode lines record executability. They cannot represent arbitrary Unix
+permissions or ACLs. `refresh --preview` writes the proposed patch,
+including the header, to stdout, before compression. It leaves the saved
+patch untouched. Use a local patch file when refreshing and omit `-z`
+with either option. For `diff --record-exec`, also omit `-R`,
+`--snapshot`, `--combine` and `--diff`.
+
+Quilt uses an empty backup for a missing file. If you add text and an
+executable bit to an originally empty, non-executable file, the backup
+alone cannot distinguish that edit from creating a new file. Check for
+`new file mode` in the preview before saving.
+
+### Start a patch header
+
+```sh
+bquilt header -e --template packaging/header.txt
+bquilt header -e --dep3 fix.patch
+```
+
+Choose one template when editing an empty header. `--dep3` supplies
+Debian patch fields; fill in the author, date and other relevant fields
+before saving. `--template` reads a regular file inside the working tree.
+Shell commands and variables in that text stay literal. If the patch
+already has a header, the editor opens that header instead. A failed
+editor or empty result cancels the edit.
+
+### Combine adjacent patches
+
+```sh
+bquilt fold --next --headers=both
+bquilt fold --next --headers=both --apply
+```
+
+Put the first patch on top and leave the second unapplied. Review the
+combined patch and series change. `both` keeps both headers by default;
+`old` keeps the top header and `new` keeps the incoming one. `edit`
+previews both headers and opens them together in `$EDITOR` on `--apply`.
+Empty output or a failed editor cancels the fold. With
+`--apply`, bquilt folds the incoming changes into the top patch and
+removes the incoming entry from the series. Its patch file stays on
+disk. Pop now undoes both sets of edits. Without `--next`, `fold`
+continues to read a patch from standard input.
+
+Use a clean top and local patch files. Both entries must have the same
+strip level (`-p0` or `-p1`), direction, directory, whitespace and
+empty-file options. bquilt refuses binary patches, hard-linked inputs,
+unsafe links, ambiguous empty originals and an empty combined diff.
+Reported write failures roll back. Back up the stack before folding:
+`recover` cannot undo an interrupted fold.
 
 ### Check a series before pushing
 
@@ -144,6 +239,66 @@ dependency list alone is insufficient reason to reorder the series.
 With `--prefix`, the extra `prefix` object contains `count` (excluding
 already applied patches), `stop_index` (`null` on success) and
 `independent` (one-based series indices, in order).
+
+### Check Debian patches
+
+```sh
+QUILT_PATCHES=debian/patches bquilt check --profile=dpkg-source --json
+```
+
+The `dpkg-source` profile checks pending patches in the forward direction
+with `-p1` and zero fuzz. It ignores `QUILT_PATCH_OPTS` and warns about
+series options it ignores, edits under `debian/` and offsets. Use
+`--strict` to fail on warnings. A match with an offset can still match
+all context. When a hunk fails, bquilt tries up to two lines of fuzz
+for diagnosis only. A relaxed match stays a failure.
+
+`--json` adds `profile`, `profile_note` and, where applicable, patch
+`ignored_series_options`, file `debian_target` and hunk `forbidden_fuzz`.
+Run the real package build too: the check cannot reproduce the source
+unpack, packaging overlay or build rules.
+
+### Try omitting the next patch
+
+```sh
+bquilt check --omit-next
+```
+
+Preview the removal of the first unapplied entry and simulate the
+rest in order. The applied prefix, patch sources, series and working
+tree stay unchanged. Even a clean replay and a successful reverse
+match cannot establish that the change was merged upstream.
+
+`--json` adds `omitted` with the original `index`, `name`, `series`,
+line number `line` and exact `removed_line` bytes. The summary excludes
+this entry; subsequent patches retain their original indices. Both
+`--omit-next` and `--profile` accept `--report`, `--json` and `--strict`.
+Choose just one of these two modes, `--prefix` or `--explain`.
+
+### Refresh selected patches
+
+```sh
+bquilt check --refresh-plan
+bquilt push -a --refresh-only fix.patch
+```
+
+`check --refresh-plan` shows exact, offset and fuzzy matches and stops
+at the first blocker. Review the proposed ranges, context and edits,
+especially for fuzzy matches. Add `--json` for the proposed `replacement`
+bytes and the first blocked `stop_index` (or `null`). File labels,
+timestamps, paths, modes and patch headers stay intact.
+
+Repeat `--refresh-only PATCH` for each distinct, exact unapplied name.
+Include every patch that needs fuzz. bquilt verifies that the entire
+pending series replays with zero fuzz to the same result before writing.
+It computes each replacement at that patch's position in the series.
+Unselected sources keep their original bytes. Use local, unlinked
+patches. Rewrites need uncompressed unified diffs with one section per
+file. Ordinary `push -a --refresh` refreshes every patch.
+
+Keep a copy of the patch directory. An ordinary failure rolls back the
+push and source replacements. After a process interruption, `recover`
+restores the working files and stack; check the patch sources separately.
 
 ### Inspect stack health
 
@@ -214,6 +369,25 @@ in series order, with an original for every file changed by each patch.
 If two patches edit one file, popping the second restores the result of
 the first. A failed patch stops the push at the same point as a serial
 run. The default is one worker. `--refresh` always runs serially.
+
+### Collect rejects from one push
+
+```sh
+bquilt push -a --rejects-to run-1
+```
+
+Choose an unused relative path with an existing parent inside the
+working tree. If text hunks fail, read `run-1/manifest.json`. It records
+`patch`, `reverse` and a `rejects` array. Each entry gives the `target`,
+numbered `.rej` file and `hunks` with their original `number` and
+diagnostic `line`. Names use the same byte encoding as `check --json`.
+Existing `.rej` files stay untouched. Successful earlier patches remain
+applied and the failed patch stays pending. Fix it and retry with a new
+directory. A clean push, parse error or binary-only failure creates no
+report.
+
+Use local patch sources and a serial push. Omit `-f`, `--leave-rejects`,
+`--merge`, `--transactional`, `--refresh` and `--refresh-only`.
 
 ### Recover an interrupted push
 
@@ -314,7 +488,8 @@ The [installed manuals and completions](install.md#manuals-and-shell-completions
 come from the same executable. `man bquilt-push` covers both workflows.
 For workflow-specific suggestions, type `bquilt --quilt push --` or
 `bquilt --rapid push --` and press Tab. After `bquilt check --explain`
-and a space, Tab suggests unapplied patches. Completion calls `series` or
+or `bquilt push -a --refresh-only` and a space, Tab suggests unapplied
+patches. Completion calls `series` or
 `unapplied` with `--quiltrc -`, so it skips configuration files. Both queries
 can read a top-level `series` and `.pc/applied-patches` after a rapid push.
 With bquilt 0.1.4, type the patch name yourself after a rapid push.

@@ -3,17 +3,17 @@ namespace bquilt
 priv const COMMANDS: str = "add annotate applied check completions delete diff doctor edit files fold fork graph grep header import mail man new next patches pop previous push recover refresh remove rename reorder revert series setup snapshot top unapplied upgrade vi"
 
 priv fn manual_entry(cmd: str) -> (str, str, str) {
-    if cmd == "add" { return ("track files in a patch", "Save the current contents before editing. A file that does not exist yet can be added before creating it.", "add src/file.c") }
+    if cmd == "add" { return ("track files in a patch", "Save the current contents before editing. If you already wrote the file, preview its creation with --new or supply a known original with --from. Review the diff before repeating with --apply, then run refresh.", "add --new scripts/build") }
     if cmd == "annotate" { return ("show which patch introduced each line", "Read the file history through the selected patch. The numbers next to lines refer to the patch list.", "annotate src/file.c") }
     if cmd == "applied" { return ("list applied patches", "Print the applied prefix of the series, optionally through PATCH.", "applied") }
     if cmd == "check" { return ("simulate the unapplied series", "Try the remaining patches in order without changing files or stack metadata. Report offsets, fuzz, ambiguous hunk matches, failed patches and patches blocked by earlier failures. The redundancy check is a heuristic. Review a flagged patch before dropping it.", "check --strict --report --fuzz=0") }
-    if cmd == "completions" { return ("generate shell completions", "Write a completion script to standard output. Save it as bquilt for Bash, _bquilt for Zsh or bquilt.fish for Fish in the shell completion directory. Patch names come from series or unapplied with --quiltrc - to skip configuration files. For check --explain, only unapplied patches are suggested.", "completions bash > bquilt.bash") }
+    if cmd == "completions" { return ("generate shell completions", "Write a completion script to standard output. Save it as bquilt for Bash, _bquilt for Zsh or bquilt.fish for Fish in the shell completion directory. Patch names come from series or unapplied with --quiltrc - to skip configuration files. For check --explain and push --refresh-only, only unapplied patches are suggested.", "completions bash > bquilt.bash") }
     if cmd == "delete" { return ("remove a patch from the series", "Default to the top patch. Restore its saved files before removing the entry. The patch file stays on disk unless requested otherwise.", "delete -n") }
     if cmd == "diff" { return ("show changes in tracked files", "Compare the working files with their backups. By default show changes belonging to the top patch. Limit the output by naming files.", "diff -z") }
     if cmd == "doctor" { return ("diagnose stack inconsistencies", "Check the series and quilt metadata for inconsistencies. Report problems without changing the stack or working files.", "doctor --json") }
     if cmd == "edit" || cmd == "vi" { return ("track files and open an editor", "Add files to the top patch before editing them. Run refresh to record the edits.", "$cmd src/file.c") }
     if cmd == "files" { return ("list files touched by patches", "Default to the top patch. Use a patch name to inspect an earlier patch.", "files -al") }
-    if cmd == "fold" { return ("apply a diff to the top patch", "Read a patch from standard input. Its changes become part of the working files. Review them with diff before running refresh.", "fold -p1 < fix.patch") }
+    if cmd == "fold" { return ("apply a diff to the top patch", "Read a patch from standard input, then review the changes with diff before running refresh. With --next, preview a combined patch and series change for the clean top and the next unapplied patch.", "fold --next --headers=both") }
     if cmd == "fork" { return ("work on a copy of the top patch", "Replace the top entry with a copy under a new name. Leave the original patch file available for comparison.", "fork revised.patch") }
     if cmd == "graph" { return ("show patch dependencies", "Write a Graphviz graph of dependencies to standard output. By default dependencies reflect files modified in common.", "graph --all --reduce") }
     if cmd == "grep" { return ("search the source tree", "Pass the pattern and options to grep. With no file operands, search the tree while excluding patch and backup directories.", "grep -n CONFIG_DEBUG") }
@@ -28,7 +28,7 @@ priv fn manual_entry(cmd: str) -> (str, str, str) {
     if cmd == "previous" { return ("print the preceding patch", "Show the entry immediately before PATCH or the top patch.", "previous") }
     if cmd == "push" { return ("apply patches from the series", "Apply the next patch, a count of patches or all entries through PATCH. Quilt mode saves reversible backups and defaults to fuzz 2. Rapid mode defaults to fuzz 0 and saves backups only on failure.", "--quilt push -a --threads 4") }
     if cmd == "recover" { return ("roll back an interrupted transactional push", "Use the undo journal from push --transactional to restore the stack and working files. Use the same build and configuration as for the push. Recovery stops if a file no longer matches the journal. The journal cannot guarantee recovery after power loss.", "recover") }
-    if cmd == "refresh" { return ("record tracked edits in a patch", "Regenerate PATCH or the top patch from its backups and the tracked files. Check the changes with diff before refreshing.", "refresh --no-timestamps") }
+    if cmd == "refresh" { return ("record tracked edits in a patch", "Regenerate PATCH or the top patch from its backups and the tracked files. Review the proposed patch with --preview, then repeat without --preview to save it.", "refresh --preview --record-exec") }
     if cmd == "remove" { return ("stop tracking files in a patch", "Restore the files from their backups and remove them from the patch. This discards changes made since add.", "remove src/file.c") }
     if cmd == "rename" { return ("change the name of a patch", "Rename the patch file and its entries in the stack. Default to the top patch.", "rename revised.patch") }
     if cmd == "reorder" { return ("propose a new order for unapplied patches", "Move clean, independent patches ahead of failures, preserving relative order within each group. By default, print the proposal without writing files. The applied prefix, patch files and working files stay unchanged even with --apply.", "reorder") }
@@ -74,6 +74,9 @@ priv fn doc_options(cmd: str) -> Vec<(str, str)> {
         ("--fuzz=N", "Set the maximum fuzz factor for the simulation."),
         ("--prefix", "Show the longest clean prefix of the unapplied series and any later independent patches that pass."),
         ("--explain PATCH", "Explain the result for one unapplied patch in plain text. Incompatible with --prefix, --report and --json."),
+        ("--refresh-plan", "Preview line ranges, context and edits in series order. Stops at the first blocker. Add --json for replacement bytes. Review offsets and fuzz before selecting patches with push -a --refresh-only PATCH."),
+        ("--omit-next", "Show the series change and simulate the remaining patches without the next entry. This cannot prove the patch was merged upstream."),
+        ("--profile NAME", "Use dpkg-source to check Debian 3.0 (quilt) assumptions, including -p1, zero fuzz and edits under debian/. Still run the package build."),
     ] }
     if cmd == "doctor" { return [("--json", "Write the findings as machine-readable JSON to standard output.")] }
     if cmd == "reorder" { return [("--apply", "Write the proposed order to the series file only after validation succeeds.")] }
@@ -88,7 +91,9 @@ priv fn doc_options(cmd: str) -> Vec<(str, str)> {
         ("--transactional", "Keep an undo journal for the entire serial push. Incompatible with -f, --leave-rejects, --refresh and parallel staging."),
         ("--until-failure", "Run check --prefix without applying patches or writing files. Use alone, without other push options or operands."),
         ("--leave-rejects", "Write failed hunks to reject files."),
+        ("--rejects-to DIR", "On failed text hunks, write numbered rejects and manifest.json under a new relative directory. Use an existing parent and local patches. Requires a serial push without force, merge, --leave-rejects, refresh or a transaction."),
         ("--refresh", "Refresh patches after applying them."),
+        ("--refresh-only PATCH", "With -a, repeat for each exact unapplied name, including every patch needing fuzz. Rewrites local uncompressed unified diffs after a zero-fuzz replay. Review check --refresh-plan first. Keep a copy of patch sources: recover only restores the working files and stack."),
         ("--color[=WHEN]", "Choose always, auto or never."),
     ] }
     if cmd == "pop" { return [
@@ -101,7 +106,13 @@ priv fn doc_options(cmd: str) -> Vec<(str, str)> {
     if cmd == "man" { return [("--list", "List the available command pages, one name per line.")] }
     if cmd == "new" { return [("-p N", "Record the strip level for this patch.")] }
     if cmd == "delete" { return [("-n", "Delete the next unapplied patch."), ("-r", "Also remove the patch file."), ("--backup", "Keep a backup when removing the patch file.")] }
-    if cmd == "add" || cmd == "annotate" || cmd == "remove" || cmd == "rename" || cmd == "revert" {
+    if cmd == "add" { return [
+        ("-P PATCH", "Select PATCH instead of the top patch for ordinary add."),
+        ("--new", "Preview untracked files you know were absent. Popping the patch will remove them."),
+        ("--from FILE", "Preview one edited file against the original bytes in FILE. Both forms require nonempty regular text files inside the tree without other hard links."),
+        ("--apply", "Register the absent or supplied original in the top patch. Keep the working files intact."),
+    ] }
+    if cmd == "annotate" || cmd == "remove" || cmd == "rename" || cmd == "revert" {
         return [("-P PATCH", "Select PATCH instead of the top patch.")]
     }
     if cmd == "series" || cmd == "patches" { return [("-v", "Show patch status."), ("--color[=WHEN]", "Choose always, auto or never.")] }
@@ -112,7 +123,12 @@ priv fn doc_options(cmd: str) -> Vec<(str, str)> {
         ("-P NAME", "Choose the imported patch name."), ("-f", "Replace an existing patch."),
         ("-d MODE", "Use the old header (o), both headers (a) or the new header (n)."),
     ] }
-    if cmd == "fold" { return [("-R", "Reverse the patch."), ("-q", "Reduce output."), ("-f", "Keep successful hunks on failure."), ("-p N", "Strip N path components.")] }
+    if cmd == "fold" { return [
+        ("-R", "Reverse the patch."), ("-q", "Reduce output."), ("-f", "Keep successful hunks on failure."), ("-p N", "Strip N path components."),
+        ("--next", "Preview a clean top and the next patch. Requires local sources and matching strip level (0 or 1), direction and directory."),
+        ("--headers MODE", "With --next, choose both (default), old for the top patch, new for the incoming patch or edit to open both headers in the editor on --apply. Empty output cancels the fold."),
+        ("--apply", "With --next, save the combined patch and remove the next series entry. Keep its patch file."),
+    ] }
     if cmd == "diff" || cmd == "refresh" {
         let flags: Vec<(str, str)> = [
             ("-p LEVEL", "Choose path prefix level 0 or 1, or ab for Git paths."),
@@ -120,6 +136,7 @@ priv fn doc_options(cmd: str) -> Vec<(str, str)> {
             ("-c", "Use context format."), ("-C N", "Use context format with N lines of context."),
             ("--no-timestamps", "Omit file timestamps."), ("--no-index", "Omit Index headers."),
             ("--sort", "Sort paths before generating the diff."),
+            ("--record-exec", "Record changes between 0644 and 0755 on existing regular files as Git mode lines. Omit -z. Use a local patch file when refreshing."),
         ]
         if cmd == "diff" {
             flags.append_move([
@@ -131,6 +148,7 @@ priv fn doc_options(cmd: str) -> Vec<(str, str)> {
         } else {
             flags.append_move([
                 ("-z[NAME]", "Put additional changes in a new patch."), ("-f", "Allow refresh with shadowed files."),
+                ("--preview", "Write the proposed patch, including the header, to standard output without saving it."),
                 ("--diffstat", "Update the diffstat in the header."), ("--backup", "Keep the old patch as a backup."),
                 ("--strip-trailing-whitespace", "Strip trailing whitespace from added lines."),
             ])
@@ -139,6 +157,8 @@ priv fn doc_options(cmd: str) -> Vec<(str, str)> {
     }
     if cmd == "header" { return [
         ("-a", "Append text."), ("-r", "Replace the header."), ("-e", "Open the header in an editor."),
+        ("--template FILE", "With -e, start an empty header with literal text from FILE."),
+        ("--dep3", "With -e, start an empty header with Debian DEP-3 fields."),
         ("--backup", "Keep the old patch as a backup."), ("--strip-diffstat", "Remove the diffstat."),
         ("--strip-trailing-whitespace", "Strip trailing whitespace from the header."),
     ] }
@@ -203,7 +223,8 @@ Rapid mode applies large series to independent files concurrently.
 .PP
 An explicit workflow flag takes precedence over the executable name.
 The names quilt and rapidquilt select their respective workflows.
-For bquilt push, \-\-transactional selects quilt mode.
+For bquilt push, \-\-transactional, \-\-until\-failure, \-\-refresh\-only
+and \-\-rejects\-to select quilt mode.
 Otherwise directory options select rapid mode.
 Quilt metadata or configured quilt paths select quilt mode.
 Otherwise a series in the current directory selects rapid mode,

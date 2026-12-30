@@ -20,7 +20,7 @@ test "rapid push directory values cannot select quilt or end option parsing" {
     provide { std.sys.Env.Test, std.os.Libc } {
         std.sys.Env.TestControl.set("QUILT_PC", ".pc")
         for flag in ["-d", "--directory", "-p", "--patch-directory", "-avd", "-qp"] {
-            for path in ["--transactional", "--until-failure", "--threads", "--"] {
+            for path in ["--transactional", "--until-failure", "--threads", "--refresh-only=B", "--rejects-to", "--"] {
                 std.sys.Env.TestControl.clear_args()
                 for word in ["push", flag.clone(), path.clone(), "--threads", "1"] {
                     std.sys.Env.TestControl.push_arg(word)
@@ -29,6 +29,16 @@ test "rapid push directory values cannot select quilt or end option parsing" {
                 std.sys.Env.TestControl.push_arg("--transactional")
                 assert detect(std.os.args_bytes())? == .Quilt
             }
+        }
+    }
+}
+
+test "selective refresh and isolated rejects select quilt even for a top-level series" {
+    provide { std.sys.Env.Test, std.os.Libc } {
+        for flag in ["--refresh-only=B", "--refresh-only", "--rejects-to=out", "--rejects-to"] {
+            std.sys.Env.TestControl.clear_args()
+            for word in ["push", "-d", "tree", flag.clone()] { std.sys.Env.TestControl.push_arg(word) }
+            assert detect(std.os.args_bytes())? == .Quilt
         }
     }
 }

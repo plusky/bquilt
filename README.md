@@ -26,6 +26,19 @@ Neither tool needs to be installed.
 `check`, `doctor` and the default `reorder` are read-only. Before applying
 a proposed order, review dependencies across files that bquilt cannot infer.
 
+### New in 0.1.5 development
+
+| Task | Start with | Next step |
+|---|---|---|
+| [Track a file after editing](docs/cli.md#track-a-file-after-editing) | `bquilt add --new script` or `bquilt add --from original file` | Review the diff, repeat with `--apply`, then refresh. |
+| [Record a chmod](docs/cli.md#record-executable-changes) | `bquilt refresh --record-exec --preview` | Omit `--preview` to save the patch with Git mode lines. |
+| [Refresh selected patches](docs/cli.md#refresh-selected-patches) | `bquilt check --refresh-plan` | `bquilt push -a --refresh-only fix.patch` keeps other patches intact. |
+| [Separate this run's rejects](docs/cli.md#collect-rejects-from-one-push) | `bquilt push -a --rejects-to run-1` | Inspect the failed hunks and JSON manifest. |
+| [Combine adjacent patches](docs/cli.md#combine-adjacent-patches) | `bquilt fold --next --headers=both` | Review the combined diff and series change, then repeat with `--apply`. |
+| [Seed an empty header](docs/cli.md#start-a-patch-header) | `bquilt header -e --dep3` | Use `--template FILE` for project-specific text. |
+| [Check Debian patch assumptions](docs/cli.md#check-debian-patches) | `bquilt check --profile=dpkg-source` | Review the warnings before running the package build. |
+| [Try omitting a patch](docs/cli.md#try-omitting-the-next-patch) | `bquilt check --omit-next` | Inspect the remaining series without editing it. |
+
 ## Install
 
 Download a [Linux release](https://github.com/plusky/bquilt/releases/latest)
@@ -54,6 +67,9 @@ bquilt completions bash       # Print the script; also accepts zsh or fish
 
 Use quilt mode when you want to review, refresh or undo individual
 patches. Add each file **before** editing it.
+If you already edited a file, ordinary `add` will save the edited bytes
+as the original. Use [an explicit original](docs/cli.md#track-a-file-after-editing)
+in that case.
 
 ```sh
 bquilt new fix-build.patch

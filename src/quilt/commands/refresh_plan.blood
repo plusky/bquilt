@@ -1,0 +1,459 @@
+namespace bquilt
+
+@derive(Copy, std.Json)
+priv struct RefreshChanges {
+    ranges: bool = false,
+    context: bool = false,
+    edits: bool = false,
+}
+
+priv struct RefreshEdit {
+    path: Vec<u8>,
+    before: QTxStamp,
+    after: QTxStamp,
+    existed: bool,
+    exists: bool,
+}
+
+priv struct RefreshStep {
+    entry: Entry = Entry { name: [] },
+    opt: QPush = QPush {},
+    source: QTxStamp = QTxStamp { mode: 0, digest: [] },
+    changes: RefreshChanges = RefreshChanges {},
+    replacement: Vec<u8> = [],
+    edits: Vec<RefreshEdit> = [],
+    status: str = "exact",
+}
+
+priv struct RefreshPlan {
+    json: bool = false,
+    selected: Vec<bool> = [],
+    steps: Vec<RefreshStep> = [],
+}
+
+priv fn refresh_selection(q: Q, args: [Vec<u8>]) -> Vec<bool> fails { Problem } {
+    let selected = Vec.filled(q.names.len(), false)
+    let all = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].view_of()
+        i += 1
+        if std.bytes.eq(arg, "-a") && !all { all = true; continue }
+        let name = if arg.starts_with("--refresh-only=") { arg[15..] }
+            else if std.bytes.eq(arg, "--refresh-only") && i < args.len() && !args[i].view_of().starts_with("-") {
+                i += 1
+                args[i - 1].view_of()
+            } else { fail Problem { message: "Expected -a and --refresh-only=PATCH", path: bytes(arg) } }
+        let index = qindex(q.names, name)
+        if index == q.names.len() || index < q.applied.len() || selected[index] {
+            fail Problem { message: "Expected a distinct unapplied patch name", path: bytes(name) }
+        }
+        selected[index] = true
+    }
+    if !all || !selected.contains(true) { fail Problem { message: "Usage: bquilt push -a --refresh-only=PATCH ..." } }
+    selected
+}
+
+priv fn refresh_changed(path: [u8]) -> Problem {
+    Problem { message: "Input changed during selective refresh", path: bytes(path) }
+}
+
+priv fn refresh_parse(data: [u8], step: RefreshStep) -> Patch fails { Problem } {
+    let patch = qparse(data, step.entry.strip) catch {
+        BadPatch { at, reason } => fail Problem { message: "$reason at byte $at", path: step.entry.name.clone() },
+    }
+    qscope_patch(mut patch, step.opt.directory)
+    patch
+}
+
+// Keep the original hunk width, including any ignored context still present at the file boundaries.
+priv fn refresh_hunk(mut out: Vec<u8>, mut changes: RefreshChanges, heading: [u8], h: Hunk, p: Placement,
+                     reverse: bool, data: [u8], lines: [u64], removed: u64, added: u64) fails { Problem }
+{
+    let before = if reverse { h.after.view_of() } else { h.before.view_of() }
+    let start = sub_floor(p.line, p.skip)
+    let left = sub_floor(p.skip, p.line)
+    let right = sub_floor(p.line + before.len() - p.skip, lines.len() - 1)
+    if left > h.prefix || right > h.suffix || start + added < removed {
+        fail Problem { message: "Cannot place refreshed context" }
+    }
+    let next = start + added - removed
+    let old = if reverse { next } else { start }
+    let new = if reverse { start } else { next }
+    let drop = left + right
+    if old != h.old_line || new != h.new_line || drop != 0 {
+        changes.ranges = true
+        let suffix = heading.find(4, heading.len(), " @")
+        if suffix == heading.len() { fail Problem { message: "Invalid unified hunk header" } }
+        out.push_str("@@ -")
+        qreject_range(mut out, old, h.before.len() - drop)
+        out.push_str(" +")
+        qreject_range(mut out, new, h.after.len() - drop)
+        out.push_bytes(heading[suffix..])
+    } else { out.push_bytes(heading) }
+    let at: u64 = 0
+    for i in 0..before.len() {
+        let span = before[i]
+        let missing = i < left || i >= before.len() - right
+        let n = start + sub_floor(i, left)
+        if !missing && qm_equal(h, span, data, lines, n) { continue }
+        let begin = if span.start == 0 || h.text[span.start - 1] == '\n' { span.start } else { span.start - 1 }
+        let tag = if begin == span.start { ' ' } else { h.text[begin] }
+        if begin < at || (tag != ' ' && tag != (if reverse { '+' } else { '-' })) {
+            fail Problem { message: "Invalid unified hunk body" }
+        }
+        if tag == ' ' { changes.context = true } else { changes.edits = true }
+        out.push_bytes(h.text[at..begin])
+        if !missing { write_line(mut out, tag, data[lines[n]..lines[n + 1]]) }
+        at = line_end(h.text, span.start)
+        if at < h.text.len() && h.text[at] == '\\' { at = line_end(h.text, at) }
+    }
+    out.push_bytes(h.text[at..])
+}
+
+// Splice only parsed unified hunks. File labels, timestamps, Git metadata and prose stay verbatim.
+priv fn refresh_generate(input: [u8], patch: Patch, report: CheckPatch, before: CheckTree, mut step: RefreshStep)
+    fails { Problem }
+{
+    let at = patch.header.len()
+    let out = bytes(input[..at])
+    let reverse = step.entry.reverse
+    for i in 0..patch.files.len() {
+        let file = patch.files[i]
+        if file.hunks.is_empty() { continue }
+        let detail = report.files[i]
+        let path = detail.path
+        for earlier in report.files[..i] {
+            if earlier.path == path || earlier.rename_to == path {
+                fail Problem { message: "Cannot refresh repeated file sections", path: path.clone() }
+            }
+        }
+        let .Some(id) = before.ids.index_of_slice_opt(path) else { fail refresh_changed(path) }
+        let data = before.files[id].image.data.view_of()
+        let lines = line_offsets(data)
+        let removed: u64 = 0
+        let added: u64 = 0
+        for j in 0..file.hunks.len() {
+            let h = file.hunks[j]
+            let begin = at
+            while at < input.len() && !input[at..].starts_with("@@ -") { at = line_end(input, at) }
+            let end = line_end(input, at)
+            if at == input.len() || !input[end..].starts_with(h.text) {
+                fail Problem { message: "Selective refresh requires unified hunks", path: path.clone() }
+            }
+            out.push_bytes(input[begin..at])
+            refresh_hunk(mut out, mut step.changes, input[at..end], h, detail.hunks[j].place,
+                         reverse, data, lines, removed, added)?
+            removed += if reverse { h.after.len() } else { h.before.len() }
+            added += if reverse { h.before.len() } else { h.after.len() }
+            at = end + h.text.len()
+        }
+    }
+    out.push_bytes(input[at..])
+    if !std.bytes.eq(input, out) { step.replacement = move out }
+}
+
+// Pop infers absence from an empty backup and the patch's creation metadata.
+priv fn refresh_backups(tree: CheckTree, step: RefreshStep, patch: Patch)
+    needs { std.sys.Random } fails { Problem, std.sys.IoError }
+{
+    let plan = PopPlan { ids: std.SecureMap.new()? }
+    for edit in step.edits {
+        let .Some(id) = tree.ids.index_of_slice_opt(edit.path) else { fail refresh_changed(edit.path) }
+        let exists = !tree.files[id].image.data.is_empty()
+        plan.ids.insert(edit.path.clone(), plan.files.len())
+        plan.files.push(PopFile { path: edit.path.clone(), base: Image { exists }, result: Image { exists } })
+    }
+    pop_replay(mut plan, patch, step.entry.reverse, QPush { force: true })?
+    for i in 0..plan.files.len() {
+        if plan.files[i].base.exists != step.edits[i].existed {
+            fail Problem { message: "Ambiguous empty backup on pop", path: plan.files[i].path.clone() }
+        }
+    }
+}
+
+priv fn refresh_replay(root: std.os.DirFd, reviewed: CheckTree, mut replay: CheckTree, report: CheckPatch,
+                       input: [u8], selected: bool, mut step: RefreshStep)
+    needs { std.os.Libc, Posix, std.sys.Random } fails { Problem, std.sys.IoError }
+{
+    let empty = false
+    for id in report.touched {
+        let path = reviewed.ids.keys_view()[id]
+        let prior = check_id(mut replay, path)
+        check_load(root, mut replay, prior)?
+        let before = replay.files[prior].image
+        let after = reviewed.files[id].image
+        if before.data.is_empty() { empty = true }
+        step.edits.push(RefreshEdit { path: path.clone(), before: qtx_stamp(before), after: qtx_stamp(after),
+                                      existed: before.exists, exists: after.exists })
+    }
+    let patch = refresh_parse(input, step)?
+    if selected && (step.status != "exact" || step.opt.loose) {
+        refresh_generate(input, patch, report, replay, mut step)?
+        if !step.replacement.is_empty() {
+            if !qio_tool(step.entry.name).is_empty() {
+                fail Problem { message: "Cannot rewrite compressed patches" }
+            }
+            patch = refresh_parse(step.replacement, step)?
+        }
+    }
+    if empty { refresh_backups(replay, step, patch)? }
+    let opt = step.opt.clone()
+    opt.fuzz = 0
+    let result = check_run(root, mut replay, patch, step.entry.reverse, opt, false)
+    let summary = CheckSummary { applied: 0, remaining: 1 }
+    let _ = check_status(mut summary, result)
+    if result.failed || result.blocked || summary.ambiguous != 0 || result.touched.len() != report.touched.len() {
+        if !selected && step.status == "fuzzy" {
+            fail Problem { message: "Zero-fuzz replay failed; select this patch with --refresh-only" }
+        }
+        fail Problem { message: "Zero-fuzz replay failed or ambiguous" }
+    }
+    for j in 0..report.touched.len() {
+        let id = report.touched[j]
+        let other = result.touched[j]
+        let expected = reviewed.files[id].image
+        let actual = replay.files[other].image
+        if reviewed.ids.keys_view()[id] != replay.ids.keys_view()[other] || actual.exists != expected.exists ||
+            actual.mode != expected.mode || actual.data != expected.data {
+            fail Problem { message: "Zero-fuzz replay changed the result", path: reviewed.ids.keys_view()[id].clone() }
+        }
+    }
+}
+
+priv fn refresh_one(root: std.os.DirFd, q: Q, i: u64, names: std.SecureMap<Vec<u8>, u64>,
+                    mut reviewed: CheckTree, mut replay: CheckTree, selected: bool, mut step: RefreshStep,
+                    mut report: CheckPatch)
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Random } fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let name = q.names[i]
+    let base = join_path(q.pc, name)
+    if edit_stat(root, base)?.is_some() || edit_stat(root, qcat(base, "~refresh", ""))?.is_some() {
+        fail Problem { message: "Unexpected backup for unapplied patch" }
+    }
+    let source = check_source(root, q, i, names)?
+    if source.path != qpatch(q, name) { fail Problem { message: "Cannot refresh through patch links" } }
+    let image = read_image(root, source.path, false)?
+    if image.mode != source.mode { fail refresh_changed(source.path) }
+    if image.mode & 0o7000 != 0 { fail Problem { message: "Cannot preserve special permission bits on patch" } }
+    step.source = qtx_stamp(image)
+    report = check_one(root, root, mut reviewed, i, .Ok(source.clone()), mut step.entry, mut step.opt)?
+    if report.failed || report.blocked {
+        if !report.error.message.is_empty() { fail report.error.clone() }
+        fail Problem { message: "Patch does not apply" }
+    }
+    let summary = CheckSummary { applied: 0, remaining: 1 }
+    let _ = check_status(mut summary, report)
+    for file in report.files {
+        if summary.ambiguous != 0 || file.repeated || file.hunks.any({ h => h.place.fuzz != 0 && h.place.count == 0 }) {
+            fail Problem { message: "ambiguous placement or possible duplicate edit" }
+        }
+    }
+    if summary.fuzz != 0 { step.status = "fuzzy" }
+    else if summary.offsets != 0 { step.status = "offset" }
+    let input = if qio_tool(name).is_empty() { move image.data } else { check_read(root, source.path, name)? }
+    if !std.bytes.eq(report.input_digest, std.crypto.sha256(input)) { fail refresh_changed(source.path) }
+    refresh_replay(root, reviewed, mut replay, report, input, selected, mut step)?
+}
+
+priv fn refresh_report(q: Q, i: u64, step: RefreshStep, report: CheckPatch, json: bool)
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    let out: Vec<u8> = []
+    let blocked = !report.error.message.is_empty()
+    let status = if blocked { "blocked" } else { step.status.clone() }
+    let rewrite = !blocked && !step.replacement.is_empty()
+    if json {
+        if i != q.applied.len() { out.push(',') }
+        out.push_str("{\"index\":${i + 1},\"name\":")
+        check_quote(mut out, q.names[i])
+        out.push_str(",\"status\":\"$status\",\"ignore_whitespace\":${step.opt.loose},\"rewrite\":$rewrite,\"changes\":")
+        out.push_str(std.json.encode(step.changes))
+        if rewrite { out.push_str(",\"replacement\":"); check_quote(mut out, step.replacement) }
+        out.push_str(",\"error\":")
+        check_quote(mut out, report.error.message)
+        if !report.error.path.is_empty() { out.push_str(",\"path\":"); check_quote(mut out, report.error.path) }
+        out.push_str(",\"files\":[")
+    } else {
+        out.push_str("#${i + 1} ")
+        check_quote(mut out, q.names[i])
+        out.push_str(": $status")
+        if step.opt.loose { out.push_str(" (ignoring whitespace)") }
+        if status == "fuzzy" { out.push_str(", review placement") }
+        if blocked {
+            out.push_str(": ${report.error.message}")
+            if !report.error.path.is_empty() { out.push(' '); check_quote(mut out, report.error.path) }
+        } else if rewrite {
+            out.push_str(", would refresh:")
+            if step.changes.ranges { out.push_str(" line ranges") }
+            if step.changes.context { out.push_str(" context") }
+            if step.changes.edits { out.push_str(" edits") }
+        } else { out.push_str(", unchanged") }
+        out.push('\n')
+    }
+    for j in 0..report.files.len() {
+        if json && j != 0 { out.push(',') }
+        check_file_report(mut out, report.files[j], json)
+    }
+    if json { out.push_str("]}") }
+    qout(out)?
+}
+
+priv fn refresh_scan(root: std.os.DirFd, q: Q, mut plan: RefreshPlan) -> bool
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Random, std.sys.Stdio }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    if !q.linked_patches.is_empty() { fail Problem { message: "Selective refresh requires local patches" } }
+    let start = q.applied.len()
+    let preview = plan.selected.is_empty()
+    let names = std.SecureMap.new<Vec<u8>, u64>()?
+    for i in 0..q.names.len() {
+        if names.contains(q.names[i]) { fail Problem { message: "Duplicate patch name", path: q.names[i].clone() } }
+        names.insert(q.names[i].clone(), i)
+        if i < start && edit_stat(root, qpatch(q, q.names[i]))? is .Some(st) {
+            if std.sys.stat_mode(st) & 0o170000 != 0o100000 {
+                fail Problem { message: "Cannot refresh through patch links", path: q.names[i].clone() }
+            }
+        }
+    }
+    let reviewed = CheckTree { guard: q.clone(), sources: std.SecureMap.new()?, ids: std.SecureMap.new()?,
+                               planning: true, reorder: true }
+    let replay = CheckTree { guard: q.clone(), sources: std.SecureMap.new()?, ids: std.SecureMap.new()? }
+    let pending = start > 0 && edit_stat(root, qcat(join_path(q.pc, q.names[start - 1]), "~refresh", ""))?.is_some()
+    if plan.json {
+        qout("{\"name_encoding\":\"latin-1\",\"preserved\":[\"labels\",\"timestamps\",\"paths\",\"modes\",\"headers\"],\"patches\":[")?
+    } else if preview { qout("Preview only. Preserving labels, timestamps, paths, modes and headers.\n")? }
+    for i in start..q.names.len() {
+        let step = RefreshStep {}
+        let report = CheckPatch {}
+        if pending { report.error = Problem { message: "Topmost patch needs refresh", path: q.names[start - 1].clone() } }
+        else {
+            refresh_one(root, q, i, names, mut reviewed, mut replay, preview || plan.selected[i], mut step, mut report) catch {
+                Problem { message, path } => { report.error = Problem { message: move message, path: move path } },
+                std.os.Errno { code } => { report.error = Problem { message: "Cannot inspect patch (errno $code)" } },
+                _ => ?,
+            }
+        }
+        let blocked = !report.error.message.is_empty()
+        if preview || blocked { refresh_report(q, i, step, report, plan.json)? }
+        if blocked {
+            if plan.json { qout("],\"stop_index\":${i + 1}}\n")? }
+            return false
+        }
+        if !preview { plan.steps.push(move step) }
+    }
+    if plan.json { qout("],\"stop_index\":null}\n")? }
+    true
+}
+
+priv fn q_refresh_plan(root: std.os.DirFd, q: Q, args: [Vec<u8>]) -> u8
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Random, std.sys.Stdio }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let plan = RefreshPlan { json: qindex(args, "--json") < args.len() }
+    if qindex(args, "--refresh-plan") == args.len() || args.len() != (if plan.json { 2u64 } else { 1u64 }) {
+        fail Problem { message: "Usage: bquilt check --refresh-plan [--json]" }
+    }
+    if refresh_scan(root, q, mut plan)? { 0 } else { 1 }
+}
+
+priv fn refresh_source(root: std.os.DirFd, path: [u8], step: RefreshStep) -> Image
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
+    let image = read_image(root, path, false)?
+    if !qtx_equal(qtx_stamp(image), step.source) { fail refresh_changed(path) }
+    image
+}
+
+priv fn refresh_current(root: std.os.DirFd, q: Q, count: u64, steps: [RefreshStep])
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
+    let current = q.clone()
+    qload(root, mut current, "push")?
+    if current.series != q.series || current.raw != q.raw || current.applied.len() != count ||
+        current.patches != q.patches || !current.linked_patches.is_empty() { fail refresh_changed(q.series) }
+    if !q.applied.is_empty() {
+        let marker = qcat(join_path(q.pc, q.applied[q.applied.len() - 1]), "~refresh", "")
+        if edit_stat(root, marker)?.is_some() { fail refresh_changed(marker) }
+    }
+    for step in steps { let _ = refresh_source(root, qpatch(q, step.entry.name), step)? }
+}
+
+priv fn refresh_matches(image: Image, exists: bool, expected: QTxStamp) -> bool {
+    if image.exists != exists { return false }
+    if !exists { return true }
+    // The creation mode isn't known to a read-only simulation until the file is materialized.
+    let mode = if expected.mode == 0 { image.mode == 0 || qtx_valid_creation(image.mode) }
+        else { image.mode == expected.mode }
+    mode && std.bytes.eq(std.crypto.sha256(image.data), expected.digest)
+}
+
+priv fn refresh_push_step(root: std.os.DirFd, q: Q, i: u64, step: RefreshStep, mut cache: QTxCache)
+    needs { std.os.Libc, Posix, std.sys.Stdio } fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let name = step.entry.name
+    let path = qpatch(q, name)
+    let source = refresh_source(root, path, step)?
+    let input = if qio_tool(name).is_empty() { move source.data } else { check_read(root, path, name)? }
+    let patch = refresh_parse(input, step)?
+    let state = qpush_stage(root, q, patch, input, step.entry.reverse, step.opt)?
+    if state.failed == 0 || state.backups.len() != step.edits.len() { fail refresh_changed(path) }
+    for j in 0..state.backups.len() {
+        let b = state.backups[j]
+        let f = state.files[b.file]
+        let edit = step.edits[j]
+        if f.path != edit.path || f.existed != edit.existed ||
+            (f.existed && !refresh_matches(b.original, true, edit.before)) ||
+            !refresh_matches(f.image, edit.exists, edit.after) { fail refresh_changed(edit.path) }
+    }
+    qout(qcat("Applying patch ", qdisplay(q, name), "\n"))?
+    qout(state.messages)?
+    qtx_record(root, q, i, state, mut cache)?
+    qpush_commit(root, q, i, state, step.opt.directory, true)?
+}
+
+priv fn refresh_apply(root: std.os.DirFd, q: Q, steps: [RefreshStep])
+    needs { std.os.Libc, Posix, std.sys.Stdio } fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    refresh_current(root, q, q.applied.len(), steps)?
+    qdb(root, q)?
+    qtx_begin(root, q)?
+    errdefer {
+        let restored: Option<()> = try qtx_rollback(root, q)
+        if restored.is_none() { qerr("Rollback incomplete; run 'bquilt recover'\n") ?? {} }
+    }
+    let cache = QTxCache {}
+    for j in 0..steps.len() { refresh_push_step(root, q, q.applied.len() + j, steps[j], mut cache)? }
+    refresh_current(root, q, q.names.len(), steps)?
+    let tx = qtx_read(root, q)?
+    let _ = qtx_plan(root, q, tx, read_image(root, join_path(q.pc, "applied-patches"), false)?)?
+    let saved: Vec<SavedPath> = []
+    let success = false
+    defer release_paths(root, saved, success)
+    for step in steps {
+        if step.replacement.is_empty() { continue }
+        let name = step.entry.name
+        let path = qpatch(q, name)
+        let image = refresh_source(root, path, step)?
+        keep_path(root, mut saved, path, 0)?
+        image.data = step.replacement.clone()
+        save(root, path, image, false, 65536, 0)?
+        qput(root, qbackup(q, name, ".timestamp"), "")?
+    }
+    qtx_finish(root, q)?
+    success = true
+}
+
+priv fn q_refresh_only(root: std.os.DirFd, q: Q, args: [Vec<u8>]) -> u8
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Random, std.sys.Stdio }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let plan = RefreshPlan { selected: refresh_selection(q, args)? }
+    if !refresh_scan(root, q, mut plan)? { return 1 }
+    refresh_apply(root, q, plan.steps)?
+    for step in plan.steps {
+        if !step.replacement.is_empty() { qout(qcat("Refreshed patch ", qdisplay(q, step.entry.name), "\n"))? }
+    }
+    qout(qcat("Now at patch ", qdisplay(q, q.names[q.names.len() - 1]), "\n"))?
+    0
+}

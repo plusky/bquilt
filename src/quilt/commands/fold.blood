@@ -1,0 +1,313 @@
+namespace bquilt
+
+@derive(Copy)
+priv struct FoldArgs {
+    apply: bool = false,
+    headers: u8 = 0,
+}
+
+priv fn fold_args(args: [Vec<u8>]) -> FoldArgs fails { Problem } {
+    let opt = FoldArgs {}
+    let next = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == b"--next" && !next { next = true }
+        else if arg == b"--apply" && !opt.apply { opt.apply = true }
+        else if opt.headers == 0 && (arg.view_of().starts_with("--headers=") || (arg == b"--headers" && i < args.len())) {
+            let value = if arg == b"--headers" { i += 1; args[i - 1].view_of() } else { arg[10..] }
+            if std.bytes.eq(value, "both") { opt.headers = 'b' }
+            else if std.bytes.eq(value, "old") { opt.headers = 'o' }
+            else if std.bytes.eq(value, "new") { opt.headers = 'n' }
+            else if std.bytes.eq(value, "edit") { opt.headers = 'e' }
+            else { fail Problem { message: "Expected --headers=both|old|new|edit" } }
+        }
+        else { fail Problem { message: "Invalid or repeated fold --next option", path: arg.clone() } }
+    }
+    if !next { fail Problem { message: "Expected fold --next" } }
+    opt
+}
+
+priv struct FoldInputs {
+    old: Image,
+    new: Image,
+    series: Image,
+    log: Image,
+    stamp: Image,
+}
+
+priv struct FoldFile {
+    path: Vec<u8>,
+    before: Image,
+    current: Image,
+    after: Image,
+    fresh: bool = false,
+}
+
+priv struct FoldPlan {
+    inputs: FoldInputs,
+    files: Vec<FoldFile>,
+    patch: Vec<u8>,
+    series: Vec<u8>,
+}
+
+priv fn fold_changed(path: [u8]) -> Problem {
+    Problem { message: "Fold input changed", path: bytes(path) }
+}
+
+priv fn fold_read(root: std.os.DirFd, path: [u8], metadata: bool) -> Image
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
+    let .Some(st) = edit_stat(root, path)? else {
+        if metadata { fail Problem { message: "Missing fold input", path: bytes(path) } }
+        return Image {}
+    }
+    let mode = std.sys.stat_mode(st).to_u32()
+    if std.sys.stat_nlink(st) != 1 || !qtx_valid_mode(mode) || (metadata && (mode & 0o170000) != 0o100000) {
+        fail Problem { message: "Unsafe file type, mode or link count for folding", path: bytes(path) }
+    }
+    let image = read_image(root, path, false)?
+    if image.mode != mode { fail fold_changed(path) }
+    image
+}
+
+priv fn fold_inputs(root: std.os.DirFd, q: Q) -> FoldInputs
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
+    let n = q.applied.len()
+    if n == 0 { fail Problem { message: "No patch applied" } }
+    if n >= q.names.len() { fail Problem { message: "No next patch" } }
+    let a = q.names[n - 1]
+    let b = q.names[n]
+    if !q.linked_patches.is_empty() || !stack_source(q, a) || !stack_source(q, b) {
+        fail Problem { message: "Folding requires distinct local patches" }
+    }
+    for i in 0..q.names.len() {
+        let name = q.names[i]
+        if (i != n - 1 && stack_overlap(a, name)) || (i != n && stack_overlap(b, name)) {
+            fail Problem { message: "Duplicate or overlapping patch name", path: name.clone() }
+        }
+        // A linked source elsewhere in the series could alias a work file.
+        if (stack_mode(root, qpatch(q, name))? & 0o170000) == 0o120000 {
+            fail Problem { message: "Cannot fold a series with linked sources", path: name.clone() }
+        }
+    }
+    if edit_stat(root, qcat(join_path(q.pc, a), "~refresh", ""))?.is_some() {
+        fail Problem { message: "Refresh the top patch before folding", path: a.clone() }
+    }
+    qtx_absent(root, join_path(q.pc, b))?
+    qtx_absent(root, qcat(join_path(q.pc, b), "~refresh", ""))?
+    let stamp = fold_read(root, qbackup(q, a, ".timestamp"), true)?
+    if !stamp.data.is_empty() { fail Problem { message: "Invalid patch timestamp", path: a.clone() } }
+    let series = fold_read(root, q.series, true)?
+    if series.data != q.raw { fail fold_changed(q.series) }
+    FoldInputs {
+        old: fold_read(root, qpatch(q, a), true)?, new: fold_read(root, qpatch(q, b), true)?,
+        series: move series, log: fold_read(root, join_path(q.pc, "applied-patches"), true)?,
+        stamp: move stamp,
+    }
+}
+
+priv fn fold_entry(q: Q, i: u64, mut options: QPush) -> Entry needs { std.sys.Env } fails { Problem } {
+    let start = q.positions[i]
+    let entry = qline_entry(q.raw[start..line_end(q.raw, start)])?
+    qseries_options(q, i, mut options, mut entry)?
+    entry
+}
+
+priv fn fold_stage(root: std.os.DirFd, q: Q, a: Entry, first: QPush, old: Patch,
+                   second: QPush, new: Patch, src: [u8])
+    -> Vec<FoldFile> needs { std.os.Libc, Posix, std.sys.Random, std.tasks.Tasks }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let top = pop_originals(root, q, a.name, false)?
+    pop_replay(mut top, old, a.reverse, first)?
+    if top.failed { fail Problem { message: "Cannot replay top patch", path: a.name.clone() } }
+    let files: Vec<FoldFile> = []
+    for item in move top.files {
+        qcheck_directory(first.directory, item.path)?
+        let current = fold_read(root, item.path, false)?
+        // A previous fold can leave a backup for a path whose edits cancelled.
+        if !item.touched && !item.base.exists && current.exists && current.data.is_empty() {
+            item.base.exists = true
+            item.result.exists = true
+        }
+        // Plain creations have no explicit mode; the empty placeholder used the creation mask.
+        if item.result.mode == 0 && item.result.exists { item.result.mode = item.base.mode }
+        if !fold_same(current, item.result) {
+            fail Problem { message: "Refresh the dirty top patch before folding", path: move item.path }
+        }
+        if !item.base.exists || fold_mode(item.base) == 0o120000 {
+            for f in old.files {
+                if f.old != item.path && f.new != item.path { continue }
+                // A plain insertion into an empty file leaves the same backup as a creation.
+                if !item.base.exists && !f.rename && edit_source(f, a.reverse) {
+                    fail Problem { message: "Cannot distinguish an empty original from a creation", path: move item.path }
+                }
+                let expected = if a.reverse && f.new_mode != 0 { f.new_mode } else { f.old_mode }
+                if fold_mode(item.base) == 0o120000 && (expected & 0o170000) != 0o120000 {
+                    fail Problem { message: "Unexpected symlink backup", path: move item.path }
+                }
+                break
+            }
+        }
+        files.push(FoldFile { path: move item.path, before: move item.base, current: move current, after: move item.result })
+    }
+    let staged = qpush_stage(root, q, new, src, a.reverse, second)?
+    if staged.failed == 0 {
+        fail Problem { message: "Next patch does not apply", path: q.names[q.applied.len()].clone() }
+    }
+    for backup in move staged.backups {
+        let id = backup.file
+        let path = staged.files[id].path.clone()
+        backup.original.exists = staged.files[id].existed
+        let after = std.mem.replace(mut staged.files[id].image, Image {})
+        if top.ids.index_of_slice_opt(path) is .Some(i) {
+            if !fold_same(files[i].current, backup.original) { fail fold_changed(path) }
+            files[i].after = move after
+        } else {
+            top.ids.insert(path.clone(), files.len())
+            files.push(FoldFile {
+                path: move path, before: backup.original.clone(), current: move backup.original, after: move after, fresh: true,
+            })
+        }
+    }
+    for file in files {
+        if !fold_supported(file.before) || !fold_supported(file.current) || !fold_supported(file.after) {
+            fail Problem { message: "Unsupported file contents, link target or mode", path: file.path.clone() }
+        }
+        let end = leaf_start(file.path)
+        while end != 0 {
+            if top.ids.index_of_slice_opt(file.path[..end - 1]).is_some() {
+                fail Problem { message: "Overlapping backup paths", path: file.path.clone() }
+            }
+            end = leaf_start(file.path[..end - 1])
+        }
+    }
+    files.sort_by { x, y => std.bytes.cmp(x.path, y.path) }
+    files
+}
+
+priv fn fold_plan(root: std.os.DirFd, q: Q, headers: u8) -> FoldPlan
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let inputs = fold_inputs(root, q)?
+    let n = q.applied.len()
+    let first = QPush {}
+    let second = QPush { quiet: true }
+    let a = fold_entry(q, n - 1, mut first)?
+    let b = fold_entry(q, n, mut second)?
+    if a.strip != b.strip || a.strip > 1 || a.reverse != b.reverse || first.directory != second.directory ||
+       first.loose != second.loose || first.empty != second.empty {
+        fail Problem { message: "Incompatible fold options (requires matching -p0 or -p1, -R, -d, -l and -E)" }
+    }
+    if !first.directory.is_empty() {
+        let dir = parent_dir(root, qcat(first.directory, "x", ""), false)?
+        std.os.DirFd.close_quiet(move dir)
+    }
+    let old_data = fold_decode(a.name, inputs.old.data)?
+    let new_data = fold_decode(b.name, inputs.new.data)?
+    let old = fold_parse(q, a, first, old_data)?
+    let new = fold_parse(q, b, second, new_data)?
+    let files = fold_stage(root, q, a, first, old, second, new, new_data)?
+    let patch = fold_patch(q, a, first, files, headers, old.header, new.header)?
+    FoldPlan { inputs: move inputs, files: move files, patch: move patch, series: stack_series(q, b.name, "")? }
+}
+
+priv fn fold_recheck(root: std.os.DirFd, q: Q, plan: FoldPlan)
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
+    let loaded = q.clone()
+    qload(root, mut loaded, "fold")?
+    if loaded.patches != q.patches || loaded.series != q.series || loaded.raw != q.raw || loaded.applied != q.applied {
+        fail fold_changed(q.series)
+    }
+    let check = fold_inputs(root, loaded)?
+    let start = plan.inputs
+    if !fold_same(check.old, start.old) || !fold_same(check.new, start.new) || !fold_same(check.series, start.series) ||
+       !fold_same(check.log, start.log) || !fold_same(check.stamp, start.stamp) { fail fold_changed(q.series) }
+    let name = q.applied[q.applied.len() - 1]
+    let count: u64 = 0
+    for file in plan.files {
+        let backup = qbackup(q, name, file.path)
+        if file.fresh { qtx_absent(root, backup)? }
+        else {
+            let original = fold_read(root, backup, false)?
+            if !original.exists || original.mode != file.before.mode || original.data != file.before.data {
+                fail fold_changed(backup)
+            }
+            count += 1
+        }
+        if !fold_same(fold_read(root, file.path, false)?, file.current) { fail fold_changed(file.path) }
+    }
+    if qfiles(root, q, name)?.len() != count { fail fold_changed(join_path(q.pc, name)) }
+}
+
+priv fn fold_commit(root: std.os.DirFd, q: Q, move plan: FoldPlan)
+    needs { std.os.Libc, Posix, std.sys.Process, std.sys.Stdio }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let name = q.applied[q.applied.len() - 1]
+    let tool = qio_tool(name)
+    if !tool.is_empty() {
+        let compressed = qio_filter(tool, name, plan.patch, false)?
+        if fold_decode(name, compressed)? != plan.patch { fail Problem { message: "Cannot verify compressed patch" } }
+        plan.patch = move compressed
+    }
+    fold_recheck(root, q, plan)?
+    let txn = StackTxn {}
+    defer stack_finish(root, txn)
+    let saved: Vec<SavedPath> = []
+    defer release_paths(root, saved, txn.committed)
+    for file in plan.files {
+        if !file.fresh { continue }
+        let backup = qbackup(q, name, file.path)
+        stack_parents(root, mut txn, backup)?
+        qtx_absent(root, backup)?
+        keep_path(root, mut saved, backup, 0)?
+        qpush_copy(root, file.path, backup, file.before, false)?
+    }
+    for file in plan.files {
+        if fold_same(file.current, file.after) { continue }
+        if !file.current.exists {
+            stack_parents(root, mut txn, file.path)?
+            qtx_absent(root, file.path)?
+        }
+        keep_path(root, mut saved, file.path, 0)?
+        pop_store(root, file.path, file.after)?
+    }
+    stack_edit(root, mut txn, qpatch(q, name), move plan.patch)?
+    stack_edit(root, mut txn, qbackup(q, name, ".timestamp"), [])?
+    stack_edit(root, mut txn, q.series, move plan.series)?
+    qout(qcat("Folded ", qdisplay(q, q.names[q.applied.len()]), " into "))?
+    qout(qcat("", qdisplay(q, name), "\n"))?
+    txn.committed = true
+}
+
+priv fn fold_next(root: std.os.DirFd, q: Q, args: [Vec<u8>]) -> u8
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let opt = fold_args(args)?
+    let plan = fold_plan(root, q, opt.headers)?
+    if opt.apply && opt.headers == 'e' {
+        let end = qheader_end(plan.patch)?
+        let .Some(header) = qimport_edit(root, plan.patch[..end])? else { return 1 }
+        if header.is_empty() { qerr("Empty header; fold cancelled\n")?; return 1 }
+        if !header.view_of().ends_with("\n") { header.push('\n') }
+        if qheader_end(header)? != header.len() { fail Problem { message: "Edited header contains a diff" } }
+        header.push_bytes(plan.patch[end..])
+        plan.patch = move header
+    }
+    if opt.apply { fold_commit(root, q, move plan)?; return 0 }
+    fold_recheck(root, q, plan)?
+    let at = q.positions[q.applied.len()]
+    qout("Preview only. Use fold --next with --apply to write these changes.\n")?
+    qout(qcat("Series: ", q.series, "\n-"))?
+    qout(qcat(q.raw[at..reorder_end(q.raw, at)], "\nPatch: ", qpatch(q, q.applied[q.applied.len() - 1])))?
+    qout("\n")?
+    qout(plan.patch)?
+    0
+}

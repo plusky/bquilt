@@ -5,6 +5,8 @@ priv struct CheckOptions {
     report: bool = false,
     json: bool = false,
     prefix: bool = false,
+    dpkg_source: bool = false,
+    omit_next: bool = false,
     explain: Vec<u8> = [],
     push: QPush = QPush {},
 }
@@ -19,7 +21,19 @@ priv fn check_args(args: [Vec<u8>]) -> CheckOptions fails { Problem } {
         else if arg == b"--report" { opt.report = true }
         else if arg == b"--json" { opt.json = true }
         else if arg == b"--prefix" { opt.prefix = true }
-        else if arg == b"--explain" {
+        else if arg == b"--omit-next" {
+            if opt.omit_next { fail Problem { message: "Only one --omit-next is allowed" } }
+            opt.omit_next = true
+        } else if arg == b"--profile" || arg.view_of().starts_with("--profile=") {
+            if opt.dpkg_source { fail Problem { message: "Only one --profile is allowed" } }
+            let value = if arg.len() == 9 {
+                if i == args.len() { fail Problem { message: "Missing argument for --profile" } }
+                i += 1
+                args[i - 1].view_of()
+            } else { arg[10..] }
+            if !std.bytes.eq(value, "dpkg-source") { fail Problem { message: "Expected --profile=dpkg-source" } }
+            opt.dpkg_source = true
+        } else if arg == b"--explain" {
             if !opt.explain.is_empty() { fail Problem { message: "Only one --explain PATCH is allowed" } }
             if i == args.len() || args[i].is_empty() || args[i].view_of().starts_with("--") {
                 fail Problem { message: "Missing patch for --explain" }
@@ -39,6 +53,14 @@ priv fn check_args(args: [Vec<u8>]) -> CheckOptions fails { Problem } {
     }
     if !opt.explain.is_empty() && (opt.json || opt.report || opt.prefix) {
         fail Problem { message: "--explain cannot be combined with --prefix, --json or --report" }
+    }
+    if (opt.dpkg_source && opt.omit_next) || ((opt.dpkg_source || opt.omit_next) && (opt.prefix || !opt.explain.is_empty())) {
+        fail Problem { message: "Use only one of --profile, --omit-next, --prefix or --explain" }
+    }
+    if opt.dpkg_source {
+        if opt.push.explicit_fuzz && opt.push.fuzz != 0 { fail Problem { message: "dpkg-source requires --fuzz=0" } }
+        opt.push.fuzz = 0
+        opt.push.explicit_fuzz = true
     }
     opt
 }
@@ -64,6 +86,7 @@ priv struct CheckTree {
     sources: std.SecureMap<Vec<u8>, bool>,
     ids: std.SecureMap<Vec<u8>, u64>,
     files: Vec<CheckPath> = [],
+    dpkg_source: bool = false,
     planning: bool = false,
     plan_error: Problem = Problem { message: "" },
     reorder: bool = false,
@@ -79,15 +102,18 @@ priv struct CheckHunk {
 priv struct CheckFile {
     path: Vec<u8> = [],
     rename_to: Vec<u8> = [],
+    debian_target: bool = false,
     binary: bool = false,
     blocked: bool = false,
     repeated: bool = false,
     error: str = "",
     hunks: Vec<CheckHunk> = [],
+    forbidden_fuzz: Vec<u64> = [],
 }
 
 priv struct CheckPatch {
     error: Problem = Problem { message: "" },
+    ignored_series_options: Vec<u8> = [],
     files: Vec<CheckFile> = [],
     touched: Vec<u64> = [],
     paths: Vec<u64> = [],
@@ -289,6 +315,11 @@ priv fn check_file(root: std.os.DirFd, mut tree: CheckTree, mut touched: Vec<u64
             qspace_line(mut text, image.data)
             detail.hunks = check_hunks(qnormalized(file), reverse, text, result.places)
         } else { detail.hunks = check_hunks(file, reverse, image.data, result.places) }
+        if tree.dpkg_source && result.failed {
+            // Diagnose matches at quilt's default fuzz without staging the relaxed result.
+            let relaxed = qapply_file(file, image, reverse, QPush {})
+            for p in relaxed.places { detail.forbidden_fuzz.push(p.fuzz) }
+        }
     }
     if result.failed {
         detail.error = if !image.exists { "Missing target" }
@@ -321,6 +352,9 @@ priv fn check_run(root: std.os.DirFd, mut tree: CheckTree, patch: Patch, reverse
                 detail.error = move message
                 if detail.path.is_empty() { detail.path = move path }
             },
+        }
+        if tree.dpkg_source {
+            detail.debian_target = stack_contains("debian", detail.path) || stack_contains("debian", detail.rename_to)
         }
         if !detail.error.is_empty() || detail.blocked {
             if detail.blocked { report.blocked = true } else { report.failed = true }
@@ -404,13 +438,31 @@ priv fn check_read(base: std.os.DirFd, path: Vec<u8>, name: Vec<u8>) -> Vec<u8>
     fail Problem { message: "Unsupported patch compression: $tool", path: path.clone() }
 }
 
+priv fn check_ignored_options(q: Q, i: u64) -> Vec<u8> {
+    let pos = q.positions[i]
+    let line = q.raw[pos..line_end(q.raw, pos)]
+    let at: u64 = 0
+    let _ = next_word(line, mut at)
+    while at < line.len() && space(line[at]) { at += 1 }
+    let start = at
+    let end = at
+    while at < line.len() {
+        let word = next_word(line, mut at)
+        if word.len() == 0 || word[0] == '#' { break }
+        end = at
+    }
+    bytes(line[start..end])
+}
+
 priv fn check_one(root: std.os.DirFd, base: std.os.DirFd, mut tree: CheckTree, i: u64,
                   source: Result<QioTarget, Problem>, mut entry: Entry, mut opt: QPush)
     -> CheckPatch needs { std.os.Libc, Posix, std.sys.Env } fails { Problem }
 {
-    let pos = tree.guard.positions[i]
-    entry = qline_entry(tree.guard.raw[pos..line_end(tree.guard.raw, pos)])?
-    qseries_options(tree.guard, i, mut opt, mut entry)?
+    if !tree.dpkg_source {
+        let pos = tree.guard.positions[i]
+        entry = qline_entry(tree.guard.raw[pos..line_end(tree.guard.raw, pos)])?
+        qseries_options(tree.guard, i, mut opt, mut entry)?
+    }
     if !opt.directory.is_empty() {
         check_target(tree, opt.directory[..opt.directory.len() - 1])?
         let dir = parent_dir(root, qcat(opt.directory, "x", ""), false) catch {
@@ -444,11 +496,12 @@ priv fn check_one(root: std.os.DirFd, base: std.os.DirFd, mut tree: CheckTree, i
 }
 
 priv fn check_status(mut summary: CheckSummary, report: CheckPatch) -> str {
-    let warning = report.no_op || report.possibly_already_applied
+    let warning = report.no_op || report.possibly_already_applied || !report.ignored_series_options.is_empty()
     summary.files += report.files.len()
     if report.no_op { summary.no_op += 1 }
     if report.possibly_already_applied { summary.possibly_already_applied += 1 }
     for file in report.files {
+        if file.debian_target { warning = true }
         summary.hunks += file.hunks.len()
         for h in file.hunks {
             let p = h.place
@@ -466,9 +519,8 @@ priv fn check_status(mut summary: CheckSummary, report: CheckPatch) -> str {
 }
 
 // One code point per byte, including valid UTF-8 sequences.
-priv fn check_quote(mut out: Vec<u8>, value: [u8]) {
+priv fn check_escape(mut out: Vec<u8>, value: [u8]) {
     let hex: [u8] = "0123456789abcdef"
-    out.push('"')
     for c in value {
         if c < 32 || c >= 127 {
             out.push_str("\\u00")
@@ -479,6 +531,11 @@ priv fn check_quote(mut out: Vec<u8>, value: [u8]) {
             out.push(c)
         }
     }
+}
+
+priv fn check_quote(mut out: Vec<u8>, value: [u8]) {
+    out.push('"')
+    check_escape(mut out, value)
     out.push('"')
 }
 
@@ -489,6 +546,7 @@ priv fn check_file_report(mut out: Vec<u8>, file: CheckFile, json: bool) {
         out.push_str(if json { ",\"rename_to\":" } else { " -> " })
         check_quote(mut out, file.rename_to)
     }
+    if file.debian_target { out.push_str(if json { ",\"debian_target\":true" } else { " (debian/ target)" }) }
     if json {
         out.push_str(",\"binary\":${file.binary},\"blocked\":${file.blocked},\"error\":")
         check_quote(mut out, file.error)
@@ -503,14 +561,19 @@ priv fn check_file_report(mut out: Vec<u8>, file: CheckFile, json: bool) {
         let h = file.hunks[i]
         let p = h.place
         let alt = h.alternative
+        let forbidden = if p.found { 0u64 } else { file.forbidden_fuzz.get(i) ?? 0 }
         if json {
             if i != 0 { out.push(',') }
             out.push_str("{\"number\":${i + 1},\"expected_line\":${h.expected},\"matched\":${p.found}")
             if p.found { out.push_str(",\"line\":${p.line + 1},\"offset\":${p.offset},\"fuzz\":${p.fuzz}") }
+            if forbidden != 0 { out.push_str(",\"forbidden_fuzz\":$forbidden") }
             if alt != 0 { out.push_str(",\"alternative_line\":$alt") }
             out.push('}')
-        } else if !p.found { out.push_str("    Hunk #${i + 1} FAILED at line ${h.expected}\n") }
-        else if p.offset != 0 || p.fuzz != 0 || alt != 0 {
+        } else if !p.found {
+            out.push_str("    Hunk #${i + 1} FAILED at line ${h.expected}")
+            if forbidden != 0 { out.push_str(", matches with fuzz $forbidden (forbidden by dpkg-source)") }
+            out.push('\n')
+        } else if p.offset != 0 || p.fuzz != 0 || alt != 0 {
             out.push_str("    Hunk #${i + 1} at line ${p.line + 1}")
             if p.offset != 0 { out.push_str(", offset ${p.offset}") }
             if p.fuzz != 0 { out.push_str(", fuzz ${p.fuzz}") }
@@ -524,7 +587,6 @@ priv fn check_file_report(mut out: Vec<u8>, file: CheckFile, json: bool) {
 priv fn check_report(mut out: Vec<u8>, q: Q, i: u64, status: str, report: CheckPatch, tree: CheckTree,
                      entry: Entry, push: QPush, json: bool) {
     if json {
-        if i != q.applied.len() { out.push(',') }
         out.push_str("{\"index\":${i + 1},\"name\":")
         check_quote(mut out, q.names[i])
         out.push_str(",\"status\":\"$status\",\"reverse\":${entry.reverse},\"strip\":${entry.strip},\"fuzz\":${push.fuzz}")
@@ -532,6 +594,10 @@ priv fn check_report(mut out: Vec<u8>, q: Q, i: u64, status: str, report: CheckP
         out.push_str(",\"error\":")
         check_quote(mut out, report.error.message)
         if !report.error.path.is_empty() { out.push_str(",\"path\":"); check_quote(mut out, report.error.path) }
+        if !report.ignored_series_options.is_empty() {
+            out.push_str(",\"ignored_series_options\":")
+            check_quote(mut out, report.ignored_series_options)
+        }
         out.push_str(",\"files\":[")
     } else {
         out.push_str("#${i + 1} ")
@@ -541,6 +607,10 @@ priv fn check_report(mut out: Vec<u8>, q: Q, i: u64, status: str, report: CheckP
         if report.possibly_already_applied { out.push_str(", possibly already applied (reverse applies; heuristic)") }
         if !report.error.message.is_empty() { out.push_str(": ${report.error.message}") }
         if !report.error.path.is_empty() { out.push(' '); check_quote(mut out, report.error.path) }
+        if !report.ignored_series_options.is_empty() {
+            out.push_str(", ignored series options: ")
+            check_quote(mut out, report.ignored_series_options)
+        }
         out.push('\n')
     }
     for j in 0..report.files.len() {
@@ -569,6 +639,48 @@ priv fn check_report(mut out: Vec<u8>, q: Q, i: u64, status: str, report: CheckP
     if json { out.push_str("]}") }
 }
 
+priv fn check_omit_error(json: bool, message: str, path: [u8]) -> u8
+    needs { std.sys.Stdio } fails { Problem, std.sys.IoError }
+{
+    let out: Vec<u8> = []
+    if !json {
+        if path.len() != 0 { check_quote(mut out, path) }
+        fail Problem { message: message.clone(), path: move out }
+    }
+    out.push_str("{\"name_encoding\":\"latin-1\",\"omitted\":null,\"error\":")
+    check_quote(mut out, message)
+    if path.len() != 0 { out.push_str(",\"path\":"); check_quote(mut out, path) }
+    out.push_str("}\n")
+    qout(out)?
+    1
+}
+
+priv fn check_omit_report(mut out: Vec<u8>, q: Q, json: bool) {
+    let i = q.applied.len()
+    let pos = q.positions[i]
+    let line = std.bytes.count_byte(q.raw[..pos], '\n') + 1
+    let raw = q.raw[pos..line_end(q.raw, pos)]
+    if json {
+        out.push_str("\"omitted\":{\"index\":${i + 1},\"name\":")
+        check_quote(mut out, q.names[i])
+        out.push_str(",\"series\":")
+        check_quote(mut out, q.series)
+        out.push_str(",\"line\":$line,\"removed_line\":")
+        check_quote(mut out, raw)
+        out.push_str("},")
+        return
+    }
+    out.push_str("Preview: omit #${i + 1} ")
+    check_quote(mut out, q.names[i])
+    out.push_str(" from ")
+    check_quote(mut out, q.series)
+    out.push_str("\n@@ -$line +${line - 1},0 @@\n-")
+    check_escape(mut out, q.raw[pos..reorder_end(q.raw, pos)])
+    out.push('\n')
+    if !raw.ends_with("\n") { out.push_str("\\ No newline at end of file\n") }
+    out.push_str("A reverse match cannot establish upstream adoption. Review dependencies before editing the series.\n")
+}
+
 priv fn q_check(root: std.os.DirFd, q: Q, args: [Vec<u8>]) -> u8
     needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Random }
     fails { Problem, std.os.Errno, std.sys.IoError }
@@ -584,7 +696,9 @@ priv fn check_scan(root: std.os.DirFd, q: Q, opt: CheckOptions, mut plan: CheckP
 {
     let focus = explain_target(q, opt.explain)?
     let start = q.applied.len()
-    let summary = CheckSummary { applied: start, remaining: q.names.len() - start }
+    if opt.omit_next && start >= q.names.len() { return check_omit_error(opt.json, "No unapplied patch to omit", "")? }
+    let first = if opt.omit_next { start + 1 } else { start }
+    let summary = CheckSummary { applied: start, remaining: q.names.len() - first }
     let base = if q.linked_patches.is_empty() { root.open_dir_at_bytes(".")? }
         else { qsource_parent(root, q.patches, join_path(q.linked_patches, "x"))? }
     defer std.os.DirFd.close_quiet(move base)
@@ -592,7 +706,7 @@ priv fn check_scan(root: std.os.DirFd, q: Q, opt: CheckOptions, mut plan: CheckP
     let guard = Q { pc: q.pc.clone(), series: q.series.clone(), patches: q.patches.clone(),
                     positions: q.positions.clone(), raw: q.raw.clone() }
     let tree = CheckTree { guard: move guard, sources: std.SecureMap.new()?, ids: std.SecureMap.new()?,
-                           planning: opt.prefix || plan.reorder, reorder: plan.reorder }
+                           planning: opt.prefix || plan.reorder, reorder: plan.reorder, dpkg_source: opt.dpkg_source }
     let names = std.SecureMap.new<Vec<u8>, u64>()?
     for i in 0..q.names.len() {
         if !names.contains(q.names[i]) { names.insert(q.names[i].clone(), i) }
@@ -601,6 +715,9 @@ priv fn check_scan(root: std.os.DirFd, q: Q, opt: CheckOptions, mut plan: CheckP
     let inputs: Vec<Result<QioTarget, Problem>> = []
     for i in 0..q.names.len() {
         let source = try check_source(base, q, i, names)
+        if opt.omit_next && i == start && source is .Err(problem) {
+            return check_omit_error(opt.json, problem.message, q.names[i])?
+        }
         if plan.reorder {
             match source {
                 .Ok(target) => {
@@ -613,7 +730,7 @@ priv fn check_scan(root: std.os.DirFd, q: Q, opt: CheckOptions, mut plan: CheckP
         }
         if q.linked_patches.is_empty() && source is .Ok(target) { tree.sources.insert(target.path.clone(), true) }
         if i >= start { inputs.push(move source) }
-        else if start < q.names.len() {
+        else if first < q.names.len() {
             for path in qfiles(root, q, q.names[i])? {
                 let id = check_id(mut tree, path)
                 if focus != std.u64.MAX { explain_prior(mut tree.explain, id, i, "applied") }
@@ -625,11 +742,18 @@ priv fn check_scan(root: std.os.DirFd, q: Q, opt: CheckOptions, mut plan: CheckP
     let out: Vec<u8> = []
     if opt.json {
         out.push_str("{\"strict\":${opt.strict},\"name_encoding\":\"latin-1\",\"dependency_basis\":\"last patch touching the same file (heuristic)\",")
-        out.push_str("\"already_applied_basis\":\"reverse application succeeded (heuristic)\",\"patches\":[")
+        out.push_str("\"already_applied_basis\":\"reverse application succeeded (heuristic)\",")
     }
-    for i in start..q.names.len() {
+    if opt.dpkg_source {
+        let note = "dpkg-source 3.0 (quilt) overlays debian/ before replay. Checking pending patches in this tree with -p1, zero fuzz and no QUILT_PATCH_OPTS. Offsets are warnings. This preview cannot certify a package build."
+        if opt.json { out.push_str("\"profile\":\"dpkg-source\",\"profile_note\":"); check_quote(mut out, note); out.push(',') }
+        else { out.push_str("$note\n") }
+    }
+    if opt.omit_next { check_omit_report(mut out, q, opt.json) }
+    if opt.json { out.push_str("\"patches\":[") }
+    for i in first..q.names.len() {
         tree.explain.active = i == focus
-        let entry = Entry { name: [] }
+        let entry = Entry { name: if opt.dpkg_source { q.names[i].clone() } else { [] } }
         let push = opt.push.clone()
         let report = if refresh {
             CheckPatch { blocked: true, error: Problem { message: "Topmost patch needs refresh", path: q.applied[start - 1].clone() } }
@@ -638,10 +762,14 @@ priv fn check_scan(root: std.os.DirFd, q: Q, opt: CheckOptions, mut plan: CheckP
                 Problem { message, path } => CheckPatch { failed: true, error: Problem { message: move message, path: move path } },
             }
         }
+        if opt.dpkg_source { report.ignored_series_options = check_ignored_options(q, i) }
         let status = check_status(mut summary, report)
         if i == focus { return explain_report(q, i, status, report, tree, entry, push, opt.strict)? }
         if tree.planning { check_plan(mut plan, mut tree, report, i, status, opt.strict, q.names[i])? }
-        if opt.report || opt.json { check_report(mut out, q, i, status, report, tree, entry, push, opt.json) }
+        if opt.json && i != first { out.push(',') }
+        if opt.report || opt.json || opt.omit_next || (opt.dpkg_source && status != "passed") {
+            check_report(mut out, q, i, status, report, tree, entry, push, opt.json)
+        }
         for id in report.touched {
             if focus != std.u64.MAX { explain_prior(mut tree.explain, id, i, status) }
             if tree.files[id].last != 0 { summary.dependencies += 1 }

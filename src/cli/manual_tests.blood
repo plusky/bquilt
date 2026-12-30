@@ -43,7 +43,7 @@ test "completions cover quilt and parallel push options" {
             assert script.contains("-l explain -x -a '(command bquilt --quilt --quiltrc - unapplied")
             assert script.contains("quilt:reorder' -l apply")
         } else {
-            assert script.contains("check:--explain)") && script.contains("patch_list=unapplied")
+            assert script.contains("check:--explain") && script.contains("patch_list=unapplied")
             assert script.contains("*:reorder) choices=(--apply ")
         }
         assert script.contains("strip-trailing-whitespace")
@@ -52,6 +52,26 @@ test "completions cover quilt and parallel push options" {
     assert (try completions([])).is_err()
     assert (try completions([b"sh"])).is_err()
     assert (try completions([b"fish", b"bash"])).is_err()
+}
+
+test "quilt extensions agree across usage, options, manuals and shell completions" {
+    for (cmd, flags) in [("add", "--new --from --apply"), ("refresh", "--preview --record-exec"),
+        ("diff", "--record-exec"), ("push", "--rejects-to --refresh-only"), ("fold", "--next --headers --apply"),
+        ("check", "--refresh-plan --profile --omit-next"), ("header", "--template --dep3")] {
+        let usage = qsyntax(cmd)
+        let page = man_page([bytes(cmd)])?
+        let choices = completion_flags(cmd)
+        for flag in std.text.split_whitespace(flags) {
+            assert usage.contains(flag)
+            assert page.contains(".B ${roff(flag)}")
+            assert choices.contains(flag) && !completion_flags("rapid").contains(flag)
+        }
+    }
+    for shell in [bytes("bash"), bytes("zsh"), bytes("fish")] {
+        let script = completions([shell.clone()])?
+        assert script.contains("dpkg-source") && script.contains("both old new edit")
+        assert script.contains("refresh-only") && script.contains("rejects-to")
+    }
 }
 
 test "quilt check and push completions keep rapid push options separate" {

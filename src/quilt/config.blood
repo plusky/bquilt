@@ -237,13 +237,14 @@ priv struct QConfigFlags {
 
 priv fn qconfig_flags(cmd: str) -> QConfigFlags {
     match cmd {
-        "add" | "annotate" | "remove" | "rename" | "revert" => QConfigFlags { values: "P" },
+        "add" => QConfigFlags { values: "P", long_values: ["--from"] },
+        "annotate" | "remove" | "rename" | "revert" => QConfigFlags { values: "P" },
         "applied" => QConfigFlags { switches: "n" },
-        "check" => QConfigFlags { long_values: ["--fuzz"] },
+        "check" => QConfigFlags { long_values: ["--fuzz", "--profile", "--explain"] },
         "delete" => QConfigFlags { switches: "nr" },
         "diff" => QConfigFlags { switches: "Rucz", values: "pPUC", long_values: ["--diff", "--combine"] },
         "files" => QConfigFlags { switches: "val", long_values: ["--combine"] },
-        "fold" => QConfigFlags { switches: "Rqf", values: "p" },
+        "fold" => QConfigFlags { switches: "Rqf", values: "p", long_values: ["--headers"] },
         "graph" => QConfigFlags { values: "T", long_values: ["--edge-labels"] },
         "grep" => QConfigFlags {
             switches: "EFGPiwxzsvVbHnhqoaIRrlLcZUu", values: "efmdDBAC",
@@ -251,18 +252,41 @@ priv fn qconfig_flags(cmd: str) -> QConfigFlags {
                 "--directories", "--devices", "--include", "--exclude", "--exclude-from",
                 "--before-context", "--after-context", "--context"],
         },
-        "header" => QConfigFlags { switches: "are" },
+        "header" => QConfigFlags { switches: "are", long_values: ["--template"] },
         "import" => QConfigFlags { switches: "fR", values: "Pdp" },
         "mail" => QConfigFlags { values: "mM", long_values: ["--from", "--to", "--cc", "--bcc",
             "--subject", "--mbox", "--charset", "--sender", "--prefix", "--reply-to", "--signature"] },
         "new" => QConfigFlags { values: "p" },
         "patches" | "series" => QConfigFlags { switches: "v" },
         "pop" => QConfigFlags { switches: "fRqva" },
-        "push" => QConfigFlags { switches: "fqva", optional: 'm', long_values: ["--fuzz", "--threads"] },
+        "push" => QConfigFlags { switches: "fqva", optional: 'm', long_values: ["--fuzz", "--threads", "--refresh-only", "--rejects-to"] },
         "refresh" => QConfigFlags { switches: "ucf", values: "pUC", optional: 'z' },
         "setup" => QConfigFlags { switches: "v", values: "d", long_values: ["--sourcedir", "--fuzz", "--spec-filter"] },
         "snapshot" => QConfigFlags { switches: "d" },
         _ => QConfigFlags {},
+    }
+}
+
+priv fn qhas_option(args: [Vec<u8>], names: [str]) -> bool {
+    for arg in args {
+        if arg == b"--" { break }
+        if !arg.view_of().starts_with("--") { continue }
+        let key = arg[..arg.view_of().find_byte(2, arg.len(), '=')]
+        for name in names { if std.bytes.eq(key, name) { return true } }
+    }
+    false
+}
+
+priv fn qexplicit(cmd: str, args: [Vec<u8>]) -> bool {
+    match cmd {
+        "add" => qhas_option(args, ["--new", "--from", "--apply"]),
+        "fold" => qhas_option(args, ["--next", "--headers", "--apply"]),
+        "header" => qhas_option(args, ["--template", "--dep3"]),
+        "refresh" => qhas_option(args, ["--preview", "--record-exec"]),
+        "diff" => qhas_option(args, ["--record-exec"]),
+        "push" => qhas_option(args, ["--refresh-only", "--rejects-to"]),
+        "check" => qhas_option(args, ["--refresh-plan", "--profile", "--omit-next"]),
+        _ => false,
     }
 }
 
@@ -275,6 +299,8 @@ priv fn qargs(cmd: [u8], args: [Vec<u8>]) -> Vec<Vec<u8>> needs { std.sys.Env } 
     let defaults = qenv("QUILT_${std.text.ascii_upper_str(command)}_ARGS")
     let pos: u64 = 0
     let prefix = qconfig_words(defaults, mut pos, mut vars, false) ?? []
+    // A default must neither authorize a write nor change the operation being previewed.
+    if !prefix.is_empty() && (qexplicit(command, args) || qexplicit(command, prefix)) { prefix.clear() }
     let out: Vec<Vec<u8>> = []
     let positional = false
     let value = false

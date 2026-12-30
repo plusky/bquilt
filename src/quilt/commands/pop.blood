@@ -139,8 +139,8 @@ priv fn pop_replay(mut plan: PopPlan, patch: Patch, reverse: bool, opt: QPush) f
     }
 }
 
-priv fn pop_backups(root: std.os.DirFd, q: Q, name: [u8], force: bool) -> PopPlan
-    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Random, std.sys.Process, std.tasks.Tasks }
+priv fn pop_originals(root: std.os.DirFd, q: Q, name: [u8], force: bool) -> PopPlan
+    needs { std.os.Libc, Posix, std.sys.Random, std.tasks.Tasks }
     fails { Problem, std.os.Errno, std.sys.IoError }
 {
     let dir = join_path(q.pc, name)
@@ -167,6 +167,14 @@ priv fn pop_backups(root: std.os.DirFd, q: Q, name: [u8], force: bool) -> PopPla
         let result = if force { Image { exists: backup.exists } } else { backup.clone() }
         plan.files.push(PopFile { path: move file, base: move backup, result: move result })
     }
+    plan
+}
+
+priv fn pop_backups(root: std.os.DirFd, q: Q, name: [u8], force: bool) -> PopPlan
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Random, std.sys.Process, std.tasks.Tasks }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let plan = pop_originals(root, q, name, force)?
     let entry = qentry(q, name)
     let options = QPush { force }
     qseries_options(q, qindex(q.names, name), mut options, mut entry)?
@@ -394,6 +402,7 @@ priv fn q_pop(root: std.os.DirFd, q: Q, cmd: [u8], args: [Vec<u8>]) -> u8
     fails { Problem, std.os.Errno, std.sys.IoError }
 {
     let fold = std.bytes.eq(cmd, "fold")
+    if fold && args.any({ arg => arg == b"--next" }) { return fold_next(root, q, args)? }
     let .Some(opt) = pop_args(args, fold) else {
         if fold { qout("Usage: bquilt fold [-Rqf] [-p N] < PATCH\n")? }
         else { qout("Usage: bquilt pop [-afRqv] [--refresh] [N|PATCH]\n")? }

@@ -1,0 +1,136 @@
+namespace bquilt
+
+priv fn fold_decode(name: [u8], data: [u8]) -> Vec<u8>
+    needs { std.os.Libc, std.sys.Process } fails { Problem, std.sys.IoError }
+{
+    let tool = qio_tool(name)
+    if tool.is_empty() { return bytes(data) }
+    qio_filter(tool, name, data, true)?
+}
+
+priv fn fold_parse(q: Q, entry: Entry, opt: QPush, data: [u8]) -> Patch fails { Problem } {
+    let patch = qparse(data, entry.strip) catch {
+        BadPatch { at, reason } => fail Problem { message: "$reason at byte $at", path: entry.name.clone() },
+    }
+    if patch.files.is_empty() || !patch.warnings.is_empty() {
+        fail Problem { message: "Expected a complete nonempty patch", path: entry.name.clone() }
+    }
+    qscope_patch(mut patch, opt.directory)
+    for file in patch.files {
+        qtarget(q, file.old)?
+        qtarget(q, file.new)?
+        if !file.binary.is_empty() { fail Problem { message: "Cannot fold binary patches", path: entry.name.clone() } }
+    }
+    patch
+}
+
+priv fn fold_mode(image: Image) -> u32 {
+    if !image.exists { return 0 }
+    if (image.mode & 0o170000) == 0o120000 { return 0o120000 }
+    image.mode
+}
+
+priv fn fold_same(a: Image, b: Image) -> bool {
+    a.exists == b.exists && (!a.exists || (fold_mode(a) == fold_mode(b) && a.data == b.data))
+}
+
+priv fn fold_supported(image: Image) -> bool {
+    if !image.exists { return true }
+    if image.data.contains(0) { return false }
+    if fold_mode(image) == 0o120000 { return safe_path(image.data) }
+    qtx_valid_mode(image.mode)
+}
+
+priv fn fold_diff(mut out: Vec<u8>, path: [u8], strip: u64, old: Image, new: Image)
+    needs { std.os.Libc, std.sys.Process } fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let before = fold_mode(old)
+    let after = fold_mode(new)
+    if old.exists && new.exists && ((before ^ after) & 0o170000) != 0 {
+        fail Problem { message: "Cannot fold a change of file type", path: bytes(path) }
+    }
+    let left = qd_quote(if strip == 0 { bytes(path) } else { join_path("a", path) }, false)
+    let right = qd_quote(if strip == 0 { bytes(path) } else { join_path("b", path) }, false)
+    // Delimit every section, including a text change following a mode-only edit.
+    out.push_bytes(qcat("diff --git ", left, " "))
+    out.push_bytes(right)
+    out.push('\n')
+    // Both mode lines disambiguate a real empty original from quilt's missing-file placeholder.
+    if before != after || before == 0o120000 ||
+       (old.exists && new.exists && (old.data.is_empty() || new.data.is_empty())) {
+        if old.exists {
+            out.push_str(if new.exists { "old mode " } else { "deleted file mode " })
+            write_mode(mut out, before)
+        }
+        if new.exists {
+            out.push_str(if old.exists { "new mode " } else { "new file mode " })
+            write_mode(mut out, after)
+        }
+    }
+    if old.data == new.data { return }
+    if !old.exists { left = b"/dev/null" }
+    if !new.exists { right = b"/dev/null" }
+    // Feed the two staged images to diff without materializing either path in the tree.
+    let fd = qio_capture()?
+    defer std.os.close_quiet(move fd)
+    std.os.write_all(fd, old.data)?
+    let result = qexec([b"diff", b"-u", b"--label", move left, b"--label", move right,
+                        b"--", setup_fd(fd.borrow().raw_fd()), b"-"], new.data)?
+    if result.code != 1 || !result.err.is_empty() || !std.bytes.starts_with(result.out, "--- ") {
+        fail Problem { message: "Cannot generate folded diff", path: bytes(path) }
+    }
+    out.push_bytes(result.out)
+}
+
+priv fn fold_verify(q: Q, entry: Entry, opt: QPush, files: [FoldFile], data: [u8])
+    needs { std.sys.Random } fails { Problem, std.sys.IoError }
+{
+    let patch = fold_parse(q, entry, opt, data)?
+    let replay = PopPlan { ids: std.SecureMap.new()? }
+    for file in files {
+        let base = file.before.clone()
+        if !fold_same(file.before, file.after) { base.exists = !base.data.is_empty() }
+        replay.ids.insert(file.path.clone(), replay.files.len())
+        replay.files.push(PopFile { path: file.path.clone(), result: base.clone(), base: move base })
+    }
+    let index: u64 = 0
+    for file in files {
+        if fold_same(file.before, file.after) { continue }
+        let bad = Problem { message: "Cannot verify folded diff", path: file.path.clone() }
+        if index >= patch.files.len() { fail bad }
+        let part = patch.files[index]
+        if part.rename || (!part.old.is_empty() && part.old != file.path) || (!part.new.is_empty() && part.new != file.path) ||
+           !qstage_ready(part, entry.reverse, file.before, file.path, false, file.path)? { fail bad }
+        index += 1
+    }
+    if index != patch.files.len() { fail Problem { message: "Unexpected edit in folded diff" } }
+    pop_replay(mut replay, patch, entry.reverse, opt)?
+    if replay.failed { fail Problem { message: "Folded patch does not apply" } }
+    for i in 0..files.len() {
+        let result = replay.files[i]
+        if result.base.exists != files[i].before.exists || !fold_same(result.result, files[i].after) {
+            fail Problem { message: "Folded patch would not round-trip", path: files[i].path.clone() }
+        }
+    }
+}
+
+priv fn fold_patch(q: Q, entry: Entry, opt: QPush, files: [FoldFile], headers: u8, old: [u8], new: [u8])
+    -> Vec<u8> needs { std.os.Libc, std.sys.Process, std.sys.Random } fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let data: Vec<u8> = []
+    if headers != 'n' { data.push_bytes(old) }
+    if headers != 'o' && !new.is_empty() {
+        if !data.is_empty() { data.push_str("---\n") }
+        data.push_bytes(new)
+    }
+    let start = data.len()
+    for file in files {
+        if fold_same(file.before, file.after) { continue }
+        let path = file.path[opt.directory.len()..]
+        if entry.reverse { fold_diff(mut data, path, entry.strip, file.after, file.before)? }
+        else { fold_diff(mut data, path, entry.strip, file.before, file.after)? }
+    }
+    if data.len() == start { fail Problem { message: "Fold would leave an empty patch" } }
+    fold_verify(q, entry, opt, files, data)?
+    data
+}

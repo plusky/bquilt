@@ -1,0 +1,100 @@
+namespace bquilt
+
+priv struct QRejects {
+    collect: bool = false,
+    files: Vec<Vec<u8>> = [],
+    entries: Vec<u8> = [],
+}
+
+priv fn qreject_preflight(root: std.os.DirFd, q: Q, mut opt: QPush)
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
+    let path = qcat(q.subdir, qconfined(opt.rejects_to)?, "")
+    qtarget(q, path)?
+    // A new local series would shadow the one in the patch directory on the next command.
+    if stack_overlap(path, q.pc) || stack_overlap(path, q.patches) || stack_overlap(path, q.series)
+        || stack_overlap(path, qconfined(q.series_name)?) {
+        fail Problem { message: "Reject directory overlaps stack metadata", path: move path }
+    }
+    let parent = parent_dir(root, path, false) catch {
+        std.os.Errno { .. } => fail Problem { message: "Cannot open parent of reject directory", path: move path },
+    }
+    defer std.os.DirFd.close_quiet(move parent)
+    if edit_stat(parent, path[leaf_start(path)..])?.is_some() {
+        fail Problem { message: "Reject destination already exists", path: move path }
+    }
+    if !q.linked_patches.is_empty() { fail Problem { message: "--rejects-to requires a local patch directory" } }
+    for name in q.names {
+        let source = qpatch(q, name)
+        let target = qio_resolve(root, source, .Read) catch {
+            std.os.Errno { code } => fail Problem { message: "Cannot resolve patch (errno $code)", path: move source },
+            _ => ?,
+        }
+        if stack_overlap(path, source) || stack_overlap(path, target.path) {
+            fail Problem { message: "Reject directory overlaps a patch source", path: move source }
+        }
+        if target.path != source { opt.reject_sources.push(move target.path) }
+    }
+    for name in q.applied {
+        if edit_stat(root, qbackup(q, name, path))?.is_some() {
+            fail Problem { message: "Reject directory overlaps a tracked path", path: move path }
+        }
+    }
+    opt.rejects_to = move path
+}
+
+priv fn qreject_check_writes(state: State, opt: QPush) fails { Problem } {
+    for b in state.backups {
+        let f = state.files[b.file]
+        if f.existed && f.path.view_of().ends_with(".rej") {
+            fail Problem { message: "Patch would overwrite an existing reject", path: f.path.clone() }
+        }
+        if qindex(opt.reject_sources, f.path) < opt.reject_sources.len() {
+            fail Problem { message: "Patch would overwrite a linked patch source", path: f.path.clone() }
+        }
+    }
+}
+
+// Number file sections: two sections can patch the same target and restart hunk numbering.
+priv fn qreject_record(mut report: QRejects, path: [u8], file: FilePatch, failed: [bool], reverse: bool) {
+    if !report.files.is_empty() { report.entries.push(',') }
+    report.files.push(qreject(file, failed, reverse))
+    report.entries.push_str("{\"target\":")
+    check_quote(mut report.entries, path)
+    report.entries.push_str(",\"file\":\"${report.files.len()}.rej\",\"hunks\":[")
+    let comma = false
+    for i in 0..failed.len() {
+        if !failed[i] { continue }
+        if comma { report.entries.push(',') }
+        comma = true
+        let line = qpush_line(file.hunks[i], reverse)
+        report.entries.push_str("{\"number\":${i + 1},\"line\":$line}")
+    }
+    report.entries.push_str("]}")
+}
+
+priv fn qreject_write(dir: std.os.DirFd, leaf: [u8], data: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd = dir.open_at_bytes(leaf, flags, 0o600)?
+    defer std.os.close(move fd)?
+    std.os.write_all(fd, data)?
+}
+
+priv fn qreject_publish(root: std.os.DirFd, path: [u8], entry: Entry, report: QRejects)
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    let parent = parent_dir(root, path, false)?
+    defer std.os.DirFd.close_quiet(move parent)
+    let stage = qd_temp(parent)?
+    errdefer { parent.remove_tree_at_bytes(stage) ?? {} }
+    let dir = parent.open_dir_at_nofollow_bytes(stage)?
+    defer std.os.DirFd.close_quiet(move dir)
+    for i in 0..report.files.len() { qreject_write(dir, "${i + 1}.rej", report.files[i])? }
+    let manifest = bytes("{\"name_encoding\":\"latin-1\",\"patch\":")
+    check_quote(mut manifest, entry.name)
+    manifest.push_str(",\"reverse\":${entry.reverse},\"rejects\":[")
+    manifest.push_bytes(report.entries)
+    manifest.push_str("]}\n")
+    qreject_write(dir, "manifest.json", manifest)?
+    stack_rename(parent, stage, path[leaf_start(path)..], false)?
+}

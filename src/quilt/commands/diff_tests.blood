@@ -15,6 +15,19 @@ test "diff consumes option arguments without interpreting file names as flags" {
         let r = qd_options([b"-cfzpart", b"--backup", b"--diffstat", b"--strip-trailing-whitespace"], true)?
         assert r.force && r.relative && r.backup && r.diffstat && r.trim && std.bytes.eq(r.fork, "part")
         assert (try qd_options([b"-z", b"part"], true)).is_err()
+        assert (try qd_options([b"--preview", b"-zpart"], true)).is_err()
+        assert (try qd_options([b"-z", b"--record-exec"], true)).is_err()
+        assert (try qd_options([b"--preview"], false)).is_err()
+        assert (try qd_options([b"--record-exec", b"--diff=viewer"], false)).is_err()
+    }
+}
+
+test "refresh --preview refuses diffstat output redirections" {
+    provide { std.sys.Env.Test, Posix } {
+        for value in ["-kooutput", "-e errors"] {
+            std.sys.Env.TestControl.set("QUILT_DIFFSTAT_OPTS", value)
+            assert (try qd_options([b"--preview", b"--diffstat"], true)).is_err()
+        }
     }
 }
 
@@ -274,6 +287,167 @@ test "refresh and fork preserve Git modes and empty rename destinations through 
     }
 }
 
+test "refresh --record-exec previews and replays both directions with or without text" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        for up in [true, false] {
+            let before = if up { 0o100644u32 } else { 0o100755u32 }
+            let after = if up { 0o100755u32 } else { 0o100644u32 }
+            let modes = if up { b"old mode 100644\nnew mode 100755\n" } else { b"old mode 100755\nnew mode 100644\n" }
+            for text in [b"old\n", b"ne\xfe\n"] {
+                let base = qd_temp(root)?
+                defer root.remove_tree_at_bytes(base)?
+                let q = qd_test_tree(root, base)?
+                qdb(root, q)?
+                let file = join_path(base, b"tool \xff")
+                let patch = qpatch(q, "alpha.patch")
+                let marker = join_path(q.pc, "alpha.patch~refresh")
+                let stamp = qbackup(q, "alpha.patch", ".timestamp")
+                save(root, file, Image { exists: true, mode: before, data: b"old\n" }, true, 4096, 0)?
+                assert q_edit(root, q, "add", [b"tool \xff"])? == 0
+                save(root, file, Image { exists: true, mode: after, data: bytes(text) }, false, 4096, 0)?
+                qput(root, patch, b"title\xfd\n\n")?
+                qput(root, marker, "")?
+                qput(root, stamp, "old stamp")?
+                let args: Vec<Vec<u8>> = [b"--no-index", b"--no-timestamps", b"-pab"]
+                let plain = qd_test_call(root, q, false, args)?
+                assert plain.code == 0 && !std.bytes.starts_with(plain.out, "diff --git")
+                let body = qcat("diff --git \"a/", file, qcat("\" \"b/", file, "\"\n"))
+                body.push_bytes(modes)
+                body.push_bytes(plain.out)
+                let ordinary = args.clone()
+                ordinary.push(b"--preview")
+                args.push(b"--record-exec")
+                assert qd_test_call(root, q, false, args)?.out == body
+                args.push(b"alpha.patch")
+                let preview = args.clone()
+                preview.push(b"--preview")
+                let shown = qd_test_call(root, q, true, preview)?
+                assert shown.code == 0 && shown.out == qcat(b"title\xfd\n\n", body, "")
+                assert qread(root, patch)? == b"title\xfd\n\n" && qexists(root, marker)
+                assert qread(root, stamp)? == b"old stamp" && qread(root, q.series)? == q.raw
+                assert qd_test_call(root, q, true, args)?.code == 0 && !qexists(root, marker)
+                assert qread(root, patch)? == shown.out
+                assert qd_test_call(root, q, true, ordinary)?.out == shown.out
+                assert q_pop(root, q, "pop", [])? == 0
+                let original = read_image(root, file, false)?
+                assert original.mode == before && original.data == b"old\n"
+                qload(root, mut q, "push")?
+                assert q_push(root, q, "push", [])? == 0
+                let replay = read_image(root, file, false)?
+                assert replay.mode == after && std.bytes.eq(replay.data, text)
+            }
+        }
+    }
+}
+
+test "refresh --record-exec separates mode-only, ordinary and new executable files" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let base = qd_temp(root)?
+        defer root.remove_tree_at_bytes(base)?
+        let q = qd_test_tree(root, base)?
+        qdb(root, q)?
+        qput(root, q.series, qcat("alpha.patch -d ", base, "\n"))?
+        qload(root, mut q, "add")?
+        let a = join_path(base, "\"a")
+        let b = join_path(base, "b")
+        let c = join_path(base, "c")
+        save(root, a, Image { exists: true, mode: 0o100644, data: b"a\n" }, true, 4096, 0)?
+        qput(root, b, "b\n")?
+        assert q_edit(root, q, "add", [b"\"a", b"b", b"c"])? == 0
+        save(root, a, Image { exists: true, mode: 0o100755, data: b"a\n" }, false, 4096, 0)?
+        qput(root, b, "edited\n")?
+        save(root, c, Image { exists: true, mode: 0o100755, data: b"created\n" }, true, 4096, 0)?
+        let shown = qd_test_call(root, q, true, [b"--record-exec", b"--preview", b"-p0"])?
+        assert qparse(shown.out, 0)?.files.len() == 3
+        assert std.bytes.find(shown.out, 0, shown.out.len(), "diff --git b b\n--- ") < shown.out.len()
+        let args: Vec<Vec<u8>> = [b"--record-exec", b"--no-index", b"--no-timestamps", b"-p0"]
+        let diff = qd_test_call(root, q, false, args)?
+        assert diff.code == 0 && qparse(diff.out, 0)?.files.len() == 3
+        assert qd_test_call(root, q, true, args)?.code == 0
+        assert qread(root, qpatch(q, "alpha.patch"))? == diff.out
+        qload(root, mut q, "pop")?
+        assert q_pop(root, q, "pop", [])? == 0
+        assert stack_regular(root, a)? == 0o100644 && qread(root, b)? == b"b\n" && !qexists(root, c)
+        qload(root, mut q, "push")?
+        assert q_push(root, q, "push", [])? == 0
+        assert stack_regular(root, a)? == 0o100755 && qread(root, b)? == b"edited\n"
+        assert stack_regular(root, c)? == 0o100755 && qread(root, c)? == b"created\n"
+    }
+}
+
+test "refresh --record-exec rejects other executable transitions, links and protected paths" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let base = qd_temp(root)?
+        defer root.remove_tree_at_bytes(base)?
+        let q = qd_test_tree(root, base)?
+        let file = join_path(base, "tool")
+        let patch = qpatch(q, "alpha.patch")
+        let marker = join_path(q.pc, "alpha.patch~refresh")
+        let args: Vec<Vec<u8>> = [b"--record-exec", b"--no-timestamps", b"-pab"]
+        let imported = qcat("diff --git a/", file, qcat(" b/", file, "\nold mode 100644\nnew mode 100751\n"))
+        qput(root, patch, imported)?
+        qput(root, marker, "")?
+        save(root, qbackup(q, "alpha.patch", file), Image { exists: true, mode: 0o100644, data: b"x" }, true, 4096, 0)?
+        save(root, file, Image { exists: true, mode: 0o100751, data: b"x" }, true, 4096, 0)?
+        let preview = args.clone()
+        preview.push(b"--preview")
+        assert std.bytes.ends_with(qd_test_call(root, q, true, preview)?.out, imported)
+        for mode in [0o100700u32, 0o120000u32] {
+            save(root, file, Image { exists: true, mode, data: b"target" }, true, 4096, 0)?
+            let bad: Option<QResult> = try qd_test_call(root, q, true, args)
+            assert bad.is_none()
+            qunlink(root, file)?
+        }
+        assert qread(root, patch)? == imported && qexists(root, marker)
+        qput(root, patch, "title\n")?
+        qmkdir(root, file)?
+        let directory: Option<QResult> = try qd_test_call(root, q, true, args)
+        assert directory.is_none()
+        root.unlink_at_bytes(file, std.os.AT_REMOVEDIR)?
+        save(root, file, Image { exists: true, mode: 0o100755, data: b"saved\n" }, true, 4096, 0)?
+        save(root, patch, Image { exists: true, mode: 0o120000, data: b"../tool" }, false, 4096, 0)?
+        let alias: Option<QResult> = try qd_test_call(root, q, true, args)
+        assert alias.is_none() && qread(root, file)? == b"saved\n"
+        qunlink(root, patch)?
+        qput(root, patch, "title\n")?
+        qput(root, qbackup(q, "alpha.patch", q.series), "forged\n")?
+        let unsafe: Option<QResult> = try qd_test_call(root, q, true, args)
+        assert unsafe.is_none()
+        assert qread(root, patch)? == b"title\n" && qexists(root, marker) && qread(root, q.series)? == q.raw
+    }
+}
+
+test "refresh --record-exec protects pending aliases to the patch and its backup" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let base = qd_temp(root)?
+        defer root.remove_tree_at_bytes(base)?
+        let q = qd_test_tree(root, base)?
+        let file = join_path(base, "run")
+        qput(root, qbackup(q, "alpha.patch", file), "x\n")?
+        save(root, file, Image { exists: true, mode: 0o100755, data: b"x\n" }, true, 4096, 0)?
+        qput(root, qpatch(q, "alpha.patch"), "header\n")?
+        qput(root, qpatch(q, "alpha.patch~"), "saved\n")?
+        for dest in ["alpha.patch", "alpha.patch~"] {
+            let link = Image { exists: true, mode: 0o120000, data: bytes(dest) }
+            save(root, qpatch(q, "beta.patch"), link, false, 4096, 0)?
+            let flags: Vec<Vec<u8>> = [b"--record-exec", b"--backup", b"--preview"]
+            let preview: Option<QResult> = try qd_test_call(root, q, true, flags)
+            let write: Option<QResult> = try qd_test_call(root, q, true, flags[..2])
+            assert preview.is_none() && write.is_none()
+            assert qread(root, qpatch(q, "alpha.patch"))? == b"header\n"
+            assert qread(root, qpatch(q, "alpha.patch~"))? == b"saved\n"
+        }
+    }
+}
+
 test "refresh uses the original absence when a Git creation is followed by chmod" {
     provide { PopTest, std.os.Libc, Posix } {
         let root = std.os.DirFd.open_dir_bytes(".")?
@@ -434,7 +608,14 @@ test "refresh strips only changed lines and retains headers and a raw backup" {
         qput(root, patch, "title\n\n")?
         qput(root, qbackup(q, "alpha.patch", file), "keep  \nbase\n")?
         qput(root, file, "keep  \nchanged \t\nlast ")?
-        let res = qd_test_call(root, q, true, [b"--no-timestamps", b"--no-index", b"-p0", b"--backup", b"-c", b"--strip-trailing-whitespace"])?
+        let args: Vec<Vec<u8>> = [b"--no-timestamps", b"--no-index", b"-p0", b"--backup", b"-c", b"--strip-trailing-whitespace"]
+        let preview = args.clone()
+        preview.push(b"--preview")
+        let shown = qd_test_call(root, q, true, preview)?
+        assert shown.code == 0 && qread(root, patch)? == b"title\n\n" && !qexists(root, qcat(patch, "~", ""))
+        assert qread(root, file)? == b"keep  \nchanged \t\nlast " && qread(root, q.series)? == q.raw
+        let res = qd_test_call(root, q, true, args)?
+        assert shown.out == qread(root, patch)?
         assert res.code == 0 && std.bytes.starts_with(res.err, "Removing trailing whitespace from lines 2,3 of ")
         assert std.bytes.eq(read_image(root, file, false)?.data, "keep  \nchanged\nlast")
         assert std.bytes.eq(read_image(root, qcat(patch, "~", ""), false)?.data, "title\n\n")

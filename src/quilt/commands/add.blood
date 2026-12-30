@@ -1,0 +1,122 @@
+namespace bquilt
+
+priv struct AddInput {
+    path: Vec<u8> = [],
+    image: Image = Image {},
+    times: Option<std.os.FileTimes> = .None,
+}
+
+priv fn add_input(root: std.os.DirFd, q: Q, arg: [u8], directory: [u8], mut used: std.SecureMap<Vec<u8>, bool>) -> AddInput
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
+    // Validate directories cancelled by ".." before normalizing the operand.
+    let path = qio_relative(root, q.subdir, arg) ?? { fail Problem { message: "Unsafe path", path: bytes(arg) } }
+    qtarget(q, path)?
+    qcheck_directory(directory, path)?
+    if path.is_empty() || used.contains(path) { fail Problem { message: "Overlapping path", path: move path } }
+    used.insert(path.clone(), true)
+    for name in q.applied {
+        if stack_mode(root, qbackup(q, name, path))? != 0 {
+            let tracked = qcat(qd_quote(path, false), " is already tracked by ", qdisplay(q, name))
+            fail Problem { message: "", path: qcat(tracked, "; save your edits separately before quilt remove, then re-add with the right baseline", "") }
+        }
+    }
+    let .Some(st) = edit_stat(root, path)? else { fail Problem { message: "File not found", path: move path } }
+    // Another link could be a patch source or a saved original.
+    if (std.sys.stat_mode(st) & 0o170000) != 0o100000 || std.sys.stat_nlink(st) != 1 {
+        fail Problem { message: "Expected a regular file without other hard links", path: move path }
+    }
+    let image = read_image(root, path, false)?
+    if (image.mode & 0o170000) != 0o100000 || image.data.is_empty() || image.data.contains(0) {
+        fail Problem { message: "Expected a nonempty text file", path: move path }
+    }
+    AddInput { path: move path, image: move image, times: .Some(edit_times(st)) }
+}
+
+priv fn add_preview(original: AddInput, edited: AddInput, file: [u8], modes: bool)
+    needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let a = qd_quote(join_path("a", file), false)
+    let b = qd_quote(join_path("b", file), false)
+    let source = if original.image.exists { qd_quote(original.path, false) } else { bytes("/dev/null") }
+    qout(qcat(source, " -> ", qcat(qd_quote(edited.path, false), "\n", "")))?
+    if modes {
+        let header = qcat("diff --git ", a, " ")
+        header.push_bytes(b)
+        if original.image.exists {
+            header.push_str("\nold mode ")
+            write_mode(mut header, original.image.mode & 0o100777)
+            header.push_str("new mode ")
+        } else { header.push_str("\nnew file mode ") }
+        write_mode(mut header, edited.image.mode & 0o100777)
+        qout(header)?
+    }
+    if original.image.data == edited.image.data { return }
+    // Compare the validated bytes without reopening either user path or reading QUILT_DIFF_OPTS.
+    let fd = qio_capture()?
+    defer std.os.close_quiet(move fd)
+    std.os.write_all(fd, original.image.data)?
+    let old = if original.image.exists { move a } else { bytes("/dev/null") }
+    let diff = qexec([b"/usr/bin/diff", b"-u", b"--label", move old, b"--label", move b,
+                      b"--", setup_fd(fd.borrow().raw_fd()), b"-"], edited.image.data)?
+    if diff.code != 1 || !std.bytes.starts_with(diff.out, "--- ") {
+        fail Problem { message: "Cannot preview changes", path: edited.path.clone() }
+    }
+    qout(diff.out)?
+}
+
+priv fn add_record(root: std.os.DirFd, backups: [Vec<u8>], original: AddInput, report: QResult)
+    needs { std.os.Libc, Posix, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError }
+{
+    let txn = StackTxn {}
+    defer stack_finish(root, txn)
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC
+    for backup in backups {
+        stack_parents(root, mut txn, backup)?
+        let dir = parent_dir(root, backup, false)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let fd = dir.open_at_bytes(backup[leaf_start(backup)..], flags, if original.image.exists { 0o600 } else { 0o666 })?
+        txn.changes.push(StackChange { path: backup.clone() })
+        write_regular(move fd, original.image, 65536, original.times)?
+    }
+    qerr(report.err)?
+    qout(report.out)?
+    txn.committed = true
+}
+
+priv fn late_add(root: std.os.DirFd, q: Q, patch: [u8], directory: [u8], opt: EditArgs) -> u8
+    needs { std.os.Libc, Posix, std.sys.Process, std.sys.Stdio, std.sys.Random }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    if !stack_source(q, patch) || !q.linked_patches.is_empty() {
+        fail Problem { message: "Unsafe patch location", path: bytes(patch) }
+    }
+    let used = std.SecureMap.new<Vec<u8>, bool>()?
+    for name in q.names {
+        let source = qio_resolve(root, qpatch(q, name), .Read)?
+        used.insert(move source.path, true)
+    }
+    let original = if opt.original.is_empty() { AddInput {} } else { add_input(root, q, opt.original, "", mut used)? }
+    let backups: Vec<Vec<u8>> = []
+    let report = QResult {}
+    let name = qdisplay(q, patch)
+    if !opt.apply { qout(qcat("Preview only: use --apply to add to patch ", name, "\n"))? }
+    for arg in opt.files {
+        let edited = add_input(root, q, arg, directory, mut used)?
+        let modes = ((original.image.mode ^ edited.image.mode) & 0o111) != 0
+        if !original.image.exists {
+            report.err.push_bytes(qcat("Warning: after refresh, pop will remove ", qd_quote(edited.path, false), "\n"))
+        } else if modes {
+            report.err.push_str("Use refresh --record-exec to keep the executable bit change.\n")
+        } else if original.image.data == edited.image.data {
+            fail Problem { message: "No changes from original", path: edited.path.clone() }
+        }
+        if opt.apply {
+            backups.push(qbackup(q, patch, edited.path))
+            report.out.push_bytes(edit_message(edited.path, " added to patch ", name))
+        } else { add_preview(original, edited, edited.path[directory.len()..], modes)? }
+    }
+    if opt.apply { add_record(root, backups, original, report)? }
+    else { qerr(report.err)? }
+    0
+}

@@ -164,8 +164,15 @@ priv fn qpush_one(root: std.os.DirFd, q: Q, index: u64, defaults: QPush, mut cac
         qout(qcat("Patch ", label, " does not apply (enforce with -f)\n"))?
         return false
     }
-    let state = qpush_stage(root, q, patch, src, entry.reverse, opt)?
+    let report = QRejects { collect: !opt.rejects_to.is_empty() }
+    let state = qpush_stage_collect(root, q, patch, src, entry.reverse, opt, mut report)?
     qout(state.messages)?
+    if !report.files.is_empty() {
+        qreject_publish(root, opt.rejects_to, entry, report) catch {
+            std.os.Errno { code } => fail Problem { message: "Cannot save rejects (errno $code)", path: opt.rejects_to.clone() },
+        }
+        qout(qcat("Rejects saved to ", opt.rejects_to, "/manifest.json\n"))?
+    }
     for reject in state.rejects {
         qtarget(q, reject.path)?
         for f in state.files {
@@ -181,6 +188,7 @@ priv fn qpush_one(root: std.os.DirFd, q: Q, index: u64, defaults: QPush, mut cac
         if opt.verbose { qpush_restore_messages(reversed)? }
         return false
     }
+    if report.collect { qreject_check_writes(state, opt)? }
     if opt.transactional { qtx_record(root, q, index, state, mut cache)? }
     qpush_commit(root, q, index, state, opt.directory, opt.transactional)?
     if !qexists(root, path) { qout(qcat("Patch ", label, " does not exist; applied empty patch\n"))? }
@@ -253,6 +261,7 @@ priv fn q_push(root: std.os.DirFd, q: Q, cmd: [u8], args: [Vec<u8>]) -> u8
         }
         std.os.DirFd.close_quiet(move dir)
     }
+    if !opt.rejects_to.is_empty() { qreject_preflight(root, q, mut opt)? }
     qdb(root, q)?
     if opt.threads > 1 && !opt.refresh && last - start > 1 {
         if !qparallel(root, q, start, last, opt, opt.threads)? { return 1 }

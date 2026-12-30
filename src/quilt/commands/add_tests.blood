@@ -1,0 +1,182 @@
+namespace bquilt
+
+test "late add previews creations and edits before recording baselines for refresh, pop and push" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let base = qd_temp(root)?
+        defer root.remove_tree_at_bytes(base)?
+        let sub = join_path(base, "src")
+        let q = Q { pc: join_path(base, ".pc"), patches: join_path(base, "patches"), subdir: qcat(sub, "/", "") }
+        qput(root, qpatch(q, "series"), qcat("p -d ", sub, "\n"))?
+        qdb(root, q)?
+        qlog(root, q, [b"p"])?
+        qload(root, mut q, "add")?
+        let script = join_path(sub, b"a \xff")
+        let extra = join_path(sub, "-dash")
+        let file = join_path(sub, "file")
+        let original = join_path(base, b"old \xfe")
+        let added = Image { exists: true, mode: 0o100755, data: b"first\nlast\xff" }
+        let before = Image { exists: true, mode: 0o100751, data: b"same\nold\n" }
+        let after = Image { exists: true, mode: 0o100751, data: b"same\nedited\n" }
+        save(root, script, added, true, 4096, 0)?
+        qput(root, extra, "extra\n")?
+        save(root, original, before, true, 4096, 0)?
+        save(root, file, after, true, 4096, 0)?
+        let ino = std.sys.stat_ino(root.fstatat_bytes(file, 0)?)
+        let script_ino = std.sys.stat_ino(root.fstatat_bytes(script, 0)?)
+        assert q_edit(root, q, "add", [b"--new", b"a \xff", b"--", b"-dash"])? == 0
+        assert q_edit(root, q, "add", [b"--from=../old \xfe", b"file"])? == 0
+        let out = std.sys.Stdio.CaptureControl.stdout_bytes()
+        let err = std.sys.Stdio.CaptureControl.stderr_bytes()
+        assert std.bytes.find(out, 0, out.len(), "--apply") < out.len()
+        assert std.bytes.find(out, 0, out.len(), "new file mode 100755\n") < out.len()
+        assert std.bytes.find(out, 0, out.len(), b"--- /dev/null\n+++ \"b/a \xff\"\n") < out.len()
+        assert std.bytes.find(out, 0, out.len(), b"+first\n+last\xff\n\\ No newline at end of file\n") < out.len()
+        assert std.bytes.find(out, 0, out.len(), b"old \xfe") < out.len()
+        assert std.bytes.ends_with(out, " same\n-old\n+edited\n")
+        assert std.bytes.find(err, 0, err.len(), "pop will remove") < err.len()
+        assert !qexists(root, join_path(q.pc, "p")) && !qexists(root, qpatch(q, "p"))
+        assert q_edit(root, q, "add", [b"--new", b"--apply", b"a \xff", b"--", b"-dash"])? == 0
+        assert q_edit(root, q, "add", [b"--from", b"../old \xfe", b"--apply", b"file"])? == 0
+        assert read_image(root, qbackup(q, "p", script), false)?.data.is_empty()
+        assert read_image(root, qbackup(q, "p", extra), false)?.data.is_empty()
+        let saved = read_image(root, qbackup(q, "p", file), false)?
+        assert saved.data == before.data && saved.mode == before.mode
+        assert ino == std.sys.stat_ino(root.fstatat_bytes(file, 0)?)
+        assert script_ino == std.sys.stat_ino(root.fstatat_bytes(script, 0)?)
+        assert read_image(root, file, false)?.data == after.data && read_image(root, script, false)?.data == added.data
+        qput(root, original, "independent\n")?
+        assert q_refresh(root, q, "refresh", [b"-pab", b"--no-timestamps"])? == 0
+        assert q_pop(root, q, "pop", [])? == 0
+        assert !qexists(root, script) && !qexists(root, extra)
+        let restored = read_image(root, file, false)?
+        assert restored.data == before.data && restored.mode == before.mode
+        assert qread(root, original)? == b"independent\n"
+        qload(root, mut q, "push")?
+        assert q_push(root, q, "push", [])? == 0
+        let created = read_image(root, script, false)?
+        assert created.data == added.data && created.mode == added.mode
+        let replayed = read_image(root, file, false)?
+        assert replayed.data == after.data && replayed.mode == after.mode
+        assert qread(root, extra)? == b"extra\n"
+    }
+}
+
+test "late add rejects conflicting options without changing ordinary add operands" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-add-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = pop_test_stack(root, [b"p"])?
+        qput(root, "a", "new\n")?
+        qput(root, "b", "other\n")?
+        qput(root, "--new", "literal\n")?
+        let invalid: Vec<Vec<Vec<u8>>> = [
+            [b"--apply", b"a"], [b"--new"], [b"--from"], [b"--from=", b"a"],
+            [b"--new", b"--from=b", b"a"], [b"--from", b"--new", b"a"], [b"--from=b", b"a", b"b"],
+            [b"--new", b"-Pp", b"a"], [b"--new", b"--new", b"a"],
+            [b"--from", b"b", b"--from=b", b"a"], [b"--new", b"--apply", b"--apply", b"a"],
+        ]
+        for args in invalid { assert q_edit(root, q, "add", args)? == 1 }
+        assert q_edit(root, q, "edit", [b"--new", b"a"])? == 1
+        assert qfiles(root, q, "p")?.is_empty()
+        assert q_edit(root, q, "add", [b"--", b"--new"])? == 0
+        assert qread(root, ".pc/p/--new")? == b"literal\n"
+    }
+}
+
+test "late add refuses unsafe, ambiguous and already tracked inputs before registering any file" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-add-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = pop_test_stack(root, [b"prev", b"p"])?
+        qput(root, "dir/a", "edit\n")?
+        qput(root, "b", "second\n")?
+        qput(root, "plain", "other\n")?
+        qput(root, "empty", "")?
+        qput(root, "binary", b"x\x00y")?
+        qput(root, "tracked", "unsaved\n")?
+        qput(root, ".pc/prev/tracked", "first\n")?
+        qput(root, ".pc/p/tracked", "prior\n")?
+        qput(root, "earlier", "applied\n")?
+        qput(root, ".pc/prev/earlier", "before\n")?
+        qput(root, ".timestamp", "file\n")?
+        qput(root, "source", "header\n")?
+        save(root, "patches/p", Image { exists: true, mode: 0o120000, data: b"../source" }, true, 4096, 0)?
+        save(root, "link", Image { exists: true, mode: 0o120000, data: b"dir" }, true, 4096, 0)?
+        save(root, "alias", Image { exists: true, mode: 0o120000, data: b"b" }, true, 4096, 0)?
+        save(root, ".pc/p/trap", Image { exists: true, mode: 0o120000, data: b"../../dir" }, true, 4096, 0)?
+        qput(root, "trap/file", "safe\n")?
+        root.link_at_bytes("b", root, "other", 0)?
+        let invalid: Vec<Vec<u8>> = [
+            b"missing", b"empty", b"binary", b"dir", b"alias", b"link/a", b"link/../plain", b"trap/file",
+            b"../b", b"/etc/passwd", b".pc/applied-patches", b".timestamp", b"patches/series", b"source",
+            b"tracked", b"earlier", b"./dir/a",
+        ]
+        for arg in invalid {
+            assert (q_edit(root, q, "add", [b"--new", b"--apply", b"dir/a", arg.clone()]) ?? 1) != 0
+            assert !qexists(root, ".pc/p/dir")
+            assert (q_edit(root, q, "add", [b"--from", arg.clone(), b"--apply", b"dir/a"]) ?? 1) != 0
+            assert !qexists(root, ".pc/p/dir")
+        }
+        assert (q_edit(root, q, "add", [b"--from=other", b"--apply", b"b"]) ?? 1) != 0
+        assert !qexists(root, ".pc/p/b") && !qexists(root, "dir/file")
+        assert qread(root, "dir/a")? == b"edit\n" && qread(root, "tracked")? == b"unsaved\n"
+        assert qread(root, ".pc/prev/tracked")? == b"first\n" && qread(root, ".pc/p/tracked")? == b"prior\n"
+        assert qread(root, ".pc/applied-patches")? == b"prev\np\n" && qread(root, "source")? == b"header\n"
+        q.raw = b"prev\np -d dir\n"
+        assert (q_edit(root, q, "add", [b"--new", b"--apply", b"dir/a", b"plain"]) ?? 1) != 0
+        assert !qexists(root, ".pc/p/dir") && !qexists(root, ".pc/p/plain")
+        assert q_edit(root, q, "add", [b"--new", b"--apply", b"dir/a"])? == 0
+        assert qread(root, ".pc/p/dir/a")?.is_empty() && qexists(root, ".pc/p/dir/a")
+    }
+}
+
+test "late add preserves the original mode and previews executable-only changes" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-add-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = pop_test_stack(root, [b"p"])?
+        save(root, "old", Image { exists: true, mode: 0o100644, data: b"same\n" }, true, 4096, 0)?
+        save(root, "f", Image { exists: true, mode: 0o100755, data: b"same\n" }, true, 4096, 0)?
+        assert q_edit(root, q, "add", [b"--from=old", b"f"])? == 0
+        assert std.bytes.ends_with(std.sys.Stdio.CaptureControl.stdout_bytes(), "old mode 100644\nnew mode 100755\n")
+        assert !qexists(root, ".pc/p/f")
+        assert q_edit(root, q, "add", [b"--apply", b"--from=old", b"f"])? == 0
+        assert read_image(root, ".pc/p/f", false)?.mode == 0o100644
+        assert read_image(root, "f", false)?.mode == 0o100755
+    }
+}
+
+test "late add rolls back created directories after an exclusive backup write fails and can retry" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-add-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qmkdir(root, ".pc/p/keep")?
+        qput(root, ".pc/p/taken", "prior\n")?
+        let paths: Vec<Vec<u8>> = [b".pc/p/keep/new/a", b".pc/p/taken"]
+        let report = QResult { out: b"done\n" }
+        let collision = try {
+            add_record(root, paths, AddInput {}, report)?
+            false
+        } catch {
+            std.os.Errno { code } => code == std.os.EEXIST,
+            _ => ?,
+        }
+        assert collision
+        assert qdir(root, ".pc/p/keep") && !qexists(root, ".pc/p/keep/new")
+        assert qread(root, ".pc/p/taken")? == b"prior\n"
+        assert std.sys.Stdio.CaptureControl.stdout_bytes().is_empty()
+        qunlink(root, ".pc/p/taken")?
+        add_record(root, paths, AddInput {}, report)?
+        for path in paths { assert read_image(root, path, false)?.data.is_empty() }
+    }
+}

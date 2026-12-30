@@ -3,6 +3,9 @@ namespace bquilt
 priv struct EditArgs {
     patch: Vec<u8> = [],
     files: Vec<Vec<u8>> = [],
+    late: bool = false,
+    original: Vec<u8> = [],
+    apply: bool = false,
     delete: bool = false,
     invalid: bool = false,
 }
@@ -11,6 +14,8 @@ priv fn edit_args(cmd: [u8], args: [Vec<u8>]) -> EditArgs
     needs { std.sys.Stdio } fails { std.sys.IoError }
 {
     let result = EditArgs {}
+    let add = std.bytes.eq(cmd, "add")
+    let named = false
     let snapshot = std.bytes.eq(cmd, "snapshot")
     let editor = std.bytes.eq(cmd, "edit") || std.bytes.eq(cmd, "vi")
     let positional = false
@@ -22,6 +27,20 @@ priv fn edit_args(cmd: [u8], args: [Vec<u8>]) -> EditArgs
             result.files.push(bytes(arg))
         } else if std.bytes.eq(arg, "--") {
             positional = true
+        } else if add && std.bytes.eq(arg, "--apply") {
+            if result.apply { result.invalid = true }
+            result.apply = true
+        } else if add && (std.bytes.eq(arg, "--new") || std.bytes.eq(arg, "--from") || arg.starts_with("--from=")) {
+            if result.late { result.invalid = true }
+            result.late = true
+            if std.bytes.eq(arg, "--new") { continue }
+            if arg.starts_with("--from=") {
+                result.original = bytes(arg[7..])
+            } else if i < args.len() && !args[i].view_of().starts_with("--") {
+                result.original = args[i].clone()
+                i += 1
+            }
+            if result.original.is_empty() { result.invalid = true }
         } else if arg[1] == '-' {
             qerr(qcat("getopt: unrecognized option '", arg, "'\n"))?
             result.invalid = true
@@ -30,6 +49,7 @@ priv fn edit_args(cmd: [u8], args: [Vec<u8>]) -> EditArgs
                 if snapshot && arg[j] == 'd' {
                     result.delete = true
                 } else if !snapshot && !editor && arg[j] == 'P' {
+                    named = true
                     if j + 1 < arg.len() {
                         result.patch = bytes(arg[j + 1..])
                     } else if i < args.len() {
@@ -47,7 +67,13 @@ priv fn edit_args(cmd: [u8], args: [Vec<u8>]) -> EditArgs
             }
         }
     }
-    if result.invalid || result.files.is_empty() != snapshot {
+    if result.late || result.apply {
+        if result.invalid || !result.late || named || result.files.is_empty() ||
+           (!result.original.is_empty() && result.files.len() != 1) {
+            qerr("Usage: quilt add --new [--apply] FILE ...\n       quilt add --from=ORIGINAL [--apply] FILE\n")?
+            result.invalid = true
+        }
+    } else if result.invalid || result.files.is_empty() != snapshot {
         if snapshot { qout("Usage: quilt snapshot [-d]\n")? }
         else if editor { qout("Usage: quilt edit file ...\n")? }
         else { qout(qcat("Usage: quilt ", cmd, " [-P patch] {file} ...\n"))? }
@@ -426,6 +452,7 @@ priv fn q_edit(root: std.os.DirFd, q: Q, cmd: [u8], args: [Vec<u8>]) -> u8
     if std.bytes.eq(cmd, "snapshot") { return edit_snapshot(root, q, opt.delete)? }
     let patch = qfind(q, opt.patch, true)?
     let directory = qseries_directory(q, qindex(q.names, patch))?
+    if opt.late { return late_add(root, q, patch, directory, opt)? }
     if !directory.is_empty() {
         for arg in opt.files { qcheck_directory(directory, qpath(q, arg)?)? }
     }

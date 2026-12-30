@@ -2,6 +2,8 @@ namespace bquilt
 
 priv struct QDiffOptions {
     refresh: bool = false,
+    preview: bool = false,
+    record_exec: bool = false,
     patch: Vec<u8> = [],
     first: Vec<u8> = [],
     files: Vec<Vec<u8>> = [],
@@ -56,6 +58,8 @@ priv fn qd_options(args: [Vec<u8>], refresh: bool) -> QDiffOptions
             if std.bytes.eq(arg, "--sort") { o.sort = true }
             else if std.bytes.eq(arg, "--no-index") { o.index = false }
             else if std.bytes.eq(arg, "--no-timestamps") { o.timestamps = false }
+            else if std.bytes.eq(arg, "--record-exec") { o.record_exec = true }
+            else if refresh && std.bytes.eq(arg, "--preview") { o.preview = true }
             else if refresh && std.bytes.eq(arg, "--backup") { o.backup = true }
             else if refresh && std.bytes.eq(arg, "--diffstat") { o.diffstat = true }
             else if refresh && std.bytes.eq(arg, "--strip-trailing-whitespace") { o.trim = true }
@@ -115,6 +119,21 @@ priv fn qd_options(args: [Vec<u8>], refresh: bool) -> QDiffOptions
     }
     if refresh && o.relative && !o.patch.is_empty() {
         fail Problem { message: "Can only refresh the topmost patch with -z currently" }
+    }
+    if o.relative && (o.preview || o.record_exec) {
+        fail Problem { message: "Cannot combine -z with --preview or --record-exec" }
+    }
+    if o.record_exec && (o.snapshot || o.reverse || !o.first.is_empty() || !o.utility.is_empty()) {
+        fail Problem { message: "Cannot combine --record-exec with --snapshot, -R, --combine or --diff" }
+    }
+    if o.diffstat && (o.preview || o.record_exec) {
+        let opts: Vec<Vec<u8>> = []
+        qd_words(mut opts, qenv("QUILT_DIFFSTAT_OPTS"))
+        for arg in opts {
+            if arg[0] == '-' && (arg.contains('e') || arg.contains('o')) {
+                fail Problem { message: "Cannot redirect diffstat output with --preview or --record-exec" }
+            }
+        }
     }
     o
 }
@@ -214,6 +233,7 @@ priv struct QDiffPair {
     new: Vec<u8> = [],
     git: bool = false,
     existed: bool = false,
+    recorded: u32 = 0,
 }
 
 priv fn qd_metadata(data: [u8], entry: Entry, directory: [u8], mut pairs: Vec<QDiffPair>) {
@@ -223,7 +243,10 @@ priv fn qd_metadata(data: [u8], entry: Entry, directory: [u8], mut pairs: Vec<QD
     for f in patch.files {
         if !edit_metadata(f) { continue }
         for pair in mut pairs {
-            if pair.git || (pair.file != f.old && pair.file != f.new) { continue }
+            if pair.file != f.old && pair.file != f.new { continue }
+            let mode = if entry.reverse { f.old_mode } else { f.new_mode }
+            if mode != 0 { pair.recorded = mode }
+            if pair.git { continue }
             pair.git = true
             // A later chmod may describe a file created earlier in this patch.
             for first in patch.files {
@@ -233,6 +256,25 @@ priv fn qd_metadata(data: [u8], entry: Entry, directory: [u8], mut pairs: Vec<QD
                 break
             }
         }
+    }
+}
+
+priv fn qd_record_exec(root: std.os.DirFd, mut pairs: Vec<QDiffPair>)
+    needs { std.os.Libc } fails { Problem, std.os.Errno }
+{
+    for pair in mut pairs {
+        if pair.git && !pair.existed { continue }
+        let before = stack_regular(root, pair.old)?
+        let after = stack_regular(root, pair.new)?
+        if after == 0 || before == after || after == pair.recorded { continue }
+        if !pair.git && (before ^ after) & 0o111 == 0 { continue }
+        // A missing file has a non-executable, zero-length quilt backup.
+        if !pair.git && before & 0o111 == 0 && qd_size(root, pair.old)? == 0 && qd_size(root, pair.new)? != 0 { continue }
+        if !(before == 0o100644 && after == 0o100755) && !(before == 0o100755 && after == 0o100644) {
+            fail Problem { message: "--record-exec only supports changes between 0644 and 0755", path: pair.file.clone() }
+        }
+        pair.git = true
+        pair.existed = true
     }
 }
 
@@ -262,6 +304,7 @@ priv fn qd_pairs(root: std.os.DirFd, q: Q, o: QDiffOptions, first: u64, last: u6
             if !wanted.is_empty() && !wanted.contains(file) { continue }
             if names.contains(file) { continue }
             qcheck_directory(o.directory, file)?
+            if o.preview || o.record_exec { qtarget(q, file)? }
             if !safe_path(file) || file == q.pc || std.bytes.starts_with(file, qcat(q.pc, "/", "")) ||
                 (o.trim && (file == q.series || std.bytes.starts_with(file, qcat(q.patches, "/", "")))) {
                 fail Problem { message: "Unsafe path", path: file.clone() }
@@ -406,7 +449,7 @@ priv fn qd_input(root: std.os.DirFd, path: [u8], empty_is_missing: bool) -> Vec<
 
 priv fn qd_quote(label: [u8], index: bool) -> Vec<u8> {
     let quote = for c in label {
-        if c == '\n' || c == '\r' || (!index && (space(c) || c == '"' || c == '\\')) { break true }
+        if c == '\n' || c == '\r' || c == '"' || (!index && (space(c) || c == '\\')) { break true }
     } else { false }
     if !quote { return bytes(label) }
     let out: Vec<u8> = ['"']
@@ -507,9 +550,10 @@ priv fn qd_diff(root: std.os.DirFd, o: QDiffOptions, base: [u8], pair: QDiffPair
     needs { std.os.Libc, Posix, std.sys.Process, std.sys.Stdio, std.sys.Env }
     fails { Problem, std.os.Errno, std.sys.IoError }
 {
-    let old = qd_input(root, if o.reverse { pair.new } else { pair.old }, !(o.refresh && pair.existed))?
+    let metadata = o.refresh || o.record_exec
+    let old = qd_input(root, if o.reverse { pair.new } else { pair.old }, !(metadata && pair.existed))?
     let new = qd_input(root, if o.reverse { pair.old } else { pair.new }, !o.utility.is_empty())?
-    let added = o.refresh && std.bytes.eq(old, "/dev/null") && !std.bytes.eq(new, "/dev/null")
+    let added = metadata && std.bytes.eq(old, "/dev/null") && !std.bytes.eq(new, "/dev/null")
     if !o.utility.is_empty() {
         let check = qexec([b"diff", b"-q", b"--", old.clone(), new.clone()], "")?
         if check.code > 1 { qerr(check.err)?; return QResult { code: 1 } }
@@ -528,7 +572,7 @@ priv fn qd_diff(root: std.os.DirFd, o: QDiffOptions, base: [u8], pair: QDiffPair
         else if ab { join_path("b", file) } else { join_path(base, file) }
     let orig = if ab { join_path("a", file) }
         else if !zero { qcat(base, ".orig/", file) }
-        else if std.bytes.eq(new, "/dev/null") { bytes(file) } else { qcat(file, ".orig", "") }
+        else if pair.existed || std.bytes.eq(new, "/dev/null") { bytes(file) } else { qcat(file, ".orig", "") }
     let opts = qenv("QUILT_DIFF_OPTS")
     let a = qd_label(orig, old, o.timestamps)?
     let b = qd_label(index, new, o.timestamps)?
@@ -557,8 +601,8 @@ priv fn qd_diff(root: std.os.DirFd, o: QDiffOptions, base: [u8], pair: QDiffPair
         qerr(qcat("Diff failed on file '", new, "', aborting\n"))?
         return QResult { code: 1 }
     }
-    let before = if pair.existed && o.refresh { stack_regular(root, pair.old)? & 0o100777 } else { 0 }
-    let after = if added || (pair.git && o.refresh) { stack_regular(root, pair.new)? & 0o100777 } else { 0 }
+    let before = if pair.existed && metadata { stack_regular(root, pair.old)? & 0o100777 } else { 0 }
+    let after = if added || (pair.git && metadata) { stack_regular(root, pair.new)? & 0o100777 } else { 0 }
     let modes = if result.out.is_empty() { pair.git && before != after }
         else if added { (after & 0o111) != 0 }
         else { before != 0 && after != 0 && (before != after || qd_size(root, pair.old)? == 0) }
@@ -848,13 +892,14 @@ priv fn qd_refresh(root: std.os.DirFd, q: Q, o: QDiffOptions, original: [u8], pa
         return 1
     }
     warnings.sort_by { a, b => std.bytes.cmp(a.file, b.file) }
-    for ws in warnings { qerr(qd_ws_message(ws, o.trim))? }
+    for ws in warnings { qerr(qd_ws_message(ws, o.trim && !o.preview))? }
     let zero = std.bytes.eq(o.strip, "0")
     let data = if o.relative { [] } else { qd_header(patch) }
     if o.diffstat { data = qd_with_stat(data, body, zero)? }
     data.push_bytes(body)
     let changed = o.relative || !std.bytes.eq(data, patch) || !qexists(root, qpatch(q, name))
     let series_data = qd_series(q, original, o.fork, zero)?
+    if o.preview { qout(data)?; return 0 }
     if !qd_install(root, q, o, name, stage, data, changed, series_data, warnings)? { return 1 }
     if !changed { qout(qcat("Patch ", display, " is unchanged\n"))? }
     else if o.relative {
@@ -905,14 +950,28 @@ priv fn qd_run(root: std.os.DirFd, q: Q, args: [Vec<u8>], refresh: bool) -> u8
     let patch = qread_patch(root, q, qpatch(q, name))?
     let directory = qseries_directory(q, qindex(q.names, name))?
     let parts = qd_parts(patch, entry.strip, directory)
-    if refresh { o.directory = move directory }
+    if refresh || o.record_exec { o.directory = move directory }
     let pairs = qd_pairs(root, q, o, first, last, parts)?
+    if refresh && (o.preview || o.record_exec) {
+        let path = qpatch(q, name)
+        if !q.linked_patches.is_empty() || !stack_source(q, name) {
+            fail Problem { message: "Unsafe patch destination", path: move path }
+        }
+        let target = qio_resolve(root, path, .Read)?
+        let backup = if o.backup && target.mode != 0 { qcat(path, "~", "") } else { [] }
+        if target.path != path || (!backup.is_empty() && (backup == q.series || stack_contains(q.pc, backup) ||
+           pairs.any({ p => p.file == backup }))) {
+            fail Problem { message: "Unsafe patch destination", path: move path }
+        }
+        qio_protect_sources(root, q, path, backup)?
+    }
     let stage = if o.relative { qd_temp(root)? } else { [] }
     defer { if !stage.is_empty() { root.remove_tree_at_bytes(stage) ?? {} } }
     if o.relative { qd_relative(root, q, move entry, patch, parts, stage, mut pairs)? }
-    else if refresh { qd_metadata(patch, entry, o.directory, mut pairs) }
-    // A hunkless mode header otherwise consumes the next file's ---/+++ pair.
-    o.git_headers = refresh && !o.index && pairs.any({ pair => pair.git })
+    else if refresh || o.record_exec { qd_metadata(patch, entry, o.directory, mut pairs) }
+    if o.record_exec { qd_record_exec(root, mut pairs)? }
+    // GNU patch can apply a hunkless mode to the next file even across an Index: line.
+    o.git_headers = (refresh || o.record_exec) && pairs.any({ pair => pair.git })
     let base = if std.bytes.eq(o.strip, "1") { qd_base()? } else { [] }
     let shadowed = false
     let body: Vec<u8> = []
