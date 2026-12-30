@@ -26,7 +26,7 @@ Neither tool needs to be installed.
 `check`, `doctor` and the default `reorder` are read-only. Before applying
 a proposed order, review dependencies across files that bquilt cannot infer.
 
-### New in 0.1.5 development
+### New in 0.1.5
 
 | Task | Start with | Next step |
 |---|---|---|
@@ -153,6 +153,25 @@ before the command to override detection and the executable name.
 See the [CLI guide](docs/cli.md) or run `bquilt --help`.
 
 ## Benchmarks
+
+### bquilt 0.1.5
+
+On the Linux kernel and synthetic series, rapid push finished sooner
+than rapidquilt 0.7.1 in **167/168 pairs** on x86_64 and ARM64.
+Median time was **5.3–59.8% lower** across 40 configurations. On
+the kernel series, median peak RSS was **36.6–58.8% lower**. Six
+64-worker cases on x86_64 used 22–43% more CPU under GNU time.
+Compared with bquilt 0.1.4, the eight-worker kernel push on Btrfs
+took 0.45% longer on x86_64 and 0.30% less time on ARM64.
+
+On three clean series on ARM64, `check --refresh-plan --json` took
+2.58–3.25 times as long as `check --json`. Even with no patch files
+to rewrite, a selected refresh took 1.28–1.77 times as long as a
+transactional push with normal output. With 21,504 hunks, peak RSS
+rose from 4,130 to 98,340 KiB. See the
+[measurements and test profiles](docs/benchmarks-0.1.5.md).
+
+### bquilt 0.1.4
 
 In rapid mode, bquilt 0.1.4 finished sooner than rapidquilt 0.7.1 in
 **168/168 pairs** on x86_64 and ARM64. Median time was **2.7–56.8%

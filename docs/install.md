@@ -29,8 +29,8 @@ the package manager's prompt, verify the release provenance with
 for your download:
 
 ```sh
-gh attestation verify bquilt-0.1.4-1.aarch64.rpm -R plusky/bquilt \
-  --source-ref refs/tags/v0.1.4 --signer-workflow plusky/bquilt/.github/workflows/ci.yml
+gh attestation verify bquilt-0.1.5-1.aarch64.rpm -R plusky/bquilt \
+  --source-ref refs/tags/v0.1.5 --signer-workflow plusky/bquilt/.github/workflows/ci.yml
 ```
 
 The same check works for a DEB or tar archive. Each release includes

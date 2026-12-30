@@ -91,9 +91,12 @@ on the behavior of a particular version.
 
 ## Reference tests
 
-We tested the Linux binaries on ARM64 natively and x86_64 under QEMU.
+We ran the reference suites on ARM64 natively and x86_64 under QEMU.
+The [rapid push benchmarks](benchmarks-0.1.5.md#rapid-push) ran natively
+on both machines.
+
 GNU quilt 0.69 (`cf91eb1`) passed all 1,371 command checks in 60 suites.
-Each bquilt 0.1.4 executable passed **1,367/1,371** checks and **59/60**
+Each bquilt 0.1.5 executable passed **1,367/1,371** checks and **59/60**
 suites. The unmodified runner reports four failures in `delete.test`
 for a single failed pop:
 
@@ -108,7 +111,7 @@ Separate recovery tests check the working files, backups and applied log
 after failure and retry. Both implementations passed all 38 checks in the
 optional GNU `patch-wrapper.test`, using GNU's wrapper for that test.
 The disabled `basedir.no-test` is outside those totals. Both bquilt
-0.1.4 executables passed 14/14 checks. We last ran this test with
+0.1.5 executables passed 14/14 checks. We last ran this test with
 GNU quilt in the 0.1.3 comparison, when it passed 13/14.
 
 On each architecture we also ran 2,100 generated push/pop cases and
@@ -120,31 +123,46 @@ popped it with GNU quilt.
 
 The [rapidquilt fixtures](https://github.com/openSUSE/rapidquilt/tree/3f0242a/testdata)
 cover 15 parsing cases, 59 application cases and 13 series. All 87 passed
-with bquilt. In a separate CLI check, 39 successful pushes round-tripped
-through `upgrade` and `pop`, and 20 expected failures preserved the
-inputs. We also compared series output and diagnostics against an
-independently built rapidquilt. In 32 reject scenarios per architecture
+on both architectures. For the parsing cases we compared dry-run
+diagnostics and checked that the input trees stayed unchanged. ARM64
+also ran the internal parser tests. In the CLI checks, 39 successful
+pushes round-tripped through `upgrade` and `pop`, and 20 expected
+failures preserved the inputs. We compared output and diagnostics
+against an independently built rapidquilt. In 32 reject scenarios per architecture
 we checked exit status, output, backups, rejects and the resulting tree.
 We allowed parallel progress lines to arrive in a different order, as
 they did between rapidquilt runs. The upstream Rust suite passed 88/88
 tests on that reference checkout.
 
+On each packaged executable, 697 commands exercised the eight
+[0.1.5 extensions](../README.md#new-in-015), including plain and gzip
+patches, editor cancellation, retries and GNU quilt replay. We checked
+all 38 manual pages and tested completions in Bash, Zsh and Fish.
+
 ## Blood verification
 
-For 0.1.4, [CI](https://github.com/plusky/bquilt/actions/runs/52785778223)
-ran 287 tests in development, release and guarded builds on each
+For 0.1.5, [CI](https://github.com/plusky/bquilt/actions/runs/52848315586)
+ran 358 tests in development, release and guarded builds on each
 architecture. On ARM64 five guarded properties each passed 1,024 cases.
-All 287 tests also passed there in guarded release builds
+All 358 tests also passed there in guarded release builds
 with guards on either side of the allocation, with AddressSanitizer
-and with UndefinedBehaviorSanitizer. ThreadSanitizer covered 35 targeted
-tests.
+and with UndefinedBehaviorSanitizer. ThreadSanitizer covered 97 targeted
+tests. See the [test suite profiles](benchmarks-0.1.5.md#test-suite-profiles).
 
 On ARM64 we compared 256 reversible pushes on Btrfs and tmpfs and
 checked 24 reorderings against an independent model and GNU quilt.
 We interrupted transactional push at 68 points and recovery at 40,
-then checked the restored stack. Separate tests exercised inherited
+then checked the restored stack. At 86 more interruption points during
+selective refresh, we inspected patch sources and verified recovery,
+retry, pop and replay at zero fuzz. Separate tests exercised inherited
 permissions, modification times, interrupted temporary files and the
 fallback when the filesystem cannot create unnamed probe files.
+
+The [Debian profile](cli.md#check-debian-patches) agreed with
+`dpkg-source -x` 1.22.22 on 144 source packages: 24 applied and 120
+failed. The cases varied context, direction, offsets, line endings,
+target paths and series options. This comparison covers patch
+application; it cannot predict whether the package will build.
 
 The [CPU map tests](../src/rapid/placement_tests.blood) run without a
 specific cache topology. We last ran the ARM64 trace tests for 0.1.3.

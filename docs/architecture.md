@@ -63,9 +63,9 @@ Independent files offer more opportunity for parallel staging, but
 backups and stack updates still happen in order. A serial push can
 therefore be faster on a chain of small edits.
 
-The [benchmark profiles](benchmarks-0.1.4.md#linux-profiles) separate
+The [benchmark profiles](benchmarks-0.1.5.md#linux-profiles) separate
 elapsed time from CPU consumption. More workers can shorten a run
-while spending more total CPU time. The [peak memory measurements](benchmarks-0.1.4.md#rapid-push-resource-use)
+while spending more total CPU time. The [peak memory measurements](benchmarks-0.1.5.md#rapid-push-resource-use)
 come from separate runs of the complete command.
 
 ## From command line to patch
