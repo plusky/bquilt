@@ -188,6 +188,24 @@ through bind mounts. If a write fails, writers still attempt the
 remaining files. bquilt reports the first error in the original
 interleaved order.
 
+For at least 4,096 groups, four independent Btrfs lanes and a worker
+pool wide enough to run four writers,
+[`placement.blood`](../src/rapid/placement.blood) tries to keep the
+writers on cores that share one L3 cache. The dispatching thread calls
+`sched_getcpu` and checks that Linux reports `cache/index3` as a unified
+level-three cache. It intersects `shared_cpu_map` with its allowed CPUs
+and uses `topology/core_cpus` to count physical cores. SMT siblings count
+once. A missing attribute, a mask wider than 1,024 bits or fewer than
+four available cores in that cache disables the hint.
+
+Each writer checks that the proposed mask fits its own affinity before
+calling `sched_setaffinity(0, ...)`. It claims directory lanes with a
+relaxed atomic fetch-add. Only the lane index needs to be unique: the
+inputs are immutable and the task join publishes the error ranks.
+On exit the writer tries to restore its previous mask if the current
+mask still matches the hint. Affinity failures do not fail a save.
+Parsing and applying use the original worker pool.
+
 On Btrfs, exchanging a nonempty regular file with its replacement avoids
 starting writeback under the directory lock. If cleanup fails after an exchange,
 bquilt tries to put the original back. Ordinary rename handles

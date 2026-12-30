@@ -510,15 +510,27 @@ priv fn save_states(root: std.os.DirFd, states: [State], entries: [Entry], opt: 
             for k in 0..states.len() { runs.push((k, 1)) }
         }
         let lanes = save_lanes(states, strips, runs)
-        let writes = std.tasks.for_n_bounded(lanes.len(), writers) { lane =>
+        let mask = if states.len() >= 4096 && writers == 4 && lanes.len() >= writers
+            && std.tasks.Tasks.width() >= writers {
+            writer_cpus()
+        } else { [] }
+        // Keep the affinity change outside the per-directory loop.
+        let next = std.sync.Atomic.new(0u64)
+        let writes = std.tasks.for_n_bounded(std.num.min(writers, lanes.len()), writers) { _ =>
+            let old = place_writer(mask)
+            defer restore_writer(old, mask)
             let first = (states.len(), 0i32)
-            for j in lanes[lane] {
-                let (k, count) = runs[j]
-                let start = save_index(states.len(), strips, k)
-                for offset in 0..count {
-                    let i = start + offset
-                    if (try save_group(root, states[i], opt, i, true)) is .Err(e) && k + offset * strips < first.0 {
-                        first = (k + offset * strips, e.code)
+            loop {
+                let lane = next.fetch_add(1, .Relaxed)
+                if lane >= lanes.len() { break }
+                for j in lanes[lane] {
+                    let (k, count) = runs[j]
+                    let start = save_index(states.len(), strips, k)
+                    for offset in 0..count {
+                        let i = start + offset
+                        if (try save_group(root, states[i], opt, i, true)) is .Err(e) && k + offset * strips < first.0 {
+                            first = (k + offset * strips, e.code)
+                        }
                     }
                 }
             }

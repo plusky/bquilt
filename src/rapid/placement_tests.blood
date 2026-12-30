@@ -1,0 +1,25 @@
+namespace bquilt
+
+test "Linux CPU maps number bits from the right across group boundaries" {
+    let mask = cpu_map("80000000,00000001,80000000,8000000f\n")
+    assert mask.len() == 128
+    for i in 0..1024u64 {
+        assert cpu_in(mask, i) == (i < 4 || i == 31 || i == 63 || i == 64 || i == 127)
+    }
+    assert !cpu_in(mask, 1024) && !cpu_in(mask, std.u64.MAX)
+    assert cpu_in(cpu_map("8,00000000\n"), 35)
+}
+
+test "truncated and oversized CPU maps disable writer placement" {
+    assert cpu_map("").is_empty() && cpu_map("\n").is_empty()
+    assert cpu_map("0000000f").is_empty() && cpu_map("0g\n").is_empty()
+    assert cpu_map("0,000f\n").is_empty() && cpu_map(",0000000f\n").is_empty()
+    assert cpu_map("00000000ff\n").is_empty()
+    let text = bytes("80000000")
+    for _ in 0..31u64 { text.push_bytes(",00000000") }
+    text.push('\n')
+    assert cpu_in(cpu_map(text), 1023)
+    let larger = bytes("1,")
+    larger.push_bytes(text)
+    assert cpu_map(larger).is_empty()
+}

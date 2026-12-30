@@ -1,0 +1,87 @@
+namespace bquilt
+
+priv const CPU_BYTES: u64 = 128
+
+priv fn cpu_attribute(cpu: u64, name: str) -> Vec<u8> needs { std.os.Libc } {
+    let path = "/sys/devices/system/cpu/cpu$cpu/$name"
+    let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd = std.os.open(path, flags, 0) ?? { return [] }
+    defer std.os.close_quiet(move fd)
+    let buf = Vec.filled(320, 0u8)
+    let n = std.os.read(fd, mut buf.view_of_mut()) ?? { return [] }
+    buf.slice(0, n)
+}
+
+// sysfs prints 32-bit groups high first. Linux cpu_set_t is little-endian on both targets.
+priv fn cpu_map(text: [u8]) -> Vec<u8> {
+    if text.len() < 2 || text[text.len() - 1] != '\n' { return [] }
+    let mask = Vec.filled(CPU_BYTES, 0u8)
+    let i = text.len() - 1
+    let n = 0u64
+    while i > 0 {
+        if n == CPU_BYTES * 2 { return [] }
+        if n > 0 && n % 8 == 0 {
+            if i < 2 || text[i - 1] != ',' { return [] }
+            i -= 1
+        }
+        i -= 1
+        let digit = hex_digit(text[i])
+        if digit > 15 { return [] }
+        mask[n / 2] |= digit << ((n % 2) * 4).to_u8()
+        n += 1
+    }
+    mask
+}
+
+priv fn affinity() -> Vec<u8> needs { Posix } {
+    let mask = Vec.filled(CPU_BYTES, 0u8)
+    if Posix.get_affinity(0, CPU_BYTES, mut mask.view_of_mut()) != 0 { return [] }
+    mask
+}
+
+priv fn cpu_in(mask: [u8], cpu: u64) -> bool {
+    cpu / 8 < mask.len() && (mask[cpu / 8] & (1u8 << (cpu % 8).to_u8())) != 0
+}
+
+priv fn writer_cpus() -> Vec<u8> needs { Posix, std.os.Libc } {
+    let id = Posix.cpu()
+    if id < 0 { return [] }
+    let cpu = id.to_u64()
+    let allowed = affinity()
+    if !cpu_in(allowed, cpu) || !std.bytes.eq(cpu_attribute(cpu, "cache/index3/level"), "3\n")
+        || !std.bytes.eq(cpu_attribute(cpu, "cache/index3/type"), "Unified\n") { return [] }
+    let shared = cpu_map(cpu_attribute(cpu, "cache/index3/shared_cpu_map"))
+    if !cpu_in(shared, cpu) { return [] }
+    for i in 0..CPU_BYTES { shared[i] &= allowed[i] }
+    if std.bytes.eq(shared, allowed) { return [] }
+    // Four hardware threads may only be two physical cores.
+    let seen = Vec.filled(CPU_BYTES, 0u8)
+    let cores = 0u64
+    for i in 0..CPU_BYTES * 8 {
+        if !cpu_in(shared, i) || cpu_in(seen, i) { continue }
+        let siblings = cpu_map(cpu_attribute(i, "topology/core_cpus"))
+        if !cpu_in(siblings, i) { return [] }
+        for j in 0..CPU_BYTES { seen[j] |= siblings[j] }
+        cores += 1
+        if cores == 4 { return shared }
+    }
+    []
+}
+
+priv fn place_writer(mask: [u8]) -> Vec<u8> needs { Posix } {
+    if mask.is_empty() { return [] }
+    let old = affinity()
+    if old.len() != mask.len() { return [] }
+    for i in 0..old.len() {
+        if (old[i] & mask[i]) != mask[i] { return [] }
+    }
+    if Posix.set_affinity(0, mask.len(), mask) != 0 { return [] }
+    old
+}
+
+priv fn restore_writer(old: [u8], mask: [u8]) needs { Posix } {
+    // Leave an externally changed affinity alone.
+    if !old.is_empty() && std.bytes.eq(affinity(), mask) {
+        let _ = Posix.set_affinity(0, old.len(), old)
+    }
+}

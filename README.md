@@ -213,11 +213,12 @@ while another applies both edits to `a.c`. A rename connects the two
 paths. If it joins groups already processed independently, bquilt replays
 the series before saving. `--dry-run` skips all writes.
 
-On Btrfs, bquilt limits parallel push to four concurrent writers. It can
-swap a nonempty regular file with its replacement using `RENAME_EXCHANGE`
-to avoid starting writeback under the directory lock. Other filesystems
-use atomic rename. Both methods leave other hard links to the original
-file intact.
+On Btrfs, bquilt limits parallel push to four concurrent writers.
+For large saves it tries to keep those writers on cores sharing one L3
+cache within the allowed CPU mask. It can swap a nonempty regular file
+with its replacement using `RENAME_EXCHANGE` to avoid starting writeback
+under the directory lock. Other filesystems use atomic rename. Both
+methods leave other hard links to the original file intact.
 
 The [architecture guide](docs/architecture.md) maps these steps to the
 source and explains memory use and failure recovery.
