@@ -3,7 +3,7 @@ namespace bquilt
 priv const COMMANDS: str = "add annotate applied check completions delete diff doctor edit files fold fork graph grep header import mail man new next patches pop previous push recover refresh remove rename reorder revert series setup snapshot top unapplied upgrade vi"
 
 priv fn manual_entry(cmd: str) -> (str, str, str) {
-    if cmd == "add" { return ("track files in a patch", "Save the current contents before editing. If you already wrote the file, preview its creation with --new or supply a known original with --from. Review the diff before repeating with --apply, then run refresh.", "add --new scripts/build") }
+    if cmd == "add" { return ("track files in a patch", "Save the current contents before editing. After editing, supply a known original with --from or use --new for a newly created file. Both require a local patch directory. Review the diff before repeating with --apply, then run refresh.", "add --from original/Makefile Makefile") }
     if cmd == "annotate" { return ("show which patch introduced each line", "Read the file history through the selected patch. The numbers next to lines refer to the patch list.", "annotate src/file.c") }
     if cmd == "applied" { return ("list applied patches", "Print the applied prefix of the series, optionally through PATCH.", "applied") }
     if cmd == "check" { return ("simulate the unapplied series", "Try the remaining patches in order without changing files or stack metadata. Report offsets, fuzz, ambiguous hunk matches, failed patches and patches blocked by earlier failures. The redundancy check is a heuristic. Review a flagged patch before dropping it.", "check --strict --report --fuzz=0") }
@@ -73,10 +73,10 @@ priv fn doc_options(cmd: str) -> Vec<(str, str)> {
         ("--json", "Write a machine-readable JSON report to standard output."),
         ("--fuzz=N", "Set the maximum fuzz factor for the simulation."),
         ("--prefix", "Show the longest clean prefix of the unapplied series and any later independent patches that pass."),
-        ("--explain PATCH", "Explain the result for one unapplied patch in plain text. Incompatible with --prefix, --report and --json."),
-        ("--refresh-plan", "Preview line ranges, context and edits in series order. Stops at the first blocker. Add --json for replacement bytes. Review offsets and fuzz before selecting patches with push -a --refresh-only PATCH."),
-        ("--omit-next", "Show the series change and simulate the remaining patches without the next entry. This cannot prove the patch was merged upstream."),
-        ("--profile NAME", "Use dpkg-source to check Debian 3.0 (quilt) assumptions, including -p1, zero fuzz and edits under debian/. Still run the package build."),
+        ("--explain PATCH", "Explain one unapplied patch in plain text. Omit --prefix, --report, --json, --profile, --omit-next and --refresh-plan."),
+        ("--refresh-plan", "Preview line ranges, context and edits in series order. An existing .pc must have quilt version metadata. Stops at the first blocker. Only --json may be added, for replacement bytes. Review offsets and fuzz before selecting patches with push -a --refresh-only PATCH."),
+        ("--omit-next", "Preview removing the next entry and simulate the rest. Omit --profile, --prefix, --explain and --refresh-plan. A clean replay cannot prove upstream inclusion."),
+        ("--profile NAME", "Use --profile=dpkg-source to check Debian 3.0 (quilt) assumptions: -p1, zero fuzz and edits under debian/. Omit --omit-next, --prefix, --explain and --refresh-plan. Still run the package build."),
     ] }
     if cmd == "doctor" { return [("--json", "Write the findings as machine-readable JSON to standard output.")] }
     if cmd == "reorder" { return [("--apply", "Write the proposed order to the series file only after validation succeeds.")] }
@@ -109,7 +109,7 @@ priv fn doc_options(cmd: str) -> Vec<(str, str)> {
     if cmd == "add" { return [
         ("-P PATCH", "Select PATCH instead of the top patch for ordinary add."),
         ("--new", "Preview untracked files you know were absent. Popping the patch will remove them."),
-        ("--from FILE", "Preview one edited file against the original bytes in FILE. Both forms require nonempty regular text files inside the tree without other hard links."),
+        ("--from FILE", "Preview one edited file against its original in FILE. Both forms require nonempty regular text files inside the tree without other hard links. For changes between 0644 and 0755, use refresh --record-exec."),
         ("--apply", "Register the absent or supplied original in the top patch. Keep the working files intact."),
     ] }
     if cmd == "annotate" || cmd == "remove" || cmd == "rename" || cmd == "revert" {
@@ -125,7 +125,7 @@ priv fn doc_options(cmd: str) -> Vec<(str, str)> {
     ] }
     if cmd == "fold" { return [
         ("-R", "Reverse the patch."), ("-q", "Reduce output."), ("-f", "Keep successful hunks on failure."), ("-p N", "Strip N path components."),
-        ("--next", "Preview a clean top and the next patch. Requires local sources and matching strip level (0 or 1), direction and directory."),
+        ("--next", "Preview a clean top and the next patch. Requires local sources and matching strip level (0 or 1), direction, directory, whitespace (-l) and empty-file (-E) options. The top patch file must exist. The incoming and combined patches must be nonempty."),
         ("--headers MODE", "With --next, choose both (default), old for the top patch, new for the incoming patch or edit to open both headers in the editor on --apply. Empty output cancels the fold."),
         ("--apply", "With --next, save the combined patch and remove the next series entry. Keep its patch file."),
     ] }
@@ -136,7 +136,7 @@ priv fn doc_options(cmd: str) -> Vec<(str, str)> {
             ("-c", "Use context format."), ("-C N", "Use context format with N lines of context."),
             ("--no-timestamps", "Omit file timestamps."), ("--no-index", "Omit Index headers."),
             ("--sort", "Sort paths before generating the diff."),
-            ("--record-exec", "Record changes between 0644 and 0755 on existing regular files as Git mode lines. Omit -z. Use a local patch file when refreshing."),
+            ("--record-exec", "Record changes between 0644 and 0755 on existing regular files as Git mode lines. Check new file mode if the backup is empty. Omit -z. Use a local patch file when refreshing."),
         ]
         if cmd == "diff" {
             flags.append_move([
@@ -286,6 +286,8 @@ Customize the patch directory, series name and metadata directory.
 .TP
 .BR QUILTRC ", " QUILT_PATCH_OPTS ", " QUILT_ COMMAND _ARGS
 Choose a configuration file, patch options and defaults for a command.
+Pass extension options explicitly; they disable command defaults.
+Remove \-\-preview from QUILT_REFRESH_ARGS before refreshing.
 Specify patch subdirectories with
 .BI \-d " DIR"
 in the series file so replay uses the same paths.

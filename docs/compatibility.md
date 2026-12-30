@@ -31,15 +31,18 @@ on the behavior of a particular version.
   bquilt uses Git object IDs, explicit modes and renames to restore empty
   originals that GNU quilt can remove during `pop`.
 - Patch updates use atomic replacement to protect other hard links. Refresh
-  refuses whitespace stripping when a newer patch shadows the file.
+  refuses to overwrite another patch or a tracked working file through a
+  shared source or backup path. It also refuses whitespace stripping when
+  a newer patch shadows the file.
 - In 0.1.5, [late file tracking](cli.md#track-a-file-after-editing),
   [executable-bit recording](cli.md#record-executable-changes),
   [selective refresh](cli.md#refresh-selected-patches),
   [adjacent folding](cli.md#combine-adjacent-patches) and
   [per-push rejects](cli.md#collect-rejects-from-one-push) require explicit
-  bquilt options. Check Git mode lines before refreshing such patches with
-  GNU quilt 0.69: it can omit them. `header -e --dep3` uses a built-in
-  template; Debian ships a similar extension to GNU quilt.
+  bquilt options. `refresh --preview` and `header -e --template FILE`
+  are also bquilt extensions. `header -e --dep3` uses a built-in template;
+  Debian ships a similar extension to GNU quilt. Check Git mode lines before
+  refreshing such patches with GNU quilt 0.69: it can omit them.
 - `check`, `reorder`, `doctor`, `recover`, `push --until-failure`,
   `push --threads` and `push --transactional` are bquilt extensions.
   Successful quilt pushes still produce version 2 stacks.

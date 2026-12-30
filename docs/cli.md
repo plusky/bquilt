@@ -70,7 +70,9 @@ The new 0.1.5 options below require explicit arguments. bquilt ignores
 the command's `QUILT_<COMMAND>_ARGS` if either the command line or that
 variable requests one of these extensions. This keeps defaults from
 authorizing a write, selecting other patches or forcing a failed push.
-Pass the same formatting flags when previewing and saving.
+Pass backup and formatting flags explicitly. A configured `--preview`
+in `QUILT_REFRESH_ARGS` stops ordinary `refresh`, `push --refresh` and
+`pop --refresh` before they write. Move `--preview` to the command line.
 
 ### Create, refresh and undo a patch
 
@@ -116,12 +118,16 @@ bquilt add --from original/Makefile --apply Makefile
 bquilt refresh
 ```
 
-Both forms preview by default. `--apply` records the baseline in the
-top patch and leaves the working files as you wrote them. Use untracked,
-nonempty regular text files inside the tree, without other hard links.
+Both forms preview by default and require a local patch directory.
+`--apply` records the baseline in the top patch and leaves the working
+files as you wrote them. Use untracked, nonempty regular text files
+inside the tree, without other hard links.
 `--new` can register several files together. `--from` takes one original
-and one edited file. Use `refresh --record-exec` if their executable bits
-differ. If you already ran ordinary `add`, save your edits separately
+and one edited file. Use `refresh --record-exec` for a change between
+`0644` and `0755`. For other permission changes, `--from` warns if
+there are text edits to keep and refuses mode-only edits.
+
+If you already ran ordinary `add`, save your edits separately
 before using `remove`: it restores the backup. A snapshot only covers
 previously tracked files.
 
@@ -147,7 +153,9 @@ with either option. For `diff --record-exec`, also omit `-R`,
 Quilt uses an empty backup for a missing file. If you add text and an
 executable bit to an originally empty, non-executable file, the backup
 alone cannot distinguish that edit from creating a new file. Check for
-`new file mode` in the preview before saving.
+`new file mode` in the preview before saving. If both files are empty
+and there is no Git metadata to settle this, `--record-exec` refuses
+to guess whether the executable should be created.
 
 ### Start a patch header
 
@@ -170,9 +178,9 @@ bquilt fold --next --headers=both
 bquilt fold --next --headers=both --apply
 ```
 
-Put the first patch on top and leave the second unapplied. Review the
-combined patch and series change. `both` keeps both headers by default;
-`old` keeps the top header and `new` keeps the incoming one. `edit`
+Start with the first patch on top and the second next in the series.
+Review the combined patch and series change. The default, `both`, keeps
+both headers. `old` keeps the top header and `new` keeps the incoming one. `edit`
 previews both headers and opens them together in `$EDITOR` on `--apply`.
 Empty output or a failed editor cancels the fold. With
 `--apply`, bquilt folds the incoming changes into the top patch and
@@ -181,11 +189,16 @@ disk. Pop now undoes both sets of edits. Without `--next`, `fold`
 continues to read a patch from standard input.
 
 Use a clean top and local patch files. Both entries must have the same
-strip level (`-p0` or `-p1`), direction, directory, whitespace and
-empty-file options. bquilt refuses binary patches, hard-linked inputs,
-unsafe links, ambiguous empty originals and an empty combined diff.
-Reported write failures roll back. Back up the stack before folding:
-`recover` cannot undo an interrupted fold.
+strip level (`-p0` or `-p1`), direction, directory, whitespace (`-l`)
+and empty-file (`-E`) options. An empty top needs a zero-byte patch
+file (measured after decompression) and no backups. The incoming patch
+and combined diff must be nonempty.
+
+The combined patch records creation modes, using the current umask and
+directory defaults when a mode is implicit. bquilt refuses binary patches,
+hard-linked inputs, linked patch sources, changes of file type and
+ambiguous empty originals. Reported write failures roll back. Back up
+the stack before folding: `recover` cannot undo an interrupted fold.
 
 ### Check a series before pushing
 
@@ -273,7 +286,8 @@ match cannot establish that the change was merged upstream.
 line number `line` and exact `removed_line` bytes. The summary excludes
 this entry; subsequent patches retain their original indices. Both
 `--omit-next` and `--profile` accept `--report`, `--json` and `--strict`.
-Choose just one of these two modes, `--prefix` or `--explain`.
+Choose one mode: `--omit-next`, `--profile`, `--prefix`, `--explain` or
+`--refresh-plan`.
 
 ### Refresh selected patches
 
@@ -293,8 +307,10 @@ Include every patch that needs fuzz. bquilt verifies that the entire
 pending series replays with zero fuzz to the same result before writing.
 It computes each replacement at that patch's position in the series.
 Unselected sources keep their original bytes. Use local, unlinked
-patches. Rewrites need uncompressed unified diffs with one section per
-file. Ordinary `push -a --refresh` refreshes every patch.
+patches. If `.pc` already exists, it must contain quilt version metadata.
+Rewrites need uncompressed unified diffs with one section per file and
+no special permission bits on the patch source. Ordinary
+`push -a --refresh` refreshes every patch.
 
 Keep a copy of the patch directory. An ordinary failure rolls back the
 push and source replacements. After a process interruption, `recover`

@@ -170,8 +170,8 @@ written in total. Replacing the list every time would write 500,500.
 
 `push --transactional`, `recover` and `reorder --apply` take an exclusive
 advisory lock on the working directory. The same lock protects `add --apply`,
-`fold --next --apply`, template editing, `refresh --record-exec` writes,
-`push --refresh-only` and `push --rejects-to`. Other stack commands take
+`fold --apply`, `header -e --template` or `--dep3`, `refresh --record-exec`
+writes, `push --refresh-only` and `push --rejects-to`. Other stack commands take
 a shared lock. Only `doctor` and `recover` allow a pending journal. Locking
 the directory lets `doctor` and `check` inspect an uninitialized tree
 without creating `.pc`. Keep external tools idle until a transaction

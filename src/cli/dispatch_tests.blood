@@ -33,11 +33,13 @@ test "rapid push directory values cannot select quilt or end option parsing" {
     }
 }
 
-test "selective refresh and isolated rejects select quilt even for a top-level series" {
+test "selective refresh and isolated rejects override rapid directory detection" {
     provide { std.sys.Env.Test, std.os.Libc } {
-        for flag in ["--refresh-only=B", "--refresh-only", "--rejects-to=out", "--rejects-to"] {
+        for flags in ["--refresh-only=B", "--refresh-only B", "--rejects-to=out", "--rejects-to out"] {
             std.sys.Env.TestControl.clear_args()
-            for word in ["push", "-d", "tree", flag.clone()] { std.sys.Env.TestControl.push_arg(word) }
+            for word in ["push", "-d", "tree"] { std.sys.Env.TestControl.push_arg(word) }
+            assert detect(std.os.args_bytes())? == .Rapid
+            for word in flags.split(" ") { std.sys.Env.TestControl.push_arg(word) }
             assert detect(std.os.args_bytes())? == .Quilt
         }
     }

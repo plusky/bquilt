@@ -30,13 +30,13 @@ a proposed order, review dependencies across files that bquilt cannot infer.
 
 | Task | Start with | Next step |
 |---|---|---|
-| [Track a file after editing](docs/cli.md#track-a-file-after-editing) | `bquilt add --new script` or `bquilt add --from original file` | Review the diff, repeat with `--apply`, then refresh. |
-| [Record a chmod](docs/cli.md#record-executable-changes) | `bquilt refresh --record-exec --preview` | Omit `--preview` to save the patch with Git mode lines. |
+| [Track a file after editing](docs/cli.md#track-a-file-after-editing) | `bquilt add --from original file` | Review the diff, repeat with `--apply`, then refresh. Use `--new` only for a new file: `pop` removes it. |
+| [Record a chmod](docs/cli.md#record-executable-changes) | `bquilt add script` before `chmod +x script` | Run `bquilt refresh --record-exec --preview`, then omit `--preview` to save. |
 | [Refresh selected patches](docs/cli.md#refresh-selected-patches) | `bquilt check --refresh-plan` | `bquilt push -a --refresh-only fix.patch` keeps other patches intact. |
 | [Separate this run's rejects](docs/cli.md#collect-rejects-from-one-push) | `bquilt push -a --rejects-to run-1` | Inspect the failed hunks and JSON manifest. |
 | [Combine adjacent patches](docs/cli.md#combine-adjacent-patches) | `bquilt fold --next --headers=both` | Review the combined diff and series change, then repeat with `--apply`. |
 | [Seed an empty header](docs/cli.md#start-a-patch-header) | `bquilt header -e --dep3` | Use `--template FILE` for project-specific text. |
-| [Check Debian patch assumptions](docs/cli.md#check-debian-patches) | `bquilt check --profile=dpkg-source` | Review the warnings before running the package build. |
+| [Check Debian patch assumptions](docs/cli.md#check-debian-patches) | `QUILT_PATCHES=debian/patches bquilt check --profile=dpkg-source` | Review the warnings before running the package build. |
 | [Try omitting a patch](docs/cli.md#try-omitting-the-next-patch) | `bquilt check --omit-next` | Inspect the remaining series without editing it. |
 
 ## Install

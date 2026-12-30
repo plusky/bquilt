@@ -228,6 +228,14 @@ priv fn qconfig(rc: [u8])
     }
 }
 
+priv fn qdefaults(key: str) -> Vec<Vec<u8>> needs { std.sys.Env } {
+    let defaults = qenv(key)
+    if defaults.is_empty() { return [] }
+    let vars = QConfigVars {}
+    let pos: u64 = 0
+    qconfig_words(defaults, mut pos, mut vars, false) ?? []
+}
+
 priv struct QConfigFlags {
     switches: str = "",
     values: str = "",
@@ -290,15 +298,20 @@ priv fn qexplicit(cmd: str, args: [Vec<u8>]) -> bool {
     }
 }
 
+priv fn qguard_refresh(cmd: [u8], args: [Vec<u8>]) needs { std.sys.Env } fails { Problem } {
+    let implicit = (std.bytes.eq(cmd, "push") || std.bytes.eq(cmd, "pop")) && qhas_option(args, ["--refresh"])
+    if !implicit && (!std.bytes.eq(cmd, "refresh") || qexplicit("refresh", args)) { return }
+    if qhas_option(qdefaults("QUILT_REFRESH_ARGS"), ["--preview"]) {
+        fail Problem { message: "Remove --preview from QUILT_REFRESH_ARGS and pass it explicitly to refresh" }
+    }
+}
+
 priv fn qargs(cmd: [u8], args: [Vec<u8>]) -> Vec<Vec<u8>> needs { std.sys.Env } {
     let command = std.bytes.to_str_ascii(cmd) ?? ""
     let flags = qconfig_flags(command)
     let values = std.bytes.ByteSet.of(flags.values)
     let switches = std.bytes.ByteSet.of(flags.switches)
-    let vars = QConfigVars {}
-    let defaults = qenv("QUILT_${std.text.ascii_upper_str(command)}_ARGS")
-    let pos: u64 = 0
-    let prefix = qconfig_words(defaults, mut pos, mut vars, false) ?? []
+    let prefix = qdefaults("QUILT_${std.text.ascii_upper_str(command)}_ARGS")
     // A default must neither authorize a write nor change the operation being previewed.
     if !prefix.is_empty() && (qexplicit(command, args) || qexplicit(command, prefix)) { prefix.clear() }
     let out: Vec<Vec<u8>> = []

@@ -29,7 +29,7 @@ priv fn shell_completion(zsh: bool) -> str {
 "# }
     out.push(r#"    local mode=auto cmd='' prev='' word skip='' kind='' candidate
     local -a choices
-    local omit='' patch_list=series
+    local omit='' patch_list=series fuzz='' workers=''
     for word in "${args[@]}"; do
         if [[ -n $skip ]]; then
             skip=''
@@ -44,6 +44,9 @@ priv fn shell_completion(zsh: bool) -> str {
         elif [[ $word == -- ]]; then
             kind='file'
             break
+        elif [[ ${cmd}:$prev == check:--fuzz || ${cmd}:$prev == push:--threads ]]; then
+            [[ $word == = ]] && continue
+            if [[ $cmd == check ]]; then fuzz=$word; else workers=$word; fi
         elif [[ $cmd == push ]]; then
             if [[ $word == --until-failure ]]; then return 0; fi
             omit="$omit --until-failure"
@@ -52,7 +55,8 @@ priv fn shell_completion(zsh: bool) -> str {
                     -a) omit="$omit -a" ;;
                     --refresh-only|--refresh-only=*) mode=selected ;;
                     --rejects-to|--rejects-to=*) mode=quilt; omit="$omit -f -m --merge --transactional --threads --leave-rejects --rejects-to --refresh --refresh-only" ;;
-                    --transactional|--threads|--threads=*|--refresh|--leave-rejects|--merge|--merge=*|-f*|-m*|-[aqv]*[fm]*)
+                    --threads|--threads=*) workers=${word#*=}; omit="$omit --refresh-only" ;;
+                    --transactional|--refresh|--leave-rejects|--merge|--merge=*|-f*|-m*|-[aqv]*[fm]*)
                         omit="$omit --rejects-to --refresh-only" ;;
                     -*) omit="$omit --refresh-only" ;;
                 esac
@@ -61,8 +65,8 @@ priv fn shell_completion(zsh: bool) -> str {
             case $word in
                 --json) omit="$omit --explain --json" ;;
                 --report) omit="$omit --explain --refresh-plan" ;;
-                --strict|--fuzz=0) omit="$omit --refresh-plan" ;;
-                --fuzz|--fuzz=*) omit="$omit --refresh-plan --profile" ;;
+                --strict) omit="$omit --refresh-plan" ;;
+                --fuzz|--fuzz=*) fuzz=${word#*=}; omit="$omit --refresh-plan" ;;
                 --prefix|--omit-next) omit="$omit --prefix --explain --refresh-plan --profile --omit-next" ;;
                 --profile|--profile=*) omit="$omit --fuzz= --prefix --explain --refresh-plan --profile --omit-next" ;;
                 --refresh-plan) omit="$omit --strict --report --fuzz= --prefix --explain --refresh-plan --profile --omit-next" ;;
@@ -71,6 +75,8 @@ priv fn shell_completion(zsh: bool) -> str {
         fi
         prev=$word
     done
+    if [[ $fuzz == *[1-9]* ]]; then omit="$omit --profile"; fi
+    if [[ -n $workers && ! $workers =~ ^0*1?$ ]]; then omit="$omit --rejects-to"; fi
 "#)
     if zsh {
         out.push(r#"    if [[ $cur == --*=* ]]; then
@@ -192,14 +198,15 @@ priv fn fish_flags(mut out: str, cmd: str, condition: str) {
             if pair.0 is "-a" | "-q" | "-v" | "--fuzz N" | "--color[=WHEN]" | "--rejects-to DIR" { when.push(" isolated:push") }
             if pair.0 == "-a" { when.push("; and not contains -- -a (commandline -opc)") }
             if pair.0 is "--rejects-to DIR" | "--refresh-only PATCH" {
-                when.push(r#"; and not string match -qr -- "^(-[aqv]*[fm]|--(transactional|threads|refresh|leave-rejects|merge)(=|\$))" (commandline -opc)"#)
+                when.push(r#"; and not string match -qr -- "^(-[aqv]*[fm]|--(transactional|refresh|leave-rejects|merge)(=|\$))" (commandline -opc)"#)
             }
             if pair.0 == "--rejects-to DIR" {
                 when.push("; and not contains -- --rejects-to (commandline -opc)[1..-2]")
                 when.push(r#"; and not string match -qr -- "^--rejects-to=" (commandline -opc)"#)
+                when.push(r#"; and not string match -qr -- " --threads[ =]0*([2-9]|1[0-9])" (string join -- " " (commandline -opc))"#)
             }
             if pair.0 == "--refresh-only PATCH" {
-                when.push(r#"; and not string match -qr -- "^(-[aqv]*[qv]|--(fuzz|color)(=|\$))" (commandline -opc)"#)
+                when.push(r#"; and not string match -qr -- "^(-[aqv]*[qv]|--(fuzz|color|threads)(=|\$))" (commandline -opc)"#)
             }
         }
         if pair.0 == "--until-failure" { when.push("; and test (commandline -opc)[-1] = push") }
@@ -213,7 +220,8 @@ priv fn fish_flags(mut out: str, cmd: str, condition: str) {
                 if pair.0 == "--json" { when.push("; and not contains -- --json (commandline -opc)") }
             }
             else if pair.0 == "--profile NAME" {
-                when.push(r#"; and not string match -qr -- "^--(explain|prefix|refresh-plan|profile=.*|omit-next|fuzz(=0*[1-9].*)?)\$" (commandline -opc)"#)
+                when.push(r#"; and not string match -qr -- "^--(explain|prefix|refresh-plan|profile=.*|omit-next)\$" (commandline -opc)"#)
+                when.push(r#"; and not string match -qr -- " --fuzz[ =]0*[1-9]" (string join -- " " (commandline -opc))"#)
                 when.push("; and not contains -- --profile (commandline -opc)[1..-2]")
             }
             else if pair.0 == "--fuzz=N" {

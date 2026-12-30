@@ -104,23 +104,56 @@ test "quilt defaults precede literal arguments and preserve escaped, empty and r
     }
 }
 
-test "command defaults cannot authorize a preview or inject a new operation" {
+test "extensions in the command line or configuration disable command defaults" {
     provide { std.sys.Env.Test } {
-        for (cmd, flag) in [("add", "--new"), ("add", "--from=f"), ("fold", "--next"),
-            ("header", "--template=t"), ("header", "--dep3"), ("refresh", "--preview"),
-            ("refresh", "--record-exec"), ("diff", "--record-exec"), ("push", "--refresh-only=B"),
-            ("push", "--rejects-to=out"), ("check", "--refresh-plan"), ("check", "--omit-next"),
-            ("check", "--profile=dpkg-source")] {
+        let neutral: Vec<Vec<u8>> = [b"-q"]
+        for (cmd, flags) in [("add", "--new"), ("add", "--from=f"), ("add", "--from f"), ("add", "--apply"),
+            ("fold", "--next"), ("fold", "--headers=old"), ("fold", "--headers old"), ("fold", "--apply"),
+            ("header", "--template=t"), ("header", "--template t"), ("header", "--dep3"),
+            ("refresh", "--preview"), ("refresh", "--record-exec"), ("diff", "--record-exec"),
+            ("push", "--refresh-only=B"), ("push", "--refresh-only B"),
+            ("push", "--rejects-to=out"), ("push", "--rejects-to out"),
+            ("check", "--refresh-plan"), ("check", "--omit-next"),
+            ("check", "--profile=dpkg-source"), ("check", "--profile dpkg-source")] {
             let key = "QUILT_${std.text.ascii_upper_str(cmd)}_ARGS"
-            std.sys.Env.TestControl.set(key, "--apply")
-            let explicit: Vec<Vec<u8>> = [bytes(flag)]
+            std.sys.Env.TestControl.set(key, "-q")
+            assert qargs(cmd, []) == neutral
+            let explicit: Vec<Vec<u8>> = []
+            for word in flags.split(" ") { explicit.push(bytes(word)) }
             assert qargs(cmd, explicit) == explicit
-            std.sys.Env.TestControl.set(key, "$flag --apply")
+            std.sys.Env.TestControl.set(key, "-q $flags")
             assert qargs(cmd, []).is_empty()
         }
         std.sys.Env.TestControl.set("QUILT_PUSH_ARGS", "-f")
         let literal: Vec<Vec<u8>> = [b"-f", b"--", b"--rejects-to=out"]
         assert qargs("push", [b"--", b"--rejects-to=out"]) == literal
+        let partial: Vec<Vec<u8>> = [b"-f", b"--rejects-today"]
+        assert qargs("push", [b"--rejects-today"]) == partial
+    }
+}
+
+test "configured preview cannot silently turn into a refresh write" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("QUILT_REFRESH_ARGS", "--backup '--preview'")
+        let writes: Vec<Vec<Vec<u8>>> = [[], [b"-f"], [b"--", b"--preview"]]
+        for args in writes {
+            assert (try qguard_refresh("refresh", qargs("refresh", args))).is_err()
+        }
+        for flag in ["--preview", "--record-exec"] {
+            qguard_refresh("refresh", qargs("refresh", [bytes(flag)]))?
+        }
+        for cmd in ["push", "pop"] {
+            qguard_refresh(cmd, [])?
+            qguard_refresh(cmd, [b"--", b"--refresh"])?
+            assert (try qguard_refresh(cmd, [b"--refresh"])).is_err()
+        }
+        std.sys.Env.TestControl.set("QUILT_PUSH_ARGS", "--refresh")
+        assert (try qguard_refresh("push", qargs("push", []))).is_err()
+        qguard_refresh("push", [b"--until-failure"])?
+        for settings in ["--previewer", "-- --preview"] {
+            std.sys.Env.TestControl.set("QUILT_REFRESH_ARGS", settings)
+            qguard_refresh("refresh", [])?
+        }
     }
 }
 
