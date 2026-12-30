@@ -181,6 +181,68 @@ lower than the control's. In the slowest round relative to the control,
 These 80 pushes used the same output checks as the main comparison.
 We kept the results separate from the 40-configuration total.
 
+### Why keep four Btrfs writers?
+
+After release we repeated the x86_64 hard-link test on CPUs 0–7.
+In 12 pairs with [Linux profiling](#linux-profiles), bquilt lost once
+by 23.5 ms. In that pair it spent 71.9 ms longer between `Saving` and
+`Arena` and gained 48.4 ms elsewhere. This interval includes the applied
+list in bquilt. In rapidquilt other workers can start saving before the
+first worker prints the message.
+
+In four more pairs we timed individual libc calls during saving with
+a monotonic clock. Each bquilt push made 21,262 `RENAME_EXCHANGE`
+calls. Those exchanges accounted for 43% of the time summed across
+measured calls. Temporary file creation accounted for 19%, unlinking
+for 16% and writes for 14%. The totals include waits, overlap across
+writers and exclude direct `openat2` calls.
+
+We tried three changes to batched Btrfs saves. Each kept the same file
+groups, error order and atomic replacements. We cross-built the trials
+and an unchanged 0.1.2 control with the same Blood settings as above,
+Clang 21.1.8 and Zig 0.12.0. Use this control to isolate each change.
+The published executable came from native CI.
+In each block of six rounds every program ran once in each position
+and immediately preceded each other program once within rounds.
+
+Times are medians (ranges) in seconds from **12 uninstrumented rounds**.
+The last two columns count wins against each reference.
+
+| Build | Elapsed (s) | vs control | vs rapidquilt |
+|---|---:|---:|---:|
+| Published 0.1.2 | 1.499 (1.432–1.587) | 10/12 | 12/12 |
+| Control (four writers) | 1.548 (1.438–1.664) | — | 9/12 |
+| Five writers | 1.522 (1.338–1.588) | 9/12 | 11/12 |
+| Three writers | 1.678 (1.499–1.738) | 3/12 | 4/12 |
+| Four writers, reuse the parent directory descriptor | 1.542 (1.384–1.595) | 8/12 | 11/12 |
+| rapidquilt | 1.651 (1.555–1.927) | 3/12 | — |
+
+None of the changes beat the published median. Five writers came closest
+and won only 6/12 rounds against the published binary. In six separate
+profiled rounds, adding a fifth writer to the control raised median
+system CPU time during saving from 4.16 to 5.03 seconds. With directory
+descriptor reuse, median elapsed time was 6 ms lower than the control's
+in the uninstrumented runs.
+
+#### Repeating the comparison with different preparation
+
+We compared the published 0.1.2 binary with the same rapidquilt build
+in 16 more uninstrumented pairs. We interleaved two ways of preparing
+fresh hard-linked trees. Each program ran first four times per method.
+Times are medians (ranges) in seconds, with all preparation and
+verification outside the timer.
+
+| Before each push | 0.1.2 (s) | rapidquilt (s) | bquilt wins |
+|---|---:|---:|---:|
+| Usual `cp -al` | 1.581 (1.466–1.687) | 1.657 (1.590–1.760) | 5/8 |
+| `cp -al`, then hash the work tree and patches | 1.519 (1.437–1.669) | 1.631 (1.577–1.743) | 8/8 |
+
+With the usual preparation, bquilt lost three pairs by 29.5–37.0 ms.
+Hashing both trees added a median 3.50 s before each launch and reread
+the inputs. This test cannot separate the effects of cache state,
+background writeback and the extra time between pushes. The median
+lead held in both groups, but individual wins varied.
+
 ## Synthetic series
 
 This [2,000-patch series](benchmarks.md#generating-the-synthetic-series)
