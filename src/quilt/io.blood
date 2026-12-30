@@ -151,11 +151,26 @@ priv fn qio_relative(root: std.os.DirFd, path: [u8], link: [u8]) -> Vec<u8>
 priv fn qio_resolve(root: std.os.DirFd, path: [u8], op: QioOp) -> QioTarget
     needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
 {
+    qio_walk(root, path, op, "", "")?
+}
+
+priv fn qio_conflict(source: [u8], current: [u8], dest: [u8], backup: [u8]) fails { Problem } {
+    if stack_overlap(current, dest) {
+        fail Problem { message: "Patch destination shared with another patch", path: bytes(source) }
+    }
+    if backup.len() != 0 && stack_overlap(current, backup) {
+        fail Problem { message: "Backup would overwrite another patch", path: bytes(source) }
+    }
+}
+
+priv fn qio_walk(root: std.os.DirFd, path: [u8], op: QioOp, dest: [u8], backup: [u8]) -> QioTarget
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
     let current = bytes(path)
     let hops: u64 = 0
     loop {
         let dir = parent_dir(root, current, false) catch {
-            std.os.Errno { code } if hops == 0 && code == std.os.ENOENT => {
+            std.os.Errno { code } if (hops == 0 || dest.len() != 0) && code == std.os.ENOENT => {
                 return QioTarget { path: move current }
             },
             _ => ?,
@@ -163,7 +178,7 @@ priv fn qio_resolve(root: std.os.DirFd, path: [u8], op: QioOp) -> QioTarget
         defer std.os.DirFd.close_quiet(move dir)
         let name = current[leaf_start(current)..]
         let st = dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW) catch {
-            std.os.Errno { code } if hops == 0 && code == std.os.ENOENT => {
+            std.os.Errno { code } if (hops == 0 || dest.len() != 0) && code == std.os.ENOENT => {
                 return QioTarget { path: move current }
             },
             _ => ?,
@@ -183,6 +198,8 @@ priv fn qio_resolve(root: std.os.DirFd, path: [u8], op: QioOp) -> QioTarget
             fail Problem { message: "Patch link changed", path: bytes(path) }
         }
         current = qio_relative(root, current, link.data)?
+        // Replacing an intermediate link can redirect a different series entry.
+        if dest.len() != 0 { qio_conflict(path, current, dest, backup)? }
         if (op is .Backup) && std.bytes.eq(current, qcat(path, "~", "")) {
             fail Problem { message: "Patch link points to its backup", path: bytes(path) }
         }
@@ -229,17 +246,47 @@ priv fn qread(root: std.os.DirFd, path: [u8]) -> Vec<u8>
     qio_filter(tool, path, image.data, true)?
 }
 
+// Avoid a stat per series entry on every step of push --refresh.
+priv fn qio_plain_dir(root: std.os.DirFd, q: Q) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = parent_dir(root, qpatch(q, "x"), false)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let buf = std.bytes.Bytes.zeroed(16384)
+    let cursor = std.os.DirCursor.new()
+    while cursor.next(dir, mut buf, 16384)? is .Some(item) {
+        if item.dtype != 8 { return false }
+    }
+    true
+}
+
 priv fn qio_protect_sources(root: std.os.DirFd, q: Q, path: [u8], backup: [u8])
     needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
 {
+    let plain = q.names.len() > 1 && (qio_plain_dir(root, q) ?? false)
+    let dest = if plain { bytes(path) } else { qio_resolve(root, path, .Write)?.path }
+    // A patch link or a top-level series can put the destination in the working files.
+    if dest != path || q.patches == b"." || backup.len() != 0 {
+        for name in q.applied {
+            if stack_mode(root, qbackup(q, name, dest))? != 0 {
+                fail Problem { message: "Patch would overwrite a tracked file", path: move dest }
+            }
+            if backup.len() != 0 && stack_mode(root, qbackup(q, name, backup))? != 0 {
+                fail Problem { message: "Backup would overwrite a tracked file", path: bytes(backup) }
+            }
+        }
+    }
     let seen = false
     for name in q.names {
         let source = qpatch(q, name)
-        if !seen && std.bytes.eq(source, path) { seen = true; continue }
-        let target = qio_resolve(root, source, .Read)?
-        if stack_overlap(target.path, path) || (backup.len() != 0 &&
-           (stack_overlap(source, backup) || stack_overlap(target.path, backup))) {
-            fail Problem { message: "Edit would change another patch", path: move source }
+        if std.bytes.eq(source, path) {
+            if seen { fail Problem { message: "Duplicate patch name", path: name.clone() } }
+            seen = true
+            continue
+        }
+        qio_conflict(source, source, dest, backup)?
+        if plain { continue }
+        let _ = qio_walk(root, source, .Read, dest, backup) catch {
+            std.os.Errno { code } => { fail Problem { message: "Cannot check patch source (errno $code)", path: move source } },
+            _ => ?,
         }
     }
 }

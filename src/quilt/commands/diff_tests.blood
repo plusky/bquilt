@@ -379,6 +379,31 @@ test "refresh --record-exec separates mode-only, ordinary and new executable fil
     }
 }
 
+test "record-exec refuses an empty executable with an ambiguous quilt backup" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let base = qd_temp(root)?
+        defer root.remove_tree_at_bytes(base)?
+        let q = qd_test_tree(root, base)?
+        let file = join_path(base, "tool")
+        let patch = qpatch(q, "alpha.patch")
+        qput(root, patch, "title\n")?
+        assert q_edit(root, q, "add", [b"tool"])? == 0
+        save(root, file, Image { exists: true, mode: 0o100755, data: [] }, true, 4096, 0)?
+        for refresh in [false, true] {
+            let refused = try {
+                let _ = qd_test_call(root, q, refresh, [b"--record-exec"])?
+                false
+            } catch {
+                Problem { message, path } => message.contains("empty") && path == file,
+                _ => ?,
+            }
+            assert refused && qread(root, patch)? == b"title\n"
+        }
+    }
+}
+
 test "refresh --record-exec rejects other executable transitions, links and protected paths" {
     provide { PopTest, std.os.Libc, Posix } {
         let root = std.os.DirFd.open_dir_bytes(".")?
@@ -407,8 +432,14 @@ test "refresh --record-exec rejects other executable transitions, links and prot
         assert qread(root, patch)? == imported && qexists(root, marker)
         qput(root, patch, "title\n")?
         qmkdir(root, file)?
-        let directory: Option<QResult> = try qd_test_call(root, q, true, args)
-        assert directory.is_none()
+        let directory = try {
+            let _ = qd_test_call(root, q, true, args)?
+            false
+        } catch {
+            Problem { message, path } => message.contains("regular") && path == file,
+            _ => ?,
+        }
+        assert directory
         root.unlink_at_bytes(file, std.os.AT_REMOVEDIR)?
         save(root, file, Image { exists: true, mode: 0o100755, data: b"saved\n" }, true, 4096, 0)?
         save(root, patch, Image { exists: true, mode: 0o120000, data: b"../tool" }, false, 4096, 0)?
@@ -423,7 +454,7 @@ test "refresh --record-exec rejects other executable transitions, links and prot
     }
 }
 
-test "refresh --record-exec protects pending aliases to the patch and its backup" {
+test "refresh protects pending aliases to the patch and its backup" {
     provide { PopTest, std.os.Libc, Posix } {
         let root = std.os.DirFd.open_dir_bytes(".")?
         defer std.os.DirFd.close_quiet(move root)
@@ -432,7 +463,7 @@ test "refresh --record-exec protects pending aliases to the patch and its backup
         let q = qd_test_tree(root, base)?
         let file = join_path(base, "run")
         qput(root, qbackup(q, "alpha.patch", file), "x\n")?
-        save(root, file, Image { exists: true, mode: 0o100755, data: b"x\n" }, true, 4096, 0)?
+        save(root, file, Image { exists: true, mode: 0o100755, data: b"edited\n" }, true, 4096, 0)?
         qput(root, qpatch(q, "alpha.patch"), "header\n")?
         qput(root, qpatch(q, "alpha.patch~"), "saved\n")?
         for dest in ["alpha.patch", "alpha.patch~"] {
@@ -441,9 +472,88 @@ test "refresh --record-exec protects pending aliases to the patch and its backup
             let flags: Vec<Vec<u8>> = [b"--record-exec", b"--backup", b"--preview"]
             let preview: Option<QResult> = try qd_test_call(root, q, true, flags)
             let write: Option<QResult> = try qd_test_call(root, q, true, flags[..2])
-            assert preview.is_none() && write.is_none()
+            let plain: Option<QResult> = try qd_test_call(root, q, true, [b"--backup"])
+            assert preview.is_none() && write.is_none() && plain.is_none()
             assert qread(root, qpatch(q, "alpha.patch"))? == b"header\n"
             assert qread(root, qpatch(q, "alpha.patch~"))? == b"saved\n"
+        }
+        let backup = qpatch(q, "alpha.patch~")
+        qunlink(root, backup)?
+        let dangling: Option<QResult> = try qd_test_call(root, q, true, [b"--backup"])
+        assert dangling.is_none() && !qexists(root, backup)
+        qput(root, qpatch(q, "original"), "saved\n")?
+        save(root, backup, Image { exists: true, mode: 0o120000, data: b"original" }, false, 4096, 0)?
+        let chained: Option<QResult> = try qd_test_call(root, q, true, [b"--backup"])
+        assert chained.is_none() && read_image(root, backup, false)?.data == b"original"
+        let other = qpatch(q, "beta.patch")
+        save(root, other, Image { exists: true, mode: 0o120000, data: b"missing" }, false, 4096, 0)?
+        assert qd_test_call(root, q, true, [b"--preview"])?.code == 0
+        assert qd_test_call(root, q, true, [])?.code == 0
+        assert read_image(root, other, false)?.data == b"missing"
+        qunlink(root, other)?
+        qput(root, other, "pending\n")?
+        save(root, qpatch(q, "alpha.patch"), Image { exists: true, mode: 0o120000, data: b"beta.patch" }, false, 4096, 0)?
+        let shared: Option<QResult> = try qd_test_call(root, q, true, [])
+        assert shared.is_none() && qread(root, other)? == b"pending\n"
+    }
+}
+
+test "refresh refuses a series entry or tracked file as its backup" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let base = qd_temp(root)?
+        defer root.remove_tree_at_bytes(base)?
+        let q = qd_test_tree(root, base)?
+        let patch = qpatch(q, "alpha.patch")
+        let backup = qcat(patch, "~", "")
+        qput(root, patch, "title\n")?
+        qput(root, backup, "saved\n")?
+        qput(root, qbackup(q, "alpha.patch", join_path(base, "f")), "old\n")?
+        qput(root, join_path(base, "f"), "new\n")?
+        q.names.push(b"alpha.patch~")
+        for tracked in [false, true] {
+            if tracked {
+                let _ = q.names.pop()?
+                qput(root, qbackup(q, "alpha.patch", backup), "original\n")?
+            }
+            let result: Option<QResult> = try qd_test_call(root, q, true, [b"--backup"])
+            assert result.is_none()
+            assert qread(root, patch)? == b"title\n" && qread(root, backup)? == b"saved\n"
+        }
+    }
+}
+
+test "refresh protects lower patches' working files from links and backups" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let base = qd_temp(root)?
+        defer root.remove_tree_at_bytes(base)?
+        let q = qd_test_tree(root, base)?
+        q.applied.push(b"beta.patch")
+        qlog(root, q, q.applied)?
+        let file = join_path(base, "f")
+        let patch = qpatch(q, "beta.patch")
+        let backup = qcat(patch, "~", "")
+        let source = join_path(base, "source")
+        qput(root, qbackup(q, "beta.patch", file), "old\n")?
+        qput(root, file, "new\n")?
+        qput(root, patch, "title\n")?
+        for victim in [backup, source.clone()] {
+            qput(root, qbackup(q, "alpha.patch", victim), "original\n")?
+            qput(root, victim, "tracked\n")?
+            if victim == source {
+                save(root, patch, Image { exists: true, mode: 0o120000, data: b"../source" }, false, 4096, 0)?
+            }
+            let refused = try {
+                let _ = qd_test_call(root, q, true, [b"--backup"])?
+                false
+            } catch {
+                Problem { message, path } => message.contains("tracked") && path == victim,
+                _ => ?,
+            }
+            assert refused && qread(root, victim)? == b"tracked\n"
         }
     }
 }

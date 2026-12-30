@@ -263,13 +263,22 @@ priv fn qd_record_exec(root: std.os.DirFd, mut pairs: Vec<QDiffPair>)
     needs { std.os.Libc } fails { Problem, std.os.Errno }
 {
     for pair in mut pairs {
+        let before = stack_regular(root, pair.old) ?? {
+            fail Problem { message: "--record-exec requires a regular backup", path: pair.file.clone() }
+        }
+        let after = stack_regular(root, pair.new) ?? {
+            fail Problem { message: "--record-exec requires a regular file", path: pair.file.clone() }
+        }
         if pair.git && !pair.existed { continue }
-        let before = stack_regular(root, pair.old)?
-        let after = stack_regular(root, pair.new)?
         if after == 0 || before == after || after == pair.recorded { continue }
         if !pair.git && (before ^ after) & 0o111 == 0 { continue }
         // A missing file has a non-executable, zero-length quilt backup.
-        if !pair.git && before & 0o111 == 0 && qd_size(root, pair.old)? == 0 && qd_size(root, pair.new)? != 0 { continue }
+        if !pair.git && before & 0o111 == 0 && qd_size(root, pair.old)? == 0 {
+            if qd_size(root, pair.new)? == 0 {
+                fail Problem { message: "Cannot distinguish an empty original from a new executable", path: pair.file.clone() }
+            }
+            continue
+        }
         if !(before == 0o100644 && after == 0o100755) && !(before == 0o100755 && after == 0o100644) {
             fail Problem { message: "--record-exec only supports changes between 0644 and 0755", path: pair.file.clone() }
         }
@@ -899,6 +908,11 @@ priv fn qd_refresh(root: std.os.DirFd, q: Q, o: QDiffOptions, original: [u8], pa
     data.push_bytes(body)
     let changed = o.relative || !std.bytes.eq(data, patch) || !qexists(root, qpatch(q, name))
     let series_data = qd_series(q, original, o.fork, zero)?
+    if changed {
+        let path = qpatch(q, name)
+        let backup = if o.backup && qexists(root, path) { qcat(path, "~", "") } else { [] }
+        qio_protect_sources(root, q, path, backup)?
+    }
     if o.preview { qout(data)?; return 0 }
     if !qd_install(root, q, o, name, stage, data, changed, series_data, warnings)? { return 1 }
     if !changed { qout(qcat("Patch ", display, " is unchanged\n"))? }
@@ -952,18 +966,24 @@ priv fn qd_run(root: std.os.DirFd, q: Q, args: [Vec<u8>], refresh: bool) -> u8
     let parts = qd_parts(patch, entry.strip, directory)
     if refresh || o.record_exec { o.directory = move directory }
     let pairs = qd_pairs(root, q, o, first, last, parts)?
-    if refresh && (o.preview || o.record_exec) {
-        let path = qpatch(q, name)
-        if !q.linked_patches.is_empty() || !stack_source(q, name) {
+    if refresh {
+        let path = qpatch(q, if o.relative { o.fork } else { name })
+        if (o.preview || o.record_exec) && !stack_source(q, name) {
             fail Problem { message: "Unsafe patch destination", path: move path }
+        }
+        if (o.preview || o.record_exec) && !q.linked_patches.is_empty() {
+            fail Problem { message: "Refresh preview and --record-exec require local patches", path: move path }
         }
         let target = qio_resolve(root, path, .Read)?
-        let backup = if o.backup && target.mode != 0 { qcat(path, "~", "") } else { [] }
-        if target.path != path || (!backup.is_empty() && (backup == q.series || stack_contains(q.pc, backup) ||
-           pairs.any({ p => p.file == backup }))) {
-            fail Problem { message: "Unsafe patch destination", path: move path }
+        if target.path != path && (o.preview || o.record_exec) {
+            fail Problem { message: "Cannot refresh through this patch link", path: move path }
         }
-        qio_protect_sources(root, q, path, backup)?
+        if o.backup && target.mode != 0 {
+            let backup = qcat(path, "~", "")
+            if backup == q.series || stack_contains(q.pc, backup) {
+                fail Problem { message: "Unsafe patch backup", path: move backup }
+            }
+        }
     }
     let stage = if o.relative { qd_temp(root)? } else { [] }
     defer { if !stage.is_empty() { root.remove_tree_at_bytes(stage) ?? {} } }

@@ -60,6 +60,7 @@ priv fn qimport_options(header: bool, args: [Vec<u8>]) -> Option<QImportOptions>
             continue
         }
         if std.bytes.eq(arg, "--") { positional = true; continue }
+        // Prefixes would bypass qexplicit's check for these opt-ins in QUILT_HEADER_ARGS.
         if header && (std.bytes.eq(arg, "--dep3") || std.bytes.eq(arg, "--template") || arg.starts_with("--template=")) {
             if opt.seed.is_some() { return .None }
             if std.bytes.eq(arg, "--dep3") { opt.seed = .Some(.Dep3) }
@@ -251,6 +252,20 @@ priv fn qheader_end(data: [u8]) -> u64 fails { Problem } {
     parts.head
 }
 
+priv fn qheader_file(root: std.os.DirFd, path: [u8], kind: str) -> Image
+    needs { std.os.Libc, Posix } fails { Problem }
+{
+    let image = load(root, path, false) catch {
+        std.os.Errno { code } if code == std.os.EINVAL =>
+            fail Problem { message: "Expected a regular $kind", path: bytes(path) },
+        std.os.Errno { code } => fail Problem { message: "Cannot read $kind (errno $code)", path: bytes(path) },
+    }
+    if image.exists && (image.mode & 0o170000) != 0o100000 {
+        fail Problem { message: "Expected a regular $kind", path: bytes(path) }
+    }
+    image
+}
+
 priv fn qheader_seed(root: std.os.DirFd, q: Q, name: [u8], opt: QImportOptions, seed: QHeaderSeed) -> u8
     needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random }
     fails { Problem, std.os.Errno, std.sys.IoError }
@@ -259,29 +274,33 @@ priv fn qheader_seed(root: std.os.DirFd, q: Q, name: [u8], opt: QImportOptions, 
     if !q.linked_patches.is_empty() || !stack_source(q, name) || stack_contains(".pc", path) {
         fail Problem { message: "Unsafe patch destination", path: move path }
     }
-    let raw = load(root, path, false)?
-    if raw.exists && (raw.mode & 0o170000) != 0o100000 {
-        fail Problem { message: "Expected a regular patch file", path: move path }
-    }
+    let raw = qheader_file(root, path, "patch file")?
     let backup = raw.exists && (opt.backup || !qenv("QUILT_BACKUP").is_empty())
     let before = qtx_stamp(raw)
     let tool = qio_tool(path)
     let data = if raw.exists && !tool.is_empty() { qio_filter(tool, path, raw.data, true)? } else { move raw.data }
     let end = qheader_end(data)?
-    let file = if seed is .Template { file } { qio_relative(root, q.subdir, file)? } else { [] }
+    let file = if seed is .Template { file } {
+        let resolved = qio_relative(root, q.subdir, file) ?? []
+        if !safe_path(resolved) { fail Problem { message: "Unsafe header template path", path: file.clone() } }
+        resolved
+    } else { [] }
     if stack_contains(q.pc, file) { fail Problem { message: "Invalid header template", path: move file } }
     let saved = qcat(name, "~", "")
     let dest = if backup { qpatch(q, saved) } else { [] }
     if backup && (!stack_valid(q, saved) || !stack_free(q, saved) || dest == file) {
-        fail Problem { message: "Unsafe patch backup", path: move saved }
+        fail Problem { message: "Unsafe patch backup", path: move dest }
     }
-    let previous: Option<QTxStamp> = if backup { .Some(qtx_stamp(load(root, dest, false)?)) } else { .None }
+    let previous: Option<QTxStamp> = if backup {
+        .Some(qtx_stamp(qheader_file(root, dest, "patch backup")?))
+    } else { .None }
     let initial = if end != 0 { bytes(data[..end]) }
         else if seed is .Dep3 { qheader_dep3() }
         else { qheader_template(root, q, file)? }
+    qio_protect_sources(root, q, path, dest)?
     let .Some(edited) = qimport_edit(root, initial)? else { return 1 }
-    if edited.is_empty() { qerr("Empty header; edit cancelled\n")?; return 1 }
     let updated = if opt.diffstat || opt.trim { qimport_filter(edited, opt.diffstat, opt.trim) } else { move edited }
+    if updated.is_empty() { qerr("Empty header; edit cancelled\n")?; return 1 }
     if qheader_end(updated)? != updated.len() { fail Problem { message: "Edited header contains a diff" } }
     if end < data.len() && !updated.is_empty() && !updated.view_of().ends_with("\n") { updated.push('\n') }
     updated.push_bytes(data[end..])
@@ -298,13 +317,13 @@ priv fn qheader_seed(root: std.os.DirFd, q: Q, name: [u8], opt: QImportOptions, 
         }
     }
     qio_protect_sources(root, q, path, dest)?
-    if !qtx_equal(before, qtx_stamp(load(root, path, false)?)) {
+    if !qtx_equal(before, qtx_stamp(qheader_file(root, path, "patch file")?)) {
         fail Problem { message: "Patch changed during header edit", path: move path }
     }
     let txn = StackTxn {}
     defer stack_finish(root, txn)
     if previous is .Some(old) {
-        if !qtx_equal(old, qtx_stamp(load(root, dest, false)?)) {
+        if !qtx_equal(old, qtx_stamp(qheader_file(root, dest, "patch backup")?)) {
             fail Problem { message: "Backup changed during header edit", path: move dest }
         }
         if stack_regular(root, dest)? != 0 { stack_stash(root, mut txn, dest, false)? }
@@ -321,7 +340,15 @@ priv fn qimport_header(root: std.os.DirFd, q: Q, opt: QImportOptions) -> u8
     fails { Problem, std.os.Errno, std.sys.IoError }
 {
     let name = if opt.files.is_empty() { qfind(q, [], false)? } else { qfind(q, opt.files[0], false)? }
-    if opt.seed is .Some(seed) { return qheader_seed(root, q, name, opt, seed)? }
+    if opt.seed is .Some(seed) {
+        return qheader_seed(root, q, name, opt, seed) catch {
+            Problem { message, path } => {
+                if path.is_empty() { path = qpatch(q, name) }
+                fail Problem { message: move message, path: move path }
+            },
+            _ => ?,
+        }
+    }
     let path = qpatch(q, name)
     let data = qread_patch(root, q, path)?
     let parts = qimport_split(data)

@@ -75,8 +75,10 @@ test "header template requires edit and a single explicit seed" {
             [b"-e", b"--template"], [b"-e", b"--template="], [b"-e", b"--template", b""],
             [b"-e", b"--dep3=x"], [b"-e", b"--dep3", b"--template=project"],
             [b"-e", b"--template", b"one", b"--template=two"], [b"-e", b"--dep3", b"--dep3"],
+            [b"-e", b"--dep"], [b"-e", b"--temp", b"project"], [b"-e", b"--temp=project"],
         ]
         for args in invalid { assert qimport_options(true, args)?.is_none() }
+        assert qimport_options(true, [b"-e", b"--back", b"--dep3"])?.is_some()
         assert qimport_options(false, [b"--template=project"])?.is_none()
         assert qimport_options(false, [b"--dep3"])?.is_none()
         let .Some(opt) = qimport_options(true, [b"-e", b"--", b"--dep3"])? else { assert false; return }
@@ -186,12 +188,17 @@ test "header template cancellation and competing edits leave the patch and previ
                 assert read_image(root, "patches/p", false)?.data == b"Index: old\n"
             }
             std.sys.Env.Test.set("EDITOR", "sed -i s/old/new/ ${tmp.path()}/patches/p")
-            assert (q_import(root, q, "header", args) ?? 1) == 1
+            assert header_problem(root, q, args, "patches/p")? == "Patch changed during header edit"
             assert read_image(root, "patches/p", false)?.data == b"Index: new\n"
             assert read_image(root, "patches/p~", false)?.data == b"previous"
             std.sys.Env.Test.set("EDITOR", "sed -i s/previous/changed/ ${tmp.path()}/patches/p~")
-            assert (q_import(root, q, "header", args) ?? 1) == 1
+            assert header_problem(root, q, args, "patches/p~")? == "Backup changed during header edit"
             assert read_image(root, "patches/p", false)?.data == b"Index: new\n"
+            let original = b" f | 2 +-\n 1 file changed\nIndex: new\n"
+            qput(root, "patches/p", original)?
+            std.sys.Env.Test.set("EDITOR", "true")
+            assert q_import(root, q, "header", [b"-e", b"--dep3", b"--backup", b"--strip-diffstat", b"p"])? == 1
+            assert read_image(root, "patches/p", false)?.data == original
         }
         assert read_image(root, "patches/p~", false)?.data == b"changed"
         let current = root.open_dir_at_bytes(".")?
@@ -200,20 +207,77 @@ test "header template cancellation and competing edits leave the patch and previ
     }
 }
 
-test "header template keeps nonstandard diff markers out of the editor" {
+priv fn header_problem(root: std.os.DirFd, q: Q, args: [Vec<u8>], file: [u8]) -> str
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let _ = q_import(root, q, "header", args) catch {
+        Problem { message, path } => {
+            if std.bytes.eq(path, file) { return message }
+            fail Problem { message: move message, path: move path }
+        },
+        _ => ?,
+    }
+    ""
+}
+
+test "header template names ambiguous or incomplete patches before editing and keeps quoted prose" {
     provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bquilt-header-")?
         defer std.r#test.TempDir.close(move tmp)?
         let root = std.os.DirFd.open_dir_bytes(tmp.path())?
         defer std.os.DirFd.close_quiet(move root)
         let q = Q { names: [b"p"] }
-        let body = b"---  a/f\n+++  b/f\n@@ -1 +1 @@\n-old\n+new\n"
-        qput(root, "patches/p", body)?
+        let args: Vec<Vec<u8>> = [b"-e", b"--dep3", b"--backup", b"p"]
         provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
-            std.sys.Env.Test.set("EDITOR", "sed -i 1,4d")
-            assert (q_import(root, q, "header", [b"-e", b"--dep3", b"p"]) ?? 1) == 1
-            assert read_image(root, "patches/p", false)?.data == body
+            std.sys.Env.Test.set("EDITOR", "touch ${tmp.path()}/ran")
+            for (data, error) in [
+                ("Subject: quote\n--- a/f\n", "Incomplete patch header"),
+                ("---  a/f\n+++  b/f\n@@ -1 +1 @@\n-old\n", "Invalid diff in patch header"),
+                ("---  a/f\n+++  b/f\n@@ -1 +1 @@\n-old\n+new\n", "Ambiguous patch header"),
+            ] {
+                qput(root, "patches/p", data)?
+                assert header_problem(root, q, args, "patches/p")? == error
+                assert std.bytes.eq(read_image(root, "patches/p", false)?.data, data)
+            }
+            assert !qexists(root, "ran") && !qexists(root, "patches/p~")
+            let body = b"--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new"
+            let original = qcat("Subject: quote\n--- a/f\nnote\n", body, "")
+            qput(root, "patches/p", original)?
+            std.sys.Env.Test.set("EDITOR", "sed -i s/quote/revised/")
+            assert q_import(root, q, "header", args)? == 0
+            assert read_image(root, "patches/p", false)?.data == qcat("Subject: revised\n--- a/f\nnote\n", body, "")
+            assert read_image(root, "patches/p~", false)?.data == original
         }
+    }
+}
+
+test "header template rejects nonregular backups before starting the editor" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-header-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { names: [b"p"] }
+        let args: Vec<Vec<u8>> = [b"-e", b"--dep3", b"--backup", b"p"]
+        qput(root, "patches/p", "Index: old\n")?
+        let dest = "patches/p~"
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("EDITOR", "touch ${tmp.path()}/ran")
+            save(root, dest, Image { exists: true, mode: 0o120000, data: b"p" }, false, 4096, 0)?
+            assert header_problem(root, q, args, dest)? == "Expected a regular patch backup"
+            assert read_image(root, dest, false)?.data == b"p"
+            qunlink(root, dest)?
+            assert qspawn([b"mkfifo", join_path(tmp.path(), dest)])? == 0
+            assert header_problem(root, q, args, dest)? == "Expected a regular patch backup"
+            assert (stack_mode(root, dest)? & 0o170000) == 0o010000
+            qunlink(root, dest)?
+            qmkdir(root, dest)?
+            assert header_problem(root, q, args, dest)? == "Expected a regular patch backup"
+            assert qdir(root, dest)
+        }
+        assert !qexists(root, "ran")
+        assert read_image(root, "patches/p", false)?.data == b"Index: old\n"
     }
 }
 
@@ -240,15 +304,22 @@ test "header template rejects unsafe sources, patch links, injected diffs and ba
         save(root, "patches/alias", Image { exists: true, mode: 0o120000, data: b"../state/private" }, true, 4096, 0)?
         provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
             std.sys.Env.Test.set("EDITOR", "true")
-            let bad: Vec<Vec<u8>> = [
-                b"missing", b"../outside", b"link", b"dir/outside", b"state/private", b".pc/private",
-                b"patches/series", b"patches/p~", b"injection", b"indented", b"patches", b"dir/../seed",
-            ]
-            for file in bad {
-                assert (q_import(root, q, "header", [b"-e", b"--template", file.clone(), b"p"]) ?? 1) == 1
+            for (file, error) in [
+                ("missing", "Cannot read header template"), ("../outside", "Unsafe header template path"),
+                ("link", "Expected a regular header template"), ("dir/outside", "Cannot read header template"),
+                ("state/private", "Invalid header template"), (".pc/private", "Unsafe header template path"),
+                ("patches/series", "Invalid header template"), ("patches/p~", "Template is a patch"),
+                ("patches", "Cannot read header template"), ("dir/../seed", "Unsafe header template path"),
+                ("seed/../seed", "Unsafe header template path"), (".", "Unsafe header template path"),
+            ] {
+                assert header_problem(root, q, [b"-e", b"--template", bytes(file), b"p"], file)? == error
             }
-            assert (q_import(root, q, "header", [b"-e", b"--dep3", b"alias"]) ?? 1) == 1
-            assert (q_import(root, q, "header", [b"-e", b"--dep3", b"--backup", b"p"]) ?? 1) == 1
+            for (file, error) in [("injection", "Edited header contains a diff"), ("indented", "Ambiguous patch header")] {
+                assert header_problem(root, q, [b"-e", b"--template", bytes(file), b"p"], "patches/p")? == error
+            }
+            assert header_problem(root, q, [b"-e", b"--dep3", b"alias"], "patches/alias")? ==
+                "Expected a regular patch file"
+            assert header_problem(root, q, [b"-e", b"--dep3", b"--backup", b"p"], "patches/p~")? == "Unsafe patch backup"
         }
         assert read_image(root, "patches/p", false)?.data == b"Index: old\n"
         assert read_image(root, "patches/p~", false)?.data == b"other patch\n"
@@ -270,14 +341,23 @@ test "header template protects patch aliases and a series changed in the editor"
         qput(root, "patches/p~", "old\n")?
         let args: Vec<Vec<u8>> = [b"-e", b"--dep3", b"--backup", b"p"]
         provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
-            std.sys.Env.Test.set("EDITOR", "true")
-            for dest in ["p", "p~"] {
+            std.sys.Env.Test.set("EDITOR", "touch ${tmp.path()}/ran")
+            for (dest, error) in [
+                ("p", "Patch destination shared with another patch"), ("p~", "Backup would overwrite another patch"),
+            ] {
+                let path = qpatch(q, dest)
+                let original = read_image(root, path, false)?.data
                 save(root, "patches/alias", Image { exists: true, mode: 0o120000, data: bytes(dest) }, false, 4096, 0)?
-                assert (q_import(root, q, "header", args) ?? 1) == 1
+                assert header_problem(root, q, args, "patches/alias")? == error
+                assert read_image(root, path, false)?.data == original
+                qunlink(root, path)?
+                assert header_problem(root, q, args, "patches/alias")? == error
+                assert !qexists(root, path) && !qexists(root, "ran")
+                qput(root, path, original)?
             }
             qunlink(root, "patches/alias")?
             std.sys.Env.Test.set("EDITOR", "sed -i s/alias/other/ ${tmp.path()}/patches/series")
-            assert (q_import(root, q, "header", args) ?? 1) == 1
+            assert header_problem(root, q, args, "patches/p")? == "Stack changed during header edit"
             assert read_image(root, q.series, false)?.data == b"p\nother\n"
         }
         assert read_image(root, "patches/p", false)?.data == b"Index: file\n"
