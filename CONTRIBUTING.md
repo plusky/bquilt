@@ -20,6 +20,15 @@ Check the exit status, file bytes, modes, symlinks, backups and rejects
 where relevant. For a speed improvement, report the workload, filesystem,
 thread count and timings before and after the change.
 
+For rapid writer changes, run the save-error test twice. Set `TMPDIR`
+to a writable directory on Btrfs to exercise batching, then to one on
+another filesystem to check the fallback. For example, from a Btrfs
+checkout:
+
+```sh
+TMPDIR="$PWD" blood test --engine native --release --guard -k 'a save error still'
+```
+
 When adding a command or option, update `qsyntax` in `src/cli/dispatch.blood`,
 the metadata in `src/cli/manual.blood` and the [CLI guide](docs/cli.md).
 Check `bquilt man COMMAND | man -l -` and generated completions. CI builds

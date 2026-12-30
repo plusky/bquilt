@@ -1,5 +1,8 @@
 # Parallel push benchmarks: bquilt 0.1.1 and rapidquilt 0.7.1
 
+For the newer release with Btrfs write batching, see the
+[0.1.2 results](benchmarks-0.1.2.md).
+
 In the original comparison, bquilt had a lower median elapsed time
 in **all 40 configurations**.
 It finished first in 141 of 144 kernel pairs and all 24 synthetic pairs.

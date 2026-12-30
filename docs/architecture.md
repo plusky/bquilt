@@ -163,9 +163,15 @@ so other hard links still point to the original inode.
 
 Rapid push interleaves groups during saving to spread writes across
 directories. It uses at most four concurrent writers on Btrfs and 64
-elsewhere, subject to the requested worker count. On Btrfs, exchanging
-a nonempty regular file with its replacement avoids starting writeback
-under the directory lock. If cleanup fails after an exchange,
+elsewhere, subject to the requested worker count. After a successful
+parallel apply on Btrfs, one writer can take up to eight neighboring
+single-file groups in the same directory. If a write fails, the writer
+still attempts the remaining files. bquilt reports the first
+error in the original interleaved order. Single-writer pushes and
+partial saves after a failed apply keep the original schedule.
+
+On Btrfs, exchanging a nonempty regular file with its replacement avoids
+starting writeback under the directory lock. If cleanup fails after an exchange,
 bquilt tries to put the original back. Ordinary rename handles
 filesystems without exchange support. Atomic replacement covers one path;
 an I/O failure during a parallel save can leave some files updated before

@@ -58,8 +58,8 @@ the package manager's prompt, verify the release provenance with
 for your download):
 
 ```sh
-gh attestation verify bquilt-0.1.1-1.aarch64.rpm -R plusky/bquilt \
-  --source-ref refs/tags/v0.1.1 --signer-workflow plusky/bquilt/.github/workflows/ci.yml
+gh attestation verify bquilt-0.1.2-1.aarch64.rpm -R plusky/bquilt \
+  --source-ref refs/tags/v0.1.2 --signer-workflow plusky/bquilt/.github/workflows/ci.yml
 ```
 
 The same check works for a DEB or tar archive. Each release also includes
@@ -240,7 +240,7 @@ and avoids relying on optional CPU instructions.
 
 ## Benchmarks
 
-We compared the native Linux release builds of bquilt 0.1.1 with
+We compared the native Linux release builds of bquilt 0.1.2 with
 [rapidquilt 0.7.1](https://github.com/openSUSE/rapidquilt/tree/3f0242a)
 on two systems. We built rapidquilt natively on ARM64 and cross-compiled
 it for x86_64. Each run kept the source, patches and working copy on the
@@ -251,34 +251,36 @@ same filesystem.
 - **ARM64 KVM guest:** 128 ThunderX2 vCPUs. Btrfs with `compress=zstd:1`
   on a virtual disk, and tmpfs.
 
-On the **67,062-patch Linux 6.4 series**, bquilt took **1.6–51.5% less
-time** by median across 36 configurations. In that comparison, it
-finished first in 141 of 144 pairs. rapidquilt won one pair each on
-x86_64 Btrfs, tmpfs and XFS.
+bquilt had a lower median elapsed time in **40/40 configurations** and
+finished first in **167/168 pairs**. On the 67,062-patch Linux 6.4 series
+it took 7.2–53.7% less time by median across 36 configurations.
 
-On hard-linked Btrfs trees, median times over four pairs were 1.469 vs
-1.643 seconds on x86_64 using eight cores with SMT and 5.343 vs 8.077
-seconds on ARM64 with 16 pinned workers. On ARM64 tmpfs with 64 pinned
-workers the same push took 0.606 vs 1.071 seconds.
+| Host | Filesystem | Workers | bquilt | rapidquilt |
+|---|---|---|---:|---:|
+| x86_64 | Btrfs | 8 cores, 8 threads | 1.432 s | 1.544 s |
+| x86_64 | Btrfs | 8 cores, 16 threads | 1.339 s | 1.583 s |
+| x86_64 | XFS | 64 pinned | 0.491 s | 0.607 s |
+| ARM64 | Btrfs | 16 pinned | 5.061 s | 8.360 s |
+| ARM64 | tmpfs | 64 pinned | 0.629 s | 1.165 s |
 
-We ran [16 additional pairs](docs/benchmarks.md#x86_64-repeat-runs)
-in each of the three configurations where rapidquilt won a pair.
-bquilt won 9 pairs on Btrfs, 16 on tmpfs and 12 on XFS. On Btrfs with
-eight workers on eight cores, bquilt's median was 1.7% lower overall
-but 1.7% higher in one block of four pairs. In a separate
-[12-round comparison](docs/benchmarks.md#writer-scheduling) on those
-eight cores, bquilt took 1.603 seconds on Btrfs and rapidquilt took 1.589.
+These are medians of four runs per tool on hard-linked kernel trees.
+rapidquilt won one eight-worker x86_64 Btrfs pair by 13 ms. In a
+[separate repeat](docs/benchmarks-0.1.2.md#btrfs-with-eight-workers)
+there, bquilt won 10 of 12 rounds, with a 2.7% lower median. In an
+[earlier comparison of 0.1.1](docs/benchmarks.md#writer-scheduling)
+on those eight cores, bquilt took 1.603 seconds on Btrfs and rapidquilt
+took 1.589.
 
-In 22 separate kernel comparisons, **median peak RSS was 33–59% lower**
-with bquilt (0.84–1.37 vs 1.76–2.35 GiB). On ARM64 tmpfs bquilt still
-recorded up to 3.1 times as many minor faults with one worker and up
-to 4.8% more voluntary context switches with 16. The
-[Linux measurements](docs/benchmarks.md#what-the-linux-counters-explain)
-show how huge pages affect the fault counts.
+In 22 separate kernel comparisons, **median peak RSS was 34–59% lower**
+with bquilt (0.84–1.36 vs 1.77–2.33 GiB). On ARM64 tmpfs, bquilt had up
+to 3.1 times as many minor faults with one worker and 3.9% more voluntary
+context switches with 16 on a full push. On x86_64 tmpfs and XFS,
+64-worker pushes used [more CPU time](docs/benchmarks-0.1.2.md#linux-profiles)
+despite finishing sooner.
 
-On the smaller **2,000-patch synthetic series** on Btrfs, bquilt finished
-first in all 24 pairs. With `--threads 64`, median times were 43 vs 68 ms
-on x86_64 and 101 vs 175 ms on ARM64.
+On the 2,000-patch synthetic series on Btrfs, bquilt finished first in
+all 24 pairs. With `--threads 64`, median times were 43 vs 70 ms on
+x86_64 and 108 vs 175 ms on ARM64.
 
 Every `push -a -F0` started from a fresh tree. Timings include process
 startup and writes through exit. Setup and verification were outside the
@@ -286,9 +288,9 @@ timer. All 2,204 synthetic paths and 88,521 kernel paths matched,
 including modes, symlinks and `.pc/`. bquilt also created one empty
 file requested by a Git patch, checked separately.
 
-See the [full benchmark results](docs/benchmarks.md) for all thread counts,
-CPU placement, ranges, peak memory, page faults, context switches and
-[reproduction commands](docs/benchmarks.md#reproducing-the-comparison).
+See the [full benchmark results](docs/benchmarks-0.1.2.md) for worker
+counts, CPU placement, ranges, memory, faults, context switches and
+[reproduction instructions](docs/benchmarks-0.1.2.md#timing-and-verification).
 
 ## Compatibility notes
 
@@ -352,7 +354,7 @@ CPU placement, ranges, peak memory, page faults, context switches and
 ## Reference tests
 
 GNU quilt 0.69 (`cf91eb1`) passed all 1,371 command checks in 60 suites.
-The packaged bquilt executables each passed **1,367/1,371** checks and
+The packaged bquilt 0.1.2 executables each passed **1,367/1,371** checks and
 **59/60** suites, on ARM64 natively and x86_64 under QEMU. The unmodified
 runner reports four failures in `delete.test` for a single failed pop:
 
@@ -374,10 +376,19 @@ cover 15 parsing cases, 59 application cases and 13 series. All passed
 with bquilt. In a separate CLI check, 39 successful pushes round-tripped
 through `upgrade` and `pop`, and 20 expected failures preserved the
 inputs. We also compared series output and diagnostics against an
-independently built rapidquilt. The upstream Rust suite passed 88/88
+independently built rapidquilt. In 32 reject scenarios per architecture
+we checked exit status, output, backups, rejects and the resulting tree.
+We allowed parallel progress lines to arrive in a different order, as
+they did between rapidquilt runs. The upstream Rust suite passed 88/88
 tests on that reference checkout.
 
 ### Blood verification
+
+For 0.1.2 we ran 219 tests in development, release and guarded builds
+on each architecture. Five guarded properties each passed 1,024 cases.
+A separate guarded test checked all 18,434 layouts of one to ten groups
+split between two directories at every strip count. It checked the
+batch boundaries and that every group and error rank occurred once.
 
 For 0.1.1 we tested the matcher in a separate build with Blood contracts
 on byte bounds and offsets. A direct scan checked nearby matches in

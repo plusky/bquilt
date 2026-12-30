@@ -1,0 +1,285 @@
+# Parallel push benchmarks: bquilt 0.1.2 and rapidquilt 0.7.1
+
+bquilt had a lower median elapsed time in **all 40 configurations**.
+It finished first in 143 of 144 kernel pairs and all 24 synthetic pairs.
+The closest result was on x86_64 Btrfs with eight workers. There,
+bquilt took 7.2% less time by median in the main comparison and 2.7%
+less in a [separate repeat](#btrfs-with-eight-workers).
+
+Median peak memory use fell by 34–59% across 22 kernel configurations.
+[CPU time](#linux-profiles) went up in three of the ten configurations
+we profiled. These results describe the machines and workloads below.
+
+## What we measured
+
+We ran `push -a -F0` on the same [Linux 6.4 series](benchmarks.md#kernel-series)
+as in the [0.1.1 comparison](benchmarks.md). It applies 67,062 patches
+from [SUSE/kernel-source](https://github.com/SUSE/kernel-source/tree/6120b67f4ae5616f8347655d7492cd79be3bc72b).
+Both tools reported loading 89,154 files totaling 1,063,834,823 bytes.
+Quilt mode saves a reversible stack one patch at a time and is outside
+these timings.
+
+The [native CI builds](https://github.com/plusky/bquilt/actions/runs/52640054967)
+used Blood 0.0.25, `BLOOD_CPU=generic` and
+`blood build bquilt.main --release --opt 3`. We built
+[rapidquilt](https://github.com/openSUSE/rapidquilt/tree/3f0242a57df81b5a4c36bf2e6698fc11d1ce0e41)
+with Rust 1.100.1 in release mode. The x86_64 executable is the same
+Zig-linked cross-build used for 0.1.1. The original ARM64 reference
+executable was unavailable. Two clean native rebuilds produced the
+same new executable. All ARM64 comparisons below use that rebuild.
+For reproduction, use the [0.1.2 release](https://github.com/plusky/bquilt/releases/tag/v0.1.2)
+and the [rapidquilt build instructions](benchmarks.md#reproducing-the-comparison).
+
+| Executable | Architecture | SHA-256 |
+|---|---|---|
+| bquilt | x86_64 | `02be96fd78fac9ff06ee56ce5c4727a0c614c58dd0f167563913acfa9d56c26b` |
+| bquilt | ARM64 | `48685c18e2a6414f491274446adb28ecdab5bc1bd344e20828b46c9279b036c1` |
+| rapidquilt | x86_64 | `bdec3e319a63f9d510eb61c12864228f45be1e02ddae02ac51e6e764a72fca8d` |
+| rapidquilt | ARM64 | `acb9a2e30683acad5715d2f9ba5c21a5cc6286c67125eafdd00e5db53f096c1b` |
+
+### Hosts and CPU placement
+
+- **x86_64:** Two AMD EPYC 9354s, 64 cores, SMT, eight NUMA nodes and
+  755 GiB RAM. Linux 6.4, glibc 2.38. Btrfs on Kingston SATA SSD RAID1,
+  XFS on Samsung NVMe RAID10, and tmpfs. The machine also ran VMs.
+- **ARM64:** KVM guest with 128 ThunderX2 vCPUs, one exposed NUMA node
+  and 122 GiB RAM. Linux 6.12, glibc 2.40. Btrfs with `compress=zstd:1`
+  on a virtual disk, and tmpfs.
+
+Worker counts are requests. A plain number pins the process to the
+first N CPUs, one per core on x86_64. `16 SMT` uses CPUs 0–7 and 64–71
+on eight physical cores. `free` allows all 128 CPUs. `Default` omits
+`--threads`; both programs reported 128. Blood runs up to 64 workers per
+parallel loop. bquilt limits [Btrfs writes](architecture.md#shared-file-operations)
+to four workers.
+
+### Timing and verification
+
+We used the [same commands and tree preparation](benchmarks.md#kernel-series)
+on both machines, with a clean environment and no allocator overrides.
+Inputs and work trees shared the tested filesystem. Each command got a
+fresh hard-linked tree (`cp -al`) or a Btrfs reflink copy
+(`cp -a --reflink=always`). Dry runs used hard links. Input checks
+warmed the page cache. We left host settings and caches in place.
+
+Times are medians (full ranges) in seconds from process launch through
+exit, including writes. Copying, validation, cleanup and any later disk
+writeback fall outside the timer. We used Python's `perf_counter_ns`
+around `subprocess.run`, with stdout and stderr captured. We set CPU
+affinity before starting the timer. We rotated the kernel cases on each
+filesystem. rapidquilt ran first in pairs 1 and 4, bquilt in 2 and 3.
+The last column counts pairs in which bquilt took less time. Percentage
+reductions use unrounded medians and rapidquilt as the baseline.
+
+We checked exit status, paths, modes, contents, symlink targets and
+`.pc/`, including the exact applied list. All 85,538 paths stayed
+unchanged in dry runs. Full pushes matched on 88,521 paths. We checked
+the additional empty mode-0644 file requested by a
+[Git mode-only patch](../README.md#rapidquilt-071) separately.
+
+## Kernel elapsed time
+
+### x86_64
+
+bquilt took 7.2–29.0% less time by median across 22 configurations.
+It finished first in 87 of 88 pairs. In the second eight-core Btrfs
+pair, rapidquilt finished 12.7 ms earlier.
+
+| Filesystem | Tree | Workers | bquilt (s) | rapidquilt (s) | bquilt wins |
+|---|---|---:|---:|---:|---:|
+| Btrfs | Hard links | 1 | 4.507 (4.455–4.548) | 4.893 (4.853–4.933) | 4/4 |
+| Btrfs | Hard links | 8 | 1.432 (1.352–1.560) | 1.544 (1.525–1.560) | 3/4 |
+| Btrfs | Hard links | 16 SMT | 1.339 (1.287–1.367) | 1.583 (1.515–1.610) | 4/4 |
+| Btrfs | Hard links | 16 | 1.394 (1.380–1.425) | 1.713 (1.624–2.318) | 4/4 |
+| Btrfs | Hard links | 64 | 1.522 (1.460–1.559) | 1.919 (1.874–1.962) | 4/4 |
+| Btrfs | Hard links | 64 free | 1.422 (1.342–1.529) | 1.839 (1.836–1.862) | 4/4 |
+| Btrfs | Hard links | Default | 1.550 (1.511–1.590) | 1.972 (1.943–1.999) | 4/4 |
+| Btrfs | Reflinks | 64 free | 2.157 (2.087–2.293) | 2.812 (2.737–3.483) | 4/4 |
+| Btrfs | Dry run | 64 free | 0.347 (0.332–0.352) | 0.437 (0.436–0.444) | 4/4 |
+| tmpfs | Hard links | 1 | 2.707 (2.700–2.711) | 3.216 (3.206–3.229) | 4/4 |
+| tmpfs | Hard links | 8 | 0.591 (0.584–0.599) | 0.665 (0.661–0.670) | 4/4 |
+| tmpfs | Hard links | 16 SMT | 0.466 (0.452–0.484) | 0.518 (0.514–0.528) | 4/4 |
+| tmpfs | Hard links | 16 | 0.483 (0.445–0.487) | 0.581 (0.490–0.603) | 4/4 |
+| tmpfs | Hard links | 64 | 0.455 (0.451–0.473) | 0.549 (0.526–0.556) | 4/4 |
+| tmpfs | Hard links | 64 free | 0.455 (0.446–0.460) | 0.513 (0.493–0.517) | 4/4 |
+| tmpfs | Hard links | Default | 0.417 (0.394–0.464) | 0.588 (0.570–0.601) | 4/4 |
+| tmpfs | Dry run | 1 | 1.930 (1.925–1.933) | 2.269 (2.267–2.271) | 4/4 |
+| tmpfs | Dry run | 16 SMT | 0.368 (0.363–0.379) | 0.430 (0.424–0.442) | 4/4 |
+| tmpfs | Dry run | 64 | 0.357 (0.345–0.375) | 0.485 (0.477–0.492) | 4/4 |
+| tmpfs | Dry run | 64 free | 0.355 (0.351–0.367) | 0.436 (0.423–0.446) | 4/4 |
+| XFS | Hard links | 16 SMT | 0.510 (0.504–0.535) | 0.603 (0.595–0.609) | 4/4 |
+| XFS | Hard links | 64 | 0.491 (0.442–0.703) | 0.607 (0.565–0.751) | 4/4 |
+
+With hard links on Btrfs, bquilt was fastest with 16 SMT threads,
+3.37 times as fast as with one worker. Going to 64 pinned workers
+increased the median by 183 ms. On tmpfs the default was fastest,
+6.48 times as fast as one worker.
+
+### ARM64
+
+bquilt took 7.3–53.7% less time by median and finished first in all
+56 pairs. With hard links the fastest Btrfs push used 16 workers,
+2.32 times as fast as one worker. On tmpfs the fastest used 64 workers,
+12.52 times as fast as one worker.
+
+| Filesystem | Tree | Workers | bquilt (s) | rapidquilt (s) | bquilt wins |
+|---|---|---:|---:|---:|---:|
+| Btrfs | Hard links | 1 | 11.743 (11.690–12.212) | 13.729 (13.068–14.047) | 4/4 |
+| Btrfs | Hard links | 8 | 5.330 (5.066–5.538) | 7.803 (7.588–8.549) | 4/4 |
+| Btrfs | Hard links | 16 | 5.061 (4.783–5.251) | 8.360 (8.227–8.533) | 4/4 |
+| Btrfs | Hard links | 64 | 5.445 (5.325–5.868) | 9.547 (9.473–9.896) | 4/4 |
+| Btrfs | Hard links | 64 free | 5.495 (5.370–5.625) | 10.643 (10.466–11.509) | 4/4 |
+| Btrfs | Reflinks | 64 free | 6.319 (5.931–6.448) | 12.896 (12.452–13.164) | 4/4 |
+| Btrfs | Dry run | 64 free | 0.520 (0.516–0.535) | 1.123 (1.066–1.155) | 4/4 |
+| tmpfs | Hard links | 1 | 7.880 (7.808–7.941) | 9.431 (9.110–9.769) | 4/4 |
+| tmpfs | Hard links | 8 | 1.432 (1.404–1.441) | 1.942 (1.892–2.134) | 4/4 |
+| tmpfs | Hard links | 16 | 0.902 (0.873–0.927) | 1.398 (1.379–1.598) | 4/4 |
+| tmpfs | Hard links | 64 | 0.629 (0.615–0.643) | 1.165 (1.117–1.271) | 4/4 |
+| tmpfs | Dry run | 1 | 5.565 (5.538–5.648) | 6.001 (5.753–6.295) | 4/4 |
+| tmpfs | Dry run | 16 | 0.679 (0.668–0.682) | 1.196 (1.053–1.233) | 4/4 |
+| tmpfs | Dry run | 64 | 0.511 (0.505–0.517) | 0.976 (0.932–1.013) | 4/4 |
+
+## Btrfs with eight workers
+
+In [earlier tests](benchmarks.md#writer-scheduling) the lead changed
+hands on x86_64 Btrfs. We repeated this case separately on both hosts
+with eight workers on CPUs 0–7. Each round timed four executables on
+fresh hard-linked trees:
+
+- **0.1.2** groups up to eight neighboring single-file saves in the same
+  directory on one Btrfs writer.
+- The [control build](https://github.com/plusky/bquilt/actions/runs/52639226804)
+  from [`b925421`](https://github.com/plusky/bquilt/commit/b9254217deeb930c59aeb359803e41972e3a4e4e)
+  has the same code except for the scheduling change and its tests.
+  Both builds used native CI with the same settings.
+- **0.1.1** is the previous release. **rapidquilt** is the same executable
+  used in this host's main comparison.
+
+The first round ran the control, 0.1.2, rapidquilt and 0.1.1 in that
+order. In each block of four rounds, each program ran once in each
+position. Counting only transitions within rounds, each program
+immediately preceded each of the other three once.
+These runs had no instrumentation. Times are medians (ranges) in seconds.
+
+| Host | 0.1.2 | Control | 0.1.1 | rapidquilt |
+|---|---:|---:|---:|---:|
+| x86_64 | 1.508 (1.425–1.578) | 1.525 (1.332–1.637) | 1.555 (1.394–1.642) | 1.549 (1.474–1.688) |
+| ARM64 | 5.570 (4.987–6.677) | 5.909 (5.350–5.982) | 5.802 (5.419–6.404) | 7.685 (6.950–8.315) |
+
+On x86_64, 0.1.2 beat rapidquilt in 10/12 rounds, 0.1.1 in 9/12 and
+the control in 7/12. Its median was 2.7% lower than rapidquilt's and
+1.2% lower than the control's. Omitting any one four-round block kept
+the lead over rapidquilt. Omitting the middle block put the control
+0.2% ahead of 0.1.2. The benefit of batching alone was less clear here
+than in the [32-pair cross-build test](benchmarks.md#writer-scheduling).
+
+On ARM64, 0.1.2 beat rapidquilt in 8/8 rounds, 0.1.1 in 5/8 and the
+control in 6/8. Its median was 27.5% lower than rapidquilt's and 5.7%
+lower than the control's. In the slowest round relative to the control,
+0.1.2 took 695 ms longer.
+
+These 80 pushes used the same output checks as the main comparison.
+We kept the results separate from the 40-configuration total.
+
+## Synthetic series
+
+This [2,000-patch series](benchmarks.md#generating-the-synthetic-series)
+repeatedly edits 200 files on Btrfs. The harness checked that all 128 CPUs were
+available before starting and left scheduling unrestricted. Each program
+ran first in three of six pairs. All 2,204 paths matched across 48 trees.
+
+| Host | Workers | bquilt (s) | rapidquilt (s) | bquilt wins |
+|---|---|---:|---:|---:|
+| x86_64 | 1 free | 0.081 (0.080–0.082) | 0.122 (0.121–0.124) | 6/6 |
+| x86_64 | 64 free | 0.043 (0.038–0.044) | 0.070 (0.064–0.072) | 6/6 |
+| ARM64 | 1 free | 0.249 (0.247–0.269) | 0.318 (0.307–0.329) | 6/6 |
+| ARM64 | 64 free | 0.108 (0.088–0.115) | 0.175 (0.167–0.181) | 6/6 |
+
+## Memory and context switches
+
+We made two additional runs per program and configuration with
+`/usr/bin/time` and `--stats`. Each cell lists medians for **bquilt /
+rapidquilt**. Peak RSS includes resident huge pages. Minor faults need
+no disk read. Switch counts measure how often a thread yielded or was
+preempted; they do not measure wait time.
+
+| Host | Filesystem | Tree | Workers | Peak RSS (GiB) | Minor faults | Voluntary switches | Involuntary switches |
+|---|---|---|---:|---:|---:|---:|---:|
+| x86_64 | Btrfs | Hard links | 16 SMT | 1.12 / 1.85 | 272,674 / 449,316.5 | 63,641 / 320,713 | 570 / 699 |
+| x86_64 | Btrfs | Hard links | 64 | 1.27 / 2.03 | 212,979 / 351,551 | 83,232 / 486,688 | 1,490.5 / 1,411 |
+| x86_64 | Btrfs | Reflinks | 64 free | 1.27 / 1.96 | 219,909 / 364,577.5 | 98,186.5 / 573,361.5 | 992 / 829.5 |
+| x86_64 | Btrfs | Dry run | 64 free | 1.28 / 2.02 | 196,188.5 / 360,290 | 3,611 / 16,304 | 1,279.5 / 868 |
+| x86_64 | tmpfs | Hard links | 1 | 0.88 / 1.77 | 196,912.5 / 431,538.5 | 1 / 1 | 382 / 452 |
+| x86_64 | tmpfs | Hard links | 16 SMT | 1.13 / 1.85 | 265,331.5 / 450,475.5 | 1,473.5 / 2,372.5 | 551 / 512.5 |
+| x86_64 | tmpfs | Hard links | 64 | 1.29 / 2.02 | 186,043.5 / 335,621.5 | 3,682 / 24,702.5 | 1,983.5 / 2,703.5 |
+| x86_64 | tmpfs | Dry run | 1 | 0.84 / 1.77 | 180,856 / 431,677.5 | 1 / 1 | 271 / 313.5 |
+| x86_64 | tmpfs | Dry run | 16 SMT | 1.10 / 1.85 | 257,948 / 449,259.5 | 1,328.5 / 2,370 | 405 / 373.5 |
+| x86_64 | tmpfs | Dry run | 64 | 1.30 / 2.01 | 202,650 / 329,250.5 | 3,735.5 / 24,462.5 | 1,224 / 3,545 |
+| x86_64 | XFS | Hard links | 16 SMT | 1.11 / 1.85 | 265,909 / 451,594 | 4,153.5 / 4,655.5 | 622.5 / 632 |
+| x86_64 | XFS | Hard links | 64 | 1.29 / 2.04 | 190,256.5 / 350,521.5 | 10,482 / 32,407 | 1,685 / 1,188 |
+| ARM64 | Btrfs | Hard links | 16 | 1.15 / 1.96 | 30,774.5 / 204,571 | 114,460.5 / 302,876 | 7,149.5 / 8,135 |
+| ARM64 | Btrfs | Hard links | 64 | 1.31 / 2.03 | 50,105 / 242,857 | 123,198 / 526,006 | 4,962.5 / 3,663 |
+| ARM64 | Btrfs | Reflinks | 64 free | 1.34 / 2.03 | 46,935 / 237,948 | 166,010 / 634,309.5 | 6,132.5 / 4,621.5 |
+| ARM64 | Btrfs | Dry run | 64 free | 1.32 / 2.01 | 50,656 / 242,818 | 2,353.5 / 17,059 | 936.5 / 1,717 |
+| ARM64 | tmpfs | Hard links | 1 | 0.90 / 2.07 | 8,275.5 / 2,651.5 | 1 / 1 | 226.5 / 305 |
+| ARM64 | tmpfs | Hard links | 16 | 1.16 / 2.17 | 11,086 / 31,013.5 | 1,407 / 1,354.5 | 100.5 / 314 |
+| ARM64 | tmpfs | Hard links | 64 | 1.34 / 2.33 | 11,616.5 / 62,609.5 | 1,859 / 11,258 | 65.5 / 676 |
+| ARM64 | tmpfs | Dry run | 1 | 0.86 / 2.07 | 7,882 / 2,647 | 1 / 1 | 70 / 57 |
+| ARM64 | tmpfs | Dry run | 16 | 1.16 / 2.16 | 10,806.5 / 28,874.5 | 1,212.5 / 1,351.5 | 43.5 / 223 |
+| ARM64 | tmpfs | Dry run | 64 | 1.36 / 2.33 | 11,419 / 65,059.5 | 1,674 / 11,248.5 | 65 / 347.5 |
+
+On ARM64 tmpfs, bquilt had about three times as many minor faults with
+one worker despite using less than half the memory. The
+[huge-page experiments](benchmarks.md#what-the-linux-counters-explain)
+show how a single fault can bring in different amounts of memory.
+With 16 workers on the same filesystem, bquilt had 3.9% more voluntary
+switches on a full push. It had more involuntary switches in nine of
+the 22 configurations.
+
+Across these 88 resource runs, bquilt recorded four major faults, all
+on x86_64 with 16 SMT threads. rapidquilt recorded none. Separately,
+the x86_64 host swapped in one page during a 64-worker rapidquilt
+timing on Btrfs. The host counters cover all processes.
+
+## Linux profiles
+
+We ran [separate profiles](benchmarks.md#linux-counters) twice per
+program and configuration. Each cell lists medians for **bquilt /
+rapidquilt**. CPU seconds sum user and system time across threads.
+Hardware counters cover user space only. Instructions and cycles are
+in billions. The branch miss rate is misses divided by branches.
+Queue time sums runnable threads' delays from `/proc` samples taken
+roughly every 15 ms. It can exceed elapsed time.
+
+| Host | Filesystem | Tree | Workers | CPU (s) | Instructions (B) | Cycles (B) | Branch misses (%) | Queue (s) |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| x86_64 | Btrfs | Hard links | 8 | 6.60 / 8.88 | 7.06 / 6.36 | 4.88 / 4.48 | 2.51 / 3.64 | 0.06 / 0.06 |
+| x86_64 | Btrfs | Hard links | 64 | 17.12 / 20.73 | 7.14 / 6.56 | 6.91 / 6.01 | 2.62 / 3.80 | 0.28 / 1.24 |
+| x86_64 | tmpfs | Hard links | 64 | 16.75 / 11.22 | 7.12 / 6.58 | 6.87 / 5.78 | 2.59 / 3.61 | 0.34 / 1.75 |
+| x86_64 | tmpfs | Hard links | 64 free | 16.48 / 12.79 | 7.13 / 6.55 | 7.06 / 6.07 | 2.58 / 3.62 | 0.22 / 0.12 |
+| x86_64 | tmpfs | Dry run | 16 SMT | 3.51 / 3.55 | 6.94 / 5.45 | 6.17 / 4.69 | 2.47 / 2.84 | 0.06 / 0.05 |
+| x86_64 | XFS | Hard links | 64 | 15.09 / 11.68 | 7.12 / 6.56 | 6.88 / 5.77 | 2.60 / 3.66 | 0.51 / 1.51 |
+| ARM64 | Btrfs | Hard links | 64 | 31.86 / 60.96 | 7.82 / 6.90 | 14.90 / 15.68 | 4.39 / 8.04 | 1.88 / 2.51 |
+| ARM64 | Btrfs | Dry run | 64 free | 14.24 / 20.21 | 7.70 / 5.84 | 14.84 / 12.61 | 4.14 / 5.53 | 0.24 / 0.66 |
+| ARM64 | tmpfs | Hard links | 64 | 19.26 / 23.62 | 7.81 / 6.93 | 15.24 / 15.09 | 4.11 / 7.36 | 0.03 / 0.96 |
+| ARM64 | tmpfs | Dry run | 16 | 7.55 / 9.46 | 7.62 / 5.59 | 10.49 / 9.52 | 3.98 / 5.35 | 0.26 / 0.46 |
+
+All 160 hardware counters ran for the full enabled interval. The
+scheduler samples covered at least 94.7% of CPU time in every profile.
+Profiling itself can be costly. On ARM64 Btrfs with 64 pinned workers,
+the profiled medians were 10.01 and 12.29 seconds, compared with 5.45
+and 9.55 without instrumentation. Unpinned workers could share CPUs
+with the sampler. We used only uninstrumented runs to compare speed.
+
+bquilt executed more instructions and had a lower branch miss rate in
+all ten configurations. Across 40 profiles, sampling caught no bquilt
+threads waiting in `expand_files` and 57 rapidquilt thread samples
+there. The [descriptor table change](benchmarks.md#what-the-linux-counters-explain)
+in 0.1.1 targeted that wait. Short waits can fall between samples.
+
+Finishing sooner sometimes cost more CPU time. On x86_64 with 64 pinned
+workers, bquilt used 16.75 vs 11.22 CPU-seconds on tmpfs and 15.09 vs
+11.68 on XFS. On Btrfs the order reversed. Between the `Saving` and
+`Arena` messages alone, bquilt used 4.68 vs 12.28 CPU-seconds there.
+That interval includes writing the applied list in bquilt. rapidquilt
+writes its list after `Arena`.
