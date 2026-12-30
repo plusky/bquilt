@@ -128,7 +128,7 @@ priv fn doctor_load(root: std.os.DirFd, mut q: Q, has_pc: bool) -> bool
     }
     let path = join_path(q.pc, "applied-patches")
     let log = doctor_metadata(root, path)?
-    let rapid = !format.exists && !configured && q.pc == b".pc" && q.series == b"series" && (!has_pc || log.exists)
+    let rapid = !format.exists && !configured && qrapid_layout(q, has_pc, log.exists)
     if has_pc && !format.exists && !rapid {
         fail Problem { message: "missing quilt metadata version", path: move version }
     }
@@ -199,8 +199,10 @@ priv fn doctor_temporary(leaf: [u8]) -> bool {
     if !leaf.starts_with(".bquilt") { return false }
     if leaf.starts_with(".bquilt.") {
         let sep = leaf.find_byte(8, leaf.len(), '.')
-        if leaf[sep..].starts_with(".journal.") {
-            return number(leaf[8..sep]).is_some() && number(leaf[sep + 9..]).is_some()
+        for marker in [".journal.", ".probe."] {
+            if leaf[sep..].starts_with(marker) {
+                return number(leaf[8..sep]).is_some() && number(leaf[sep + marker.len()..]).is_some()
+            }
         }
     }
     for prefix in [".bquilt-stack.", ".bquilt.keep.", ".bquilt.backup.", ".bquilt.diff.", ".bquilt.edit.",
@@ -309,6 +311,14 @@ priv fn doctor_patch(root: std.os.DirFd, q: Q, ids: DoctorIndex, name: [u8], ent
         doctor_issue(mut out, "invalid_timestamp", "invalid timestamp", join_path(db, ".timestamp"))
     }
     let files = if backed { qfiles(root, q, name)? } else { [] }
+    let refresh = backed && stack_mode(root, qcat(db, "~refresh", ""))? != 0
+    if refresh || src.mode == 0 {
+        for file in files {
+            if doctor_temporary(file[leaf_start(file)..]) {
+                doctor_issue(mut out, "interrupted_operation", "possible interrupted operation", join_path(db, file))
+            }
+        }
+    }
     if src.mode == 0 {
         // `new` and pushes of empty patches can have no patch file or timestamp.
         if rapid || !backed || stamp != 0 || !files.is_empty() {
@@ -331,7 +341,7 @@ priv fn doctor_patch(root: std.os.DirFd, q: Q, ids: DoctorIndex, name: [u8], ent
         if mode != 0o100000 && mode != 0o120000 { doctor_issue(mut out, "invalid_backup", "invalid backup file", backup) }
         backups.insert(move file, mode)
     }
-    if stack_mode(root, qcat(db, "~refresh", ""))? != 0 { return }
+    if refresh { return }
     let data = check_read(root, src.path, if rapid { [] } else { path })?
     let parsed = try {
         if rapid { parse_patch(data, patch.strip, .Scan)? } else { qparse(data, patch.strip)? }

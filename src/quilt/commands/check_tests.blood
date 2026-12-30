@@ -39,7 +39,27 @@ test "check follows the remaining series in memory and JSON names round trip as 
         assert result.out == check_capture(root, q, [b"--report", b"--strict", b"--json"])?.out
         assert load(root, b"sub/f\xfe", false)?.data == b"start\n"
         assert load(root, ".pc/applied-patches", false)?.data == b"done\n"
-        assert !qexists(root, ".pc/two")
+        assert load(root, b".pc/done/sub/f\xfe", false)?.data == b"before\n"
+        assert !qexists(root, b".pc/one\xff") && !qexists(root, ".pc/two")
+    }
+}
+
+test "failed hunks do not let alternative matches cross neighbouring placements" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "patches/series", "p\n")?
+        qput(root, "f", "five\none\nthree\nfour\nfive\nsix\none\n")?
+        qput(root, "patches/p", "--- a/f\n+++ b/f\n@@ -2 +2 @@\n-one\n+ONE\n@@ -3 +3 @@\n-absent\n+THREE\n@@ -5 +5 @@\n-five\n+FIVE\n")?
+        let q = Q {}
+        qload(root, mut q, "check")?
+        let result = check_capture(root, q, [b"--json"])?
+        assert result.code == 1
+        let summary = std.json.Cursor.new(result.out).field("summary")?
+        assert summary.field("hunks")?.as_u64()? == 3 && summary.field("failed_hunks")?.as_u64()? == 1
+        assert summary.field("ambiguous")?.as_u64()? == 0
     }
 }
 
@@ -69,6 +89,15 @@ test "check distinguishes warnings, no-ops and ambiguous offsets, and honors exp
         let h = doc.field("patches")?.index(0)?.field("files")?.index(0)?.field("hunks")?.index(0)?
         assert h.field("line")?.as_u64()? == 2 && h.field("alternative_line")?.as_u64()? == 3
         assert check_capture(root, q, [b"--fuzz=0"])?.code == 1
+        provide { std.sys.Env.Test } {
+            std.sys.Env.TestControl.set("QUILT_CHECK_ARGS", "--fuzz 0")
+            assert check_capture(root, q, qargs("check", []))?.code == 1
+            assert check_capture(root, q, qargs("check", [b"--fuzz=1"]))?.code == 0
+            std.sys.Env.TestControl.set("QUILT_CHECK_ARGS", "--fuzz=1")
+            assert check_capture(root, q, qargs("check", [b"--fuzz", b"0"]))?.code == 1
+        }
+        assert (try check_args([b"--fuzz"])).is_err()
+        assert (try check_args([b"--fuzz", b"-1"])).is_err()
         assert (try check_args([b"--fuzz=-1"])).is_err()
         assert (try check_args([b"--force"])).is_err()
         assert !qexists(root, ".pc") && !qexists(root, "g.rej")

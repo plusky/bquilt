@@ -127,8 +127,9 @@ the previous offset. These locations are estimates. It indexes up to
 path. Use `--strict` or `--fuzz=N` as needed. Omit `--prefix`, `--report`
 and `--json`.
 
-The JSON object includes `patches` in series order and a `summary`.
-Each patch has a one-based `index`, `status` (`passed`, `warning`,
+The JSON object includes the unapplied `patches` in series order and
+a `summary`. Each patch has a one-based `index` in the full series,
+`status` (`passed`, `warning`,
 `failed` or `blocked`), `dependencies` and `files`. Matched hunks
 include `expected_line`, `line`, `offset`, `fuzz` and, when found,
 `alternative_line`. String values preserve path bytes one for one:
@@ -141,7 +142,8 @@ With `--prefix`, the extra `prefix` object contains `count` (excluding
 already applied patches), `stop_index` (`null` on success) and
 `independent` (one-based series indices, in order).
 
-`check`, `reorder` and `doctor` read plain, gzip and zstd patches in-process.
+`check`, `reorder` and quilt-mode `doctor` read plain, gzip and zstd patches
+in-process. On rapid stacks `doctor` reads raw patch bytes like rapid push.
 Compressed input has a 256 MiB decompressed limit. Other compression
 formats require a separate decompressor and cannot be inspected this way.
 `doctor` checks metadata and backup paths without replaying the patches.
@@ -207,8 +209,9 @@ also refuse to edit both a path and one of its descendants.
 
 If the process stops unexpectedly:
 
-1. Keep the tree and patches unchanged. Use the same `QUILT_PC` and
-   configuration as for the push.
+1. Keep the tree and patches unchanged. Recover with the same bquilt
+   build, `QUILT_PC` and configuration as for the push. The journal
+   format changed during 0.1.4 development.
 2. Run `bquilt doctor` to inspect the stack without writing anything.
 3. If an unfinished transaction is reported, run `bquilt recover`.
    Save any intervening edits separately before resolving conflicts.
@@ -217,8 +220,9 @@ If the process stops unexpectedly:
 Recovery requires the journal. Ordinary pushes and rapid pushes do
 not create one. A transaction protects against process interruption;
 power loss can also destroy unsynced journal data. Keep separate backups.
-The journal lives at `.pc/.bquilt-journal` by default. Keep it and the quilt
-backups together in the original working tree. Recovery checks the
+The journal lives under `QUILT_PC`, at `.pc/.bquilt-journal` by default.
+While it exists, only `doctor` and `recover` can open the stack. Keep
+other tools idle and leave the journal and backups in place. Recovery checks the
 series, file contents and modes and refuses unexpected changes. It
 does not recreate hard-link relationships. A newly initialized `.pc`
 can remain after rollback. An interruption can leave `.bquilt.*`

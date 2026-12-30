@@ -43,8 +43,9 @@ bquilt push                  # Reapply it
 
 ### Check a stack before pushing
 
-The development build can simulate the remaining series without writing
-files. Inspect offsets, fuzz, ambiguous matches and possible dependencies.
+Version 0.1.4 adds stack checks, reordering, parallel quilt push and
+transaction recovery. `check` simulates the remaining series in memory.
+Inspect offsets, fuzz, ambiguous matches and possible dependencies.
 A reverse match can flag a change that is already upstream.
 
 ```sh

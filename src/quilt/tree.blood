@@ -89,19 +89,24 @@ priv fn qprepare(mut q: Q) needs { std.sys.Env, Posix } fails { Problem, std.os.
     q.prefix = !qenv("QUILT_PATCHES_PREFIX").is_empty()
 }
 
+priv fn qrapid_layout(q: Q, has_pc: bool, has_log: bool) -> bool {
+    q.pc == b".pc" && q.series == b"series" && (!has_pc || has_log)
+}
+
 priv fn qload(root: std.os.DirFd, mut q: Q, cmd: [u8])
     needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
 {
     if std.bytes.eq(cmd, "setup") { return }
     let upgrade = std.bytes.eq(cmd, "upgrade")
+    let unversioned = false
     if qexists(root, q.pc) {
         if !qdir(root, q.pc) { fail Problem { message: "Invalid metadata directory", path: q.pc.clone() } }
         let version_file = join_path(q.pc, ".version")
         let version = qsetting(root, version_file)?
-        let rapid = std.bytes.eq(cmd, "check") && !qexists(root, version_file)
-            && qexists(root, "series") && !qexists(root, join_path(q.pc, ".quilt_series"))
+        unversioned = std.bytes.eq(cmd, "check") && !qexists(root, version_file)
+            && !qexists(root, join_path(q.pc, ".quilt_series"))
             && !qexists(root, join_path(q.pc, ".quilt_patches"))
-        if !upgrade && !rapid && !std.bytes.eq(version, "2") {
+        if !upgrade && !unversioned && !std.bytes.eq(version, "2") {
             let n = number(version) ?? 0
             if n > 2 {
                 fail Problem { message: "The quilt meta-data in this tree has version $n, but this version of quilt can only handle meta-data formats up to and including version 2. Please pop all the patches using the version of quilt used to push them before downgrading." }
@@ -122,6 +127,9 @@ priv fn qload(root: std.os.DirFd, mut q: Q, cmd: [u8])
         else if qexists(root, local) { move local }
         else if qexists(root, series_name) { move series_name }
         else { qpatch(q, series_name) }
+    if unversioned && !qrapid_layout(q, true, qexists(root, join_path(q.pc, "applied-patches"))) {
+        fail Problem { message: "Missing quilt metadata version", path: join_path(q.pc, ".version") }
+    }
     if stack_overlap(q.pc, q.patches) || (stack_contains(q.pc, q.series)
         && (q.series == q.pc || stack_reserved(q.series[q.pc.len() + 1..]))) {
         fail Problem { message: "Patch paths overlap quilt metadata" }

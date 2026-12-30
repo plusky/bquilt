@@ -216,6 +216,17 @@ test "doctor checks scoped byte paths and both rename backups before and after r
     }
 }
 
+priv fn check_missing_version(root: std.os.DirFd, q: Q) -> bool
+    needs { std.os.Libc, Posix } fails { std.os.Errno }
+{
+    let stack = q.clone()
+    qload(root, mut stack, "check") catch {
+        Problem { message, .. } => { return message == "Missing quilt metadata version" },
+        _ => ?,
+    }
+    false
+}
+
 test "doctor distinguishes rapid backup policy from broken quilt metadata" {
     provide { PopTest, std.os.Libc, Posix } {
         let tmp = std.r#test.TempDir.with_prefix("bquilt-doctor-")?
@@ -226,7 +237,18 @@ test "doctor distinguishes rapid backup policy from broken quilt metadata" {
         qput(root, "series", "a\nb\n")?
         qput(root, "patches/a", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n")?
         qput(root, "patches/b", "")?
+        qmkdir(root, ".pc")?
+        let check = Q {}
+        assert check_missing_version(root, check)?
+        let custom = Q { pc: b"metadata" }
+        qput(root, "metadata/applied-patches", "a")?
+        assert check_missing_version(root, custom)?
+        assert doctor_expect(root, custom, 1, [b"metadata/.version"])?
         qput(root, ".pc/applied-patches", "a")?
+        qput(root, ".pc/series", "a\n")?
+        assert check_missing_version(root, check)?
+        qunlink(root, ".pc/series")?
+        qload(root, mut check, "check")?
         assert doctor_expect(root, q, 0, [b"rapid", b"1 of 2"])?
         assert !qexists(root, ".pc/.version") && !qexists(root, ".pc/a")
         qput(root, ".pc/.version", "3\n")?
@@ -273,13 +295,16 @@ test "doctor finds nested orphans, refresh markers, interrupted writes and a pen
         let _ = pop_test_stack(root, [b"topic/current"])?
         qput(root, "patches/topic/current", "")?
         qput(root, ".pc/topic/current~refresh", "dirty")?
+        qput(root, ".pc/topic/current/.bquilt.124.0.0", "partial")?
         qput(root, ".pc/topic/other/file", "old")?
         qput(root, ".pc/.bquilt-stack.123.0", "previous")?
         qput(root, ".pc/.bquilt.124.journal.0", "unpublished")?
         assert doctor_temporary(".bquilt.124.journal.0")
+        assert doctor_temporary(".bquilt.124.probe.0")
         assert !doctor_temporary(".bquilt.notes.journal.0")
         qput(root, "patches/topic/.bquilt.keep.123.0.0.0", "source")?
         assert doctor_expect(root, q, 1, [b"pending refresh", b"topic/current~refresh", b"orphan backup",
+            b".pc/topic/current/.bquilt.124.0.0",
             b".pc/topic/other", b"interrupted", b".pc/.bquilt-stack.123.0", b"patches/topic/.bquilt.keep.123.0.0.0"])?
         qput(root, ".pc/.bquilt-journal", "pending")?
         assert doctor_expect(root, q, 1, [b".pc/.bquilt-journal", b"bquilt recover"])?

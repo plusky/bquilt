@@ -35,8 +35,10 @@ on the behavior of a particular version.
 - `check`, `reorder`, `doctor`, `recover`, `push --until-failure`,
   `push --threads` and `push --transactional` are bquilt extensions.
   Successful quilt pushes still produce version 2 stacks.
-  Leave GNU quilt idle during reordering, a transaction or recovery: it does not
-  participate in bquilt's advisory lock or recognize the journal.
+  Leave GNU quilt idle during reordering and until any interrupted
+  transaction has been recovered. It ignores bquilt's lock and journal.
+  Both bquilt workflows reserve `.bquilt-journal` as a top-level patch
+  name or directory. Rename any such patch with GNU quilt before switching.
 - On Linux, Git's `120000` symlink mode and the reported `120777`
   describe the same file type. `pop` checks a link's target bytes and
   treats a substituted file or edited link as a local change.

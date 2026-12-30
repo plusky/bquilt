@@ -16,6 +16,23 @@ test "transactional push and diagnostics select quilt; rapid cannot claim the jo
     }
 }
 
+test "rapid push directory values cannot select quilt or end option parsing" {
+    provide { std.sys.Env.Test, std.os.Libc } {
+        std.sys.Env.TestControl.set("QUILT_PC", ".pc")
+        for flag in ["-d", "--directory", "-p", "--patch-directory", "-avd", "-qp"] {
+            for path in ["--transactional", "--until-failure", "--threads", "--"] {
+                std.sys.Env.TestControl.clear_args()
+                for word in ["push", flag.clone(), path.clone(), "--threads", "1"] {
+                    std.sys.Env.TestControl.push_arg(word)
+                }
+                assert detect(std.os.args_bytes())? == .Rapid
+                std.sys.Env.TestControl.push_arg("--transactional")
+                assert detect(std.os.args_bytes())? == .Quilt
+            }
+        }
+    }
+}
+
 test "push preview is unambiguous and leaves a literal patch name after -- alone" {
     provide { std.sys.Host, std.os.Libc } {
         let args: Vec<std.bytes.Bytes> = []

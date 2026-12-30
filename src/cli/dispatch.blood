@@ -35,12 +35,25 @@ priv fn detect(args: [std.bytes.Bytes]) -> Workflow needs { std.os.Libc, std.sys
         return .Quilt
     }
     let rapid_dir = false
-    for arg in args[1..] {
-        let s = arg.view_of()
+    let i: u64 = 1
+    while i < args.len() {
+        let s = args[i].view_of()
+        i += 1
         if std.bytes.eq(s, "--") { break }
         if std.bytes.eq(s, "--transactional") || std.bytes.eq(s, "--until-failure") { return .Quilt }
-        if s.starts_with("-d") || s.starts_with("--directory") || s.starts_with("-p")
-            || s.starts_with("--patch-directory") { rapid_dir = true }
+        if !s.starts_with("-") { continue }
+        let end: u64 = 1
+        if s.starts_with("--") {
+            end = s.find_byte(2, s.len(), '=')
+            if !std.bytes.eq(s[..end], "--directory") && !std.bytes.eq(s[..end], "--patch-directory") { continue }
+        } else {
+            while end < s.len() && (s[end] is 'a' | 'q' | 'v' | 'h') { end += 1 }
+            if end == s.len() || !(s[end] is 'd' | 'p') { continue }
+            end += 1
+        }
+        rapid_dir = true
+        // A separate directory argument can itself be "--" or a quilt option.
+        if end == s.len() { i += 1 }
     }
     if rapid_dir { return .Rapid }
     let here = std.os.DirFd.open_dir_bytes(".")?
