@@ -210,7 +210,7 @@ We cross-built the trials and an unchanged 0.1.2 control with the same
 Blood settings as above, Clang 21.1.8 and Zig 0.12.0. Use this control
 to isolate each change. The published executable came from native CI.
 
-All four six-program comparisons used the same control (SHA-256
+Each six-program comparison used the same control (SHA-256
 `451ada5c960eb5563d3c223b2f48eaa45b8885ba3948c06b9ab6724b51e432d0`).
 In each block of six rounds every program ran once in each position and
 immediately preceded each other program once within rounds.
@@ -435,9 +435,86 @@ RSS was 1,092 MiB for the new trial and 1,091 MiB for the control.
 All 126 kernel pushes in this session passed the main comparison's
 output checks.
 
-Published 0.1.2 beat rapidquilt in all 12 rounds here. Across the four
+Published 0.1.2 beat rapidquilt in all 12 rounds here. Across the first four
 six-program comparisons on eight-worker x86_64 Btrfs, it won 46/48
 rounds. These results are separate from the 40-configuration total.
+
+#### One active save run per directory
+
+The next trial assigned all runs for a directory to one writer, even
+across strips. A rename touching two directories tied them to the same
+writer. The scheduler compared parent paths as bytes, so it could miss
+aliases through bind mounts. It kept the four-writer limit, each file's
+temporary slot and the original interleaved order for reporting errors.
+
+We ran two independent sets of 12 rounds. The second used different
+balanced orders and the same thresholds. Both included the earlier
+trial that grouped nearby replacements within a strip.
+
+| Session | Build | Elapsed (s) | p90 (s) | vs control | vs 0.1.2 | vs 0.1.1 | vs rapidquilt |
+|---|---|---:|---:|---:|---:|---:|---:|
+| First | Published 0.1.2 | 1.537 (1.457–1.646) | 1.628 | 6/12 | — | 9/12 | 11/12 |
+| First | Published 0.1.1 | 1.604 (1.548–1.708) | 1.688 | 5/12 | 3/12 | — | 6/12 |
+| First | Unchanged cross-build | 1.568 (1.456–1.632) | 1.628 | — | 6/12 | 7/12 | 11/12 |
+| First | Group nearby replacements | 1.553 (1.473–1.607) | 1.605 | 6/12 | 9/12 | 9/12 | 12/12 |
+| First | One writer per directory | 1.510 (1.404–1.542) | 1.532 | 12/12 | 9/12 | 12/12 | 12/12 |
+| First | rapidquilt | 1.621 (1.559–1.911) | 1.701 | 1/12 | 1/12 | 6/12 | — |
+| Repeat | Published 0.1.2 | 1.538 (1.446–1.619) | 1.556 | 5/12 | — | 9/12 | 12/12 |
+| Repeat | Published 0.1.1 | 1.606 (1.465–1.673) | 1.652 | 1/12 | 3/12 | — | 10/12 |
+| Repeat | Unchanged cross-build | 1.506 (1.431–1.623) | 1.610 | — | 7/12 | 11/12 | 12/12 |
+| Repeat | Group nearby replacements | 1.566 (1.448–1.619) | 1.613 | 4/12 | 3/12 | 9/12 | 11/12 |
+| Repeat | One writer per directory | 1.533 (1.435–1.600) | 1.578 | 6/12 | 7/12 | 10/12 | 12/12 |
+| Repeat | rapidquilt | 1.682 (1.618–1.743) | 1.707 | 0/12 | 0/12 | 2/12 | — |
+
+The new scheduler beat rapidquilt in all 24 rounds. It beat the
+matched control 12/12 times in the first session, with a 57.6 ms
+lower median. **The improvement did not repeat.** The trial won
+only 6/12 against the control, three times in each running order.
+Its median was 26.7 ms higher and its p90 was 31.8 ms lower. We
+kept the existing scheduler.
+
+Published 0.1.2 lost the first round by 20.8 ms to rapidquilt.
+It won the other 23, bringing its total across the six comparisons
+to 69/72. All 180 kernel pushes passed the main output checks:
+144 uninstrumented runs, 18 file traces and 18 Linux profiles.
+
+The file traces covered the control and both directory schedulers
+in all six orders. Each push used the same 24,766 regular-file
+slots in 3,015 directories and made 21,262 exchanges. We measured
+each replacement from temporary file creation through cleanup and
+counted each file once if it overlapped another in the same directory.
+The control had 191–213 such files per push, nearby grouping had
+163–187 and the new scheduler had none. Every trace still showed
+four simultaneous replacements. The median number of times a writer's
+next replacement was in the same directory rose from 9,842 to 21,751.
+For the control, same-directory overlaps covered a median of 18 ms
+per push.
+
+In the Linux profiles, the new scheduler finished saving sooner
+than the control in five of six rounds. Median save time
+fell from 1,296 to 1,202 ms and voluntary context switches during saving
+from 79,063 to 74,541. Median peak RSS fell from 1,107 to 1,081 MiB,
+but only three of six pairs used less memory.
+
+During both the profiles and the file traces, a separate sampler read
+sleeping threads' wait channels (`wchan`) in `/proc` about every 15 ms.
+Samples showing a Btrfs tree lock during saving fell from 27 to 8 in the
+profiles and rose from 10 to 26 alongside the traces. The schedule
+changed both directory reuse and contention, so the timings cannot
+isolate the cost of overlap.
+
+On ARM64 Btrfs we separately timed one patch replacing 4,096 hard
+links to a single file with eight workers. In one directory the trial
+beat rapidquilt in 7/8 rounds (median 886 vs 960 ms). Spread over 32
+directories it won 4/8 (745 vs 734 ms). In a second test on those 32
+directories, each of eight rounds included both hard links and
+independent input files. We alternated which layout ran first.
+The trial won 3/8 with links (736 vs 739 ms) and 8/8 with independent
+files (799 vs 1,047 ms). A lower median can coincide with fewer wins
+because the medians do not preserve the pairing between runs.
+
+All these kernel and ARM64 stress tests are separate from the 40
+release configurations.
 
 ## Synthetic series
 
