@@ -184,11 +184,14 @@ We kept the results separate from the 40-configuration total.
 ### Why keep four Btrfs writers?
 
 After release we repeated the x86_64 hard-link test on CPUs 0–7.
-In 12 pairs with [Linux profiling](#linux-profiles), bquilt lost once
-by 23.5 ms. In that pair it spent 71.9 ms longer between `Saving` and
-`Arena` and gained 48.4 ms elsewhere. This interval includes the applied
-list in bquilt. In rapidquilt other workers can start saving before the
-first worker prints the message.
+We collected 12 additional pairs of [Linux profiles](#linux-profiles)
+to locate delays. The sampler ran on CPUs 8–127 at roughly 15 ms
+intervals. We excluded these runs from the speed comparison.
+In the one pair where bquilt took longer (23.5 ms), it spent 71.9 ms
+more between `Saving` and `Arena` and 48.4 ms less outside that interval.
+The messages mark different work: bquilt writes its applied list before
+`Arena`, rapidquilt after. Some rapidquilt workers may already be saving
+when the first one prints `Saving`.
 
 In four more pairs we timed individual libc calls during saving with
 a monotonic clock. Each bquilt push made 21,262 `RENAME_EXCHANGE`
@@ -197,11 +200,15 @@ measured calls. Temporary file creation accounted for 19%, unlinking
 for 16% and writes for 14%. The totals include waits, overlap across
 writers and exclude direct `openat2` calls.
 
-We tried three changes to batched Btrfs saves. Each kept the same file
-groups, error order and atomic replacements. We cross-built the trials
-and an unchanged 0.1.2 control with the same Blood settings as above,
-Clang 21.1.8 and Zig 0.12.0. Use this control to isolate each change.
-The published executable came from native CI.
+We tried three changes to batched Btrfs saves. All used 32 strips,
+even with three or five writers. A strip is a contiguous range of file
+groups. The scheduler takes turns across strips, keeping up to eight
+adjacent saves in one directory together. Only the concurrency limit
+changed in the three- and five-writer trials.
+
+We cross-built the trials and an unchanged 0.1.2 control with the same
+Blood settings as above, Clang 21.1.8 and Zig 0.12.0. Use this control
+to isolate each change. The published executable came from native CI.
 In each block of six rounds every program ran once in each position
 and immediately preceded each other program once within rounds.
 
@@ -217,12 +224,15 @@ The last two columns count wins against each reference.
 | Four writers, reuse the parent directory descriptor | 1.542 (1.384–1.595) | 8/12 | 11/12 |
 | rapidquilt | 1.651 (1.555–1.927) | 3/12 | — |
 
-None of the changes beat the published median. Five writers came closest
-and won only 6/12 rounds against the published binary. In six separate
-profiled rounds, adding a fifth writer to the control raised median
-system CPU time during saving from 4.16 to 5.03 seconds. With directory
-descriptor reuse, median elapsed time was 6 ms lower than the control's
-in the uninstrumented runs.
+Five writers beat the matched control in 9/12 rounds and lowered the
+median by 26 ms. In six separate profiled rounds, adding a fifth writer
+raised median system CPU time during saving from 4.16 to 5.03 seconds.
+With directory descriptor reuse, median elapsed time was 6 ms lower
+than the control's in the uninstrumented runs.
+
+The published binary had a 49 ms lower median than the unchanged
+cross-build. Five writers won only 6/12 rounds against the published
+binary. That comparison includes the build difference.
 
 #### Repeating the comparison with different preparation
 
@@ -238,10 +248,93 @@ verification outside the timer.
 | `cp -al`, then hash the work tree and patches | 1.519 (1.437–1.669) | 1.631 (1.577–1.743) | 8/8 |
 
 With the usual preparation, bquilt lost three pairs by 29.5–37.0 ms.
+This later head-to-head run had different preceding workloads from
+the six-program comparison. The bquilt median rose by 82 ms and the
+rapidquilt median by 6 ms. We could not isolate the cause of the shift.
 Hashing both trees added a median 3.50 s before each launch and reread
 the inputs. This test cannot separate the effects of cache state,
 background writeback and the extra time between pushes. The median
 lead held in both groups, but individual wins varied.
+
+#### Where the writers spent time
+
+We traced two more pushes of the published x86_64 binary. For each
+regular file the probe recorded the parent directory's inode and timed
+the operations from temporary creation through replacement and cleanup.
+It sampled the calling thread's CPU clock around each exchange and
+wrote the records after `Arena`. These probes add overhead.
+
+In the two traces, 73 and 70 of the 21,262 exchanges per push overlapped
+another exchange in the same directory. Counting the whole replacement
+from creation through cleanup, 205 and 198 of 24,766 regular files
+overlapped another in the same directory. Summed thread CPU time during
+exchanges was about 92% of their summed elapsed time. This includes kernel
+work and any spinning. The probe cannot distinguish lock waits from
+other delays or rule out contention on shared filesystem metadata.
+
+The four writers finished their last tracked regular files within
+0.1 ms of each other. Creation of the temporary file for the applied
+list started 23.2 and 19.6 ms later. The probe did not measure what
+each worker did during this gap.
+
+#### Testing three more ways to save files
+
+We repeated the six-program comparison on fresh hard-linked trees
+with the same controls and four writers in all three trials. Each
+trial changed one thing:
+
+- Try the first file's temporary names for each regular file in a
+  batch. Keep exclusive creation and fall back to the file's own
+  names on `EEXIST`.
+- Group up to eight existing regular files from the same directory
+  across nearby runs in one strip.
+- Free completed file buffers and trim the heap while the last
+  quarter of runs save their files.
+
+The table gives medians (ranges) and the 11th fastest time (p90) from
+12 uninstrumented rounds. We required at least 10 wins, a lower median
+and no increase in p90 against the unchanged cross-build, plus a lower
+median than both published 0.1.2 and rapidquilt, before advancing a
+trial to independent confirmation.
+
+| Build | Elapsed (s) | p90 (s) | vs control | vs 0.1.2 | vs rapidquilt |
+|---|---:|---:|---:|---:|---:|
+| Published 0.1.2 | 1.560 (1.503–1.662) | 1.653 | 5/12 | — | 11/12 |
+| Unchanged cross-build | 1.561 (1.468–1.711) | 1.650 | — | 7/12 | 10/12 |
+| Reuse a temporary name | 1.564 (1.393–1.635) | 1.633 | 4/12 | 4/12 | 11/12 |
+| Group nearby replacements | 1.581 (1.502–1.642) | 1.619 | 6/12 | 5/12 | 12/12 |
+| Free buffers during saving | 1.558 (1.488–1.636) | 1.614 | 6/12 | 6/12 | 12/12 |
+| rapidquilt | 1.679 (1.593–1.950) | 1.745 | 2/12 | 1/12 | — |
+
+Published 0.1.2 lost round 10 by 60.5 ms. Its second slowest push
+coincided with rapidquilt's fastest. Two trials beat rapidquilt in every
+round, but neither beat the matched control more than half the time.
+
+We traced the control and the two directory changes in all six orders.
+With 9,820 reuses of a temporary name per push, median creation time
+summed across writers fell from 878 to 797 ms. We also counted how often
+a writer saved its next file in the same directory. Grouping nearby
+files raised the median count per push from 9,844 to 11,167. Neither
+change reduced median elapsed time in the uninstrumented runs.
+
+Reusing names also changed error handling. On both architectures we
+occupied all 128 temporary names for the second file in a batch.
+Published 0.1.2 returned `EEXIST` and kept the applied list unchanged.
+The trial used the first file's slot and recorded success.
+
+In six separate Linux profiles per build, freeing buffers early reduced
+the median time from `Arena` to exit from 73.1 to 31.3 ms. The median
+for the whole command in the uninstrumented rounds fell by just 2.2 ms
+against the same control.
+
+We checked where the time went in 12 more pairs without `--stats` or
+preloaded probes. A separate process on CPUs 8–127 timed receipt of
+`Saving`, the inotify event for creating `.pc` and the process exit
+notification. With early freeing, the interval from `.pc` creation to
+exit was shorter in every pair (median saving 39.5 ms). The preceding
+interval from `Saving` to `.pc` creation took a median 47.0 ms longer.
+These are paired differences. The trial won only 6/12 complete pushes
+against the control. We kept the original save path.
 
 ## Synthetic series
 
