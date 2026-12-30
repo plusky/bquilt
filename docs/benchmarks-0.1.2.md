@@ -210,7 +210,7 @@ We cross-built the trials and an unchanged 0.1.2 control with the same
 Blood settings as above, Clang 21.1.8 and Zig 0.12.0. Use this control
 to isolate each change. The published executable came from native CI.
 
-All three six-program comparisons used the same control (SHA-256
+All four six-program comparisons used the same control (SHA-256
 `451ada5c960eb5563d3c223b2f48eaa45b8885ba3948c06b9ab6724b51e432d0`).
 In each block of six rounds every program ran once in each position and
 immediately preceded each other program once within rounds.
@@ -296,8 +296,9 @@ hard-linked trees. We kept four writers in all three trials:
   names on `EEXIST`.
 - Group up to eight existing regular files from the same directory
   across nearby runs in one strip.
-- Free completed file buffers and trim the heap while the last
-  quarter of runs save their files.
+- Split the save queue after three quarters of the runs. Wait for
+  those runs to finish, then free their buffers and trim the heap
+  while the writers save the last quarter.
 
 The table gives medians (ranges) and p90 from 12 uninstrumented rounds.
 
@@ -350,9 +351,9 @@ against the control. We kept the original save path.
 
 We reused the previous table's “Free buffers during saving” binary
 and built a second version with just the explicit heap trim removed.
-Both trials free completed file buffers while the writers handle the
-last quarter of runs. We repeated the eight-worker x86_64 Btrfs test
-for 12 uninstrumented rounds on fresh hard-linked trees.
+Both trials kept the same queue split. We repeated the eight-worker
+x86_64 Btrfs test for 12 uninstrumented rounds on fresh hard-linked
+trees.
 
 | Build | Elapsed (s) | p90 (s) | vs control | vs 0.1.2 | vs rapidquilt |
 |---|---:|---:|---:|---:|---:|
@@ -393,6 +394,50 @@ call duration alone cannot tell us how much time trimming added.
 
 All 134 pushes in this session passed the main comparison's output
 checks.
+
+#### Freeing buffers on each writer
+
+We repeated the eight-worker x86_64 Btrfs test with the original
+queue and four writers. Each writer freed the final file buffers after
+saving a group, keeping the paths and original contents for backups.
+The timings include moving each group into its own mutex before
+dispatch and restoring the metadata in order afterwards. We reran
+“Free early without trimming” from the previous table as “Split queue”
+below. Neither trial explicitly trimmed the heap.
+
+| Build | Elapsed (s) | p90 (s) | vs control | vs split queue | vs 0.1.2 | vs 0.1.1 | vs rapidquilt |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Published 0.1.2 | 1.522 (1.420–1.686) | 1.671 | 6/12 | 6/12 | — | 10/12 | 12/12 |
+| Published 0.1.1 | 1.618 (1.499–1.678) | 1.671 | 1/12 | 4/12 | 2/12 | — | 8/12 |
+| Unchanged cross-build | 1.542 (1.417–1.620) | 1.609 | — | 7/12 | 6/12 | 11/12 | 11/12 |
+| Split queue | 1.560 (1.444–1.642) | 1.623 | 5/12 | — | 6/12 | 8/12 | 11/12 |
+| Free on each writer | 1.546 (1.389–1.648) | 1.625 | 6/12 | 7/12 | 5/12 | 11/12 | 10/12 |
+| rapidquilt | 1.670 (1.562–1.765) | 1.762 | 1/12 | 1/12 | 0/12 | 4/12 | — |
+
+Freeing buffers on each writer beat the control in 6/12 rounds.
+Its median was 4.1 ms higher and its p90 was 16.4 ms higher. It lost
+to rapidquilt by 7.0 ms in round 3 and 16.4 ms in round 9. The trial
+missed the criteria for a repeat. We kept the released save path.
+
+On a separate Btrfs tree we traced 4,096 files, each 72 KiB after
+patching. In the new trial, the writer passed the address from the
+first `write` for each file to `free` after exchanging the file and
+unlinking the old one. This happened before the next file at all
+3,584 transitions within the 512 eight-file runs. We saw no such
+calls at those transitions in the control or the split queue.
+
+We timed the control and both trials separately with the observer
+in all six orders twice. Compared with the control, freeing buffers
+on each writer shortened the interval from `.pc` creation to exit in
+all 12 rounds (median paired difference −3.6 ms). The whole push
+was faster in just 6/12. In six Linux profiles per build, median peak
+RSS was 1,092 MiB for the new trial and 1,091 MiB for the control.
+All 126 kernel pushes in this session passed the main comparison's
+output checks.
+
+Published 0.1.2 beat rapidquilt in all 12 rounds here. Across the four
+six-program comparisons on eight-worker x86_64 Btrfs, it won 46/48
+rounds. These results are separate from the 40-configuration total.
 
 ## Synthetic series
 
