@@ -103,7 +103,9 @@ priv fn qload(root: std.os.DirFd, mut q: Q, cmd: [u8])
         if !qdir(root, q.pc) { fail Problem { message: "Invalid metadata directory", path: q.pc.clone() } }
         let version_file = join_path(q.pc, ".version")
         let version = qsetting(root, version_file)?
-        unversioned = std.bytes.eq(cmd, "check") && !qexists(root, version_file)
+        let rapid_reader = std.bytes.eq(cmd, "check") || std.bytes.eq(cmd, "series")
+            || std.bytes.eq(cmd, "unapplied")
+        unversioned = rapid_reader && !qexists(root, version_file)
             && !qexists(root, join_path(q.pc, ".quilt_series"))
             && !qexists(root, join_path(q.pc, ".quilt_patches"))
         if !upgrade && !unversioned && !std.bytes.eq(version, "2") {

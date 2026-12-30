@@ -7,7 +7,7 @@ priv fn manual_entry(cmd: str) -> (str, str, str) {
     if cmd == "annotate" { return ("show which patch introduced each line", "Read the file history through the selected patch. The numbers next to lines refer to the patch list.", "annotate src/file.c") }
     if cmd == "applied" { return ("list applied patches", "Print the applied prefix of the series, optionally through PATCH.", "applied") }
     if cmd == "check" { return ("simulate the unapplied series", "Try the remaining patches in order without changing files or stack metadata. Report offsets, fuzz, ambiguous hunk matches, failed patches and patches blocked by earlier failures. The redundancy check is a heuristic. Review a flagged patch before dropping it.", "check --strict --report --fuzz=0") }
-    if cmd == "completions" { return ("generate shell completions", "Write a completion script to standard output. Save it as bquilt for Bash, _bquilt for Zsh or bquilt.fish for Fish in the shell completion directory.", "completions bash > bquilt.bash") }
+    if cmd == "completions" { return ("generate shell completions", "Write a completion script to standard output. Save it as bquilt for Bash, _bquilt for Zsh or bquilt.fish for Fish in the shell completion directory. Patch names come from series or unapplied with --quiltrc - to skip configuration files. For check --explain, only unapplied patches are suggested.", "completions bash > bquilt.bash") }
     if cmd == "delete" { return ("remove a patch from the series", "Default to the top patch. Restore its saved files before removing the entry. The patch file stays on disk unless requested otherwise.", "delete -n") }
     if cmd == "diff" { return ("show changes in tracked files", "Compare the working files with their backups. By default show changes belonging to the top patch. Limit the output by naming files.", "diff -z") }
     if cmd == "doctor" { return ("diagnose stack inconsistencies", "Check the series and quilt metadata for inconsistencies. Report problems without changing the stack or working files.", "doctor --json") }
@@ -27,7 +27,7 @@ priv fn manual_entry(cmd: str) -> (str, str, str) {
     if cmd == "pop" { return ("remove applied patches", "Restore files from backups. By default remove one patch. A number removes that many patches. A patch name leaves that patch on top.", "pop -a") }
     if cmd == "previous" { return ("print the preceding patch", "Show the entry immediately before PATCH or the top patch.", "previous") }
     if cmd == "push" { return ("apply patches from the series", "Apply the next patch, a count of patches or all entries through PATCH. Quilt mode saves reversible backups and defaults to fuzz 2. Rapid mode defaults to fuzz 0 and saves backups only on failure.", "--quilt push -a --threads 4") }
-    if cmd == "recover" { return ("roll back an interrupted transactional push", "Use the undo journal from push --transactional to restore the stack and working files. Recovery stops if a file no longer matches the journal. The journal cannot guarantee recovery after power loss.", "recover") }
+    if cmd == "recover" { return ("roll back an interrupted transactional push", "Use the undo journal from push --transactional to restore the stack and working files. Use the same build and configuration as for the push. Recovery stops if a file no longer matches the journal. The journal cannot guarantee recovery after power loss.", "recover") }
     if cmd == "refresh" { return ("record tracked edits in a patch", "Regenerate PATCH or the top patch from its backups and the tracked files. Check the changes with diff before refreshing.", "refresh --no-timestamps") }
     if cmd == "remove" { return ("stop tracking files in a patch", "Restore the files from their backups and remove them from the patch. This discards changes made since add.", "remove src/file.c") }
     if cmd == "rename" { return ("change the name of a patch", "Rename the patch file and its entries in the stack. Default to the top patch.", "rename revised.patch") }
@@ -294,9 +294,13 @@ Set the worker count and write buffer size in bytes for rapid push.
 By default, a failed hunk leaves the successful prefix applied.
 In quilt mode,
 .B \-\-transactional
-rolls back the entire push on failure. After an interruption, use
+attempts to undo the entire push on failure.
+After an interruption or incomplete rollback, run
+.B bquilt doctor
+to check for a pending transaction. If one remains, run
 .B bquilt recover
-to roll back from the journal. Recovery after power loss is not guaranteed.
+with the same build and configuration as for the push.
+Recovery after power loss is not guaranteed.
 .PP
 Rapid push writes reject files and records the last successful patch.
 Use quilt mode from the start for a reversible stack.

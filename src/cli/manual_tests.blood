@@ -18,6 +18,7 @@ test "each listed command has a synopsis and a manual page" {
     let push = man_page([b"push"])?
     assert push.contains("\\-\\-merge") && push.contains("\\-\\-dry\\-run")
     assert push.contains("\\-\\-transactional") && push.contains("bquilt\\-recover")
+    assert push.contains("incomplete rollback") && push.contains("same build")
     assert push.contains(".B ${roff("--until-failure")}\n") && push.contains(roff("check --prefix"))
     assert man_page([b"doctor"])?.contains(".B ${roff("--json")}\n")
     assert man_page([b"reorder"])?.contains(".B ${roff("--apply")}\n")

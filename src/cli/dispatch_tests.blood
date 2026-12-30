@@ -70,7 +70,7 @@ test "a transaction excludes competing commands without creating a lock file" {
     }
 }
 
-test "check reads a rapid applied list without upgrading it" {
+test "check and completion queries read a rapid applied list without upgrading it" {
     provide { std.sys.Host, std.os.Libc, Posix } {
         let here = std.os.DirFd.open_dir_bytes(".")?
         defer std.os.DirFd.close_quiet(move here)
@@ -83,9 +83,17 @@ test "check reads a rapid applied list without upgrading it" {
         let q = Q {}
         qload(root, mut q, "check")?
         assert q.names.len() == 2 && q.applied.len() == 1
+        qload(root, mut q, "series")?
+        assert query_expect(root, q, "series", [], 0, "one\ntwo\n", "")?
+        qload(root, mut q, "unapplied")?
+        assert query_expect(root, q, "unapplied", [], 0, "two\n", "")?
         assert !qexists(root, ".pc/.version")
         let denied: Option<()> = try qload(root, mut q, "push")
         assert denied.is_none()
+        qput(root, ".pc/.quilt_series", "series\n")?
+        let legacy: Option<()> = try qload(root, mut q, "unapplied")
+        assert legacy.is_none()
+        qunlink(root, ".pc/.quilt_series")?
         qput(root, ".pc/.version", "3\n")?
         let future: Option<()> = try qload(root, mut q, "check")
         assert future.is_none()

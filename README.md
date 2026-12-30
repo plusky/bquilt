@@ -83,7 +83,8 @@ bquilt doctor --json > ../stack-health.json          # Metadata and backups
 
 The [report](docs/cli.md#check-a-series-before-pushing) distinguishes a
 failed patch from later patches blocked by it. Use `--fuzz=0` to require
-all context lines to match. Add `--strict` to fail on offsets too.
+all context lines to match. Add `--strict` to fail on any warning,
+including offsets and ambiguous matches.
 
 ### Work past a failed patch
 
@@ -127,6 +128,8 @@ Add `-A multiapply` to report hunks with more than one possible match.
 Rapid mode records progress in `.pc/applied-patches`. By default it
 keeps backups only on failure, for up to 100 patches. Add
 `-b always --backup-count all` to keep every backup.
+Starting with 0.1.5, `bquilt series` and `bquilt unapplied` read this
+log so the shell can complete patch names after a partial rapid push.
 
 `bquilt push` normally selects quilt for `patches/series` and rapid
 mode for a top-level `series`. In scripts, use `--quilt` or `--rapid`

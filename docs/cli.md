@@ -225,7 +225,7 @@ multiple workers when using this option. Transactions refuse files
 with special permission bits or without owner read permission. They
 also refuse to edit both a path and one of its descendants.
 
-If the process stops unexpectedly:
+If the process stops unexpectedly or reports an incomplete rollback:
 
 1. Keep the tree and patches unchanged. Recover with the same bquilt
    build, `QUILT_PC` and configuration as for the push. The journal
@@ -314,5 +314,7 @@ The [installed manuals and completions](install.md#manuals-and-shell-completions
 come from the same executable. `man bquilt-push` covers both workflows.
 For workflow-specific suggestions, type `bquilt --quilt push --` or
 `bquilt --rapid push --` and press Tab. After `bquilt check --explain`
-and a space, Tab suggests unapplied patches. Patch name completion runs with
-`--quiltrc -`, so it skips configuration files.
+and a space, Tab suggests unapplied patches. Completion calls `series` or
+`unapplied` with `--quiltrc -`, so it skips configuration files. Both queries
+can read a top-level `series` and `.pc/applied-patches` after a rapid push.
+With bquilt 0.1.4, type the patch name yourself after a partial rapid push.
