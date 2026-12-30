@@ -50,10 +50,26 @@ A reverse match can flag a change that is already upstream.
 ```sh
 bquilt check --strict --report
 bquilt check --strict --json > ../stack-report.json   # For CI
+bquilt doctor --json > ../stack-health.json          # Metadata and backups
 ```
 
 `--strict` makes warnings fail the check. The [report](docs/cli.md#check-a-series-before-pushing)
 distinguishes a failed patch from later patches blocked by it.
+
+### Work past a failed patch
+
+```sh
+bquilt check --prefix                # How far would push get?
+bquilt check --explain fix-build.patch
+bquilt reorder                       # Preview a longer applicable prefix
+```
+
+`bquilt push --until-failure` is another spelling of `check --prefix`.
+Both are read-only. For example, if `fix-build.patch` fails on `Makefile`,
+`reorder` can move a clean documentation patch ahead of it. An edit that
+also touches `Makefile` stays behind it. Check for dependencies across
+files, then use [`bquilt reorder --apply`](docs/cli.md#reorder-the-remaining-series)
+to update just the series. The failing patch still needs a fix.
 
 ### Choose how to apply an editable series
 

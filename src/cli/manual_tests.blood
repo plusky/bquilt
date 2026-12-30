@@ -3,7 +3,7 @@ namespace bquilt
 test "each listed command has a synopsis and a manual page" {
     let index = man_page([])?
     let names = std.text.lines(man_page([b"--list"])?)
-    let extensions = ["check", "completions", "doctor", "man", "recover"]
+    let extensions = ["check", "completions", "doctor", "man", "recover", "reorder"]
     assert names.len() == 31 + extensions.len()
     for name in extensions { assert names.contains(name) }
     for name in names {
@@ -18,8 +18,11 @@ test "each listed command has a synopsis and a manual page" {
     let push = man_page([b"push"])?
     assert push.contains("\\-\\-merge") && push.contains("\\-\\-dry\\-run")
     assert push.contains("\\-\\-transactional") && push.contains("bquilt\\-recover")
+    assert push.contains(".B ${roff("--until-failure")}\n") && push.contains(roff("check --prefix"))
+    assert man_page([b"doctor"])?.contains(".B ${roff("--json")}\n")
+    assert man_page([b"reorder"])?.contains(".B ${roff("--apply")}\n")
     let check = man_page([b"check"])?
-    for flag in ["--strict", "--report", "--json", "--fuzz=N"] {
+    for flag in ["--strict", "--report", "--json", "--fuzz=N", "--prefix", "--explain PATCH"] {
         assert check.contains(".B ${roff(flag)}\n")
     }
     assert (try man_page([b"bad\n.SH INPUT"])).is_err()
@@ -31,7 +34,14 @@ test "completions cover quilt and parallel push options" {
         let script = completions([shell.clone()])?
         for name in std.text.split_whitespace(COMMANDS) { assert script.contains(name) }
         for key in b"adpbFAqvh\x01\x02\x03\x04\x05\x06\x07" { assert script.contains(option_name(key)) }
-        for flag in ["strict", "report", "json", "transactional"] { assert script.contains(flag) }
+        for flag in ["strict", "report", "json", "explain", "transactional", "until-failure"] { assert script.contains(flag) }
+        if shell == b"fish" {
+            assert script.contains("-l explain -x -a '(command bquilt --quilt --quiltrc - unapplied")
+            assert script.contains("quilt:reorder' -l apply")
+        } else {
+            assert script.contains("check:--explain)") && script.contains("patch_list=unapplied")
+            assert script.contains("*:reorder) choices=(--apply ")
+        }
         assert script.contains("strip-trailing-whitespace")
         assert script.contains("multiapply") && script.contains("onfail")
     }
@@ -42,9 +52,12 @@ test "completions cover quilt and parallel push options" {
 
 test "quilt check and push completions keep rapid push options separate" {
     let check = completion_flags("check")
-    for flag in ["--strict", "--report", "--json", "--fuzz="] { assert check.contains(flag) }
+    for flag in ["--strict", "--report", "--json", "--fuzz=", "--prefix", "--explain"] { assert check.contains(flag) }
+    assert completion_flags("doctor").contains("--json")
+    assert completion_flags("reorder").contains("--apply")
     let quilt = completion_flags("push")
     let rapid = completion_flags("rapid")
     assert quilt.contains("--transactional") && !rapid.contains("--transactional")
+    assert quilt.contains("--until-failure") && !rapid.contains("--until-failure")
     assert quilt.contains("--threads") && rapid.contains("--threads")
 }

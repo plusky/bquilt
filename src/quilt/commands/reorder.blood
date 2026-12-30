@@ -1,0 +1,194 @@
+namespace bquilt
+
+priv struct CheckPlan {
+    reorder: bool = false,
+    count: u64 = 0,
+    stop: str = "",
+    unknown: bool = false,
+    advance: Vec<u64> = [],
+    hold: Vec<u64> = [],
+    results: Vec<Vec<u8>> = [],
+}
+
+priv fn held_path(tree: CheckTree, id: u64) -> bool {
+    if tree.files[id].held || tree.files[id].held_child || tree.files[id].linked { return true }
+    let path = tree.ids.keys_view()[id].view_of()
+    let end = leaf_start(path)
+    while end != 0 {
+        if tree.ids.index_of_slice_opt(path[..end - 1]) is .Some(parent) {
+            if tree.files[parent].held { return true }
+        }
+        end = leaf_start(path[..end - 1])
+    }
+    false
+}
+
+priv fn hold_path(mut tree: CheckTree, id: u64) {
+    if tree.files[id].held { return }
+    tree.files[id].held = true
+    let path = tree.ids.keys_view()[id].clone()
+    let end = leaf_start(path)
+    while end != 0 {
+        let parent = check_id(mut tree, bytes(path[..end - 1]))
+        if tree.files[parent].held_child { break }
+        tree.files[parent].held_child = true
+        end = leaf_start(path[..end - 1])
+    }
+}
+
+// Compare the patch input and the resulting images, including rolled-back failures.
+priv fn reorder_result(tree: CheckTree, report: CheckPatch, status: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(report.input_digest)
+    qtx_put(mut out, status)
+    for id in report.touched {
+        qtx_put(mut out, tree.ids.keys_view()[id])
+        let file = tree.files[id].image
+        out.push_byte(if file.exists { 1 } else { 0 })
+        out.push_u32_le(file.mode)
+        out.push_bytes(std.crypto.sha256(file.data))
+    }
+    bytes(std.crypto.sha256(out.view_of()))
+}
+
+priv fn check_plan(mut plan: CheckPlan, mut tree: CheckTree, report: CheckPatch, i: u64,
+                   status: str, strict: bool, name: [u8]) fails { Problem }
+{
+    if !report.error.message.is_empty() {
+        if plan.reorder { fail Problem { message: report.error.message.clone(), path: bytes(name) } }
+        plan.unknown = true
+    }
+    if plan.reorder { plan.results.push(reorder_result(tree, report, status)) }
+    if plan.stop.is_empty() {
+        if status == "passed" || (!strict && status == "warning") { plan.count += 1; return }
+        plan.stop = status.clone()
+    }
+    let independent = !plan.unknown && status == "passed" && !report.paths.is_empty()
+    for id in report.paths {
+        if held_path(tree, id) { independent = false; break }
+    }
+    if independent { plan.advance.push(i); return }
+    // Keep later edits of a deferred patch behind it, even when it applied in the simulation.
+    for id in report.paths { hold_path(mut tree, id) }
+    plan.hold.push(i)
+}
+
+priv fn prefix_report(mut out: Vec<u8>, q: Q, plan: CheckPlan, json: bool) {
+    let stop = q.applied.len() + plan.count
+    if json {
+        out.push_str(",\"prefix\":{\"count\":${plan.count},\"stop_index\":")
+        if plan.stop.is_empty() { out.push_str("null") } else { out.push_str("${stop + 1}") }
+        out.push_str(",\"independent\":[")
+        for i in 0..plan.advance.len() {
+            if i != 0 { out.push(',') }
+            out.push_str("${plan.advance[i] + 1}")
+        }
+        out.push_str("]}")
+        return
+    }
+    out.push_str("Clean prefix: ${plan.count} of ${q.names.len() - q.applied.len()} remaining")
+    if plan.count != 0 {
+        out.push_str(", through #$stop ")
+        check_quote(mut out, q.names[stop - 1])
+    }
+    out.push('\n')
+    if plan.stop.is_empty() { return }
+    out.push_str("Stop before #${stop + 1} ")
+    check_quote(mut out, q.names[stop])
+    out.push_str(" (${plan.stop})\nIndependent exact passes after stop: ${plan.advance.len()}\n")
+    for i in plan.advance {
+        out.push_str("  #${i + 1} ")
+        check_quote(mut out, q.names[i])
+        out.push('\n')
+    }
+    if plan.unknown { out.push_str("Cannot establish independence past an unreadable or invalid entry.\n") }
+}
+
+priv fn reorder_end(raw: [u8], start: u64) -> u64 {
+    let end = raw.find_byte(start, raw.len(), '\n')
+    if end > start && raw[end - 1] == '\r' { end -= 1 }
+    end
+}
+
+// Keep separators at their original positions, including a missing final newline.
+priv fn reorder_series(q: Q, first: u64, order: [u64]) -> Q fails { Problem } {
+    let raw: Vec<u8> = Vec.with_capacity(q.raw.len())
+    let pos: u64 = 0
+    for j in 0..order.len() {
+        let slot = q.positions[first + j]
+        let src = q.positions[order[j]]
+        raw.push_bytes(q.raw[pos..slot])
+        raw.push_bytes(q.raw[src..reorder_end(q.raw, src)])
+        pos = reorder_end(q.raw, slot)
+    }
+    raw.push_bytes(q.raw[pos..])
+    let next = q.clone()
+    next.raw = move raw
+    next.positions.clear()
+    next.names = qnames(next.raw, mut next.positions)?
+    if next.names.len() != q.names.len() { fail Problem { message: "Invalid reordered series" } }
+    for j in 0..order.len() {
+        if next.names[first + j] != q.names[order[j]] { fail Problem { message: "Invalid reordered entry" } }
+    }
+    next
+}
+
+priv fn reorder_validate(root: std.os.DirFd, q: Q) needs { std.os.Libc } fails { Problem, std.os.Errno } {
+    let .Some(st) = edit_stat(root, q.series)? else { fail Problem { message: "Missing series" } }
+    if !q.linked_patches.is_empty() || std.sys.stat_nlink(st) != 1 || (std.sys.stat_mode(st) & 0o177000) != 0o100000 {
+        fail Problem { message: "Reorder requires an unlinked regular series and local patches", path: q.series.clone() }
+    }
+    for i in q.applied.len()..q.names.len() {
+        let backup = join_path(q.pc, q.names[i])
+        if edit_stat(root, backup)?.is_some() || edit_stat(root, qcat(backup, "~refresh", ""))?.is_some() {
+            fail Problem { message: "Unexpected backup for unapplied patch", path: q.names[i].clone() }
+        }
+    }
+}
+
+priv fn q_reorder(root: std.os.DirFd, q: Q, args: [Vec<u8>]) -> u8
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Random }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let apply = args.len() == 1 && args[0] == b"--apply"
+    if !apply && !args.is_empty() { fail Problem { message: "Usage: bquilt reorder [--apply]" } }
+    reorder_validate(root, q)?
+    let plan = CheckPlan { reorder: true }
+    let _ = check_scan(root, q, CheckOptions {}, mut plan)?
+    if plan.advance.is_empty() {
+        qout("No independent patches to move; series unchanged.\n")?
+        return 0
+    }
+    let start = q.applied.len()
+    let first = start + plan.count
+    let order = plan.advance.clone()
+    for i in plan.hold { order.push(i) }
+    let next = reorder_series(q, first, order)?
+    let replay = CheckPlan { reorder: true }
+    let _ = check_scan(root, next, CheckOptions {}, mut replay)?
+    if replay.count != plan.count + plan.advance.len() {
+        fail Problem { message: "Could not verify the new prefix" }
+    }
+    let out = bytes("Applicable prefix: ${plan.count} -> ${replay.count} remaining patches\n")
+    for i in start..q.names.len() {
+        let old = if i < first { i } else { order[i - first] }
+        if replay.results[i - start] != plan.results[old - start] {
+            fail Problem { message: "Reordering changed a patch result", path: next.names[i].clone() }
+        }
+        if old == i { continue }
+        out.push_str("  #${old + 1} -> #${i + 1} ")
+        check_quote(mut out, next.names[i])
+        out.push('\n')
+    }
+    qout(out)?
+    if !apply { qout("Preview only. Review dependencies across files before using reorder --apply.\n")?; return 0 }
+    let current = q.clone()
+    qload(root, mut current, "check")?
+    if current.series != q.series || current.raw != q.raw || current.applied != q.applied || current.patches != q.patches {
+        fail Problem { message: "Stack changed during reorder" }
+    }
+    reorder_validate(root, current)?
+    qput(root, q.series, next.raw)?
+    qout("Series reordered. No patches applied.\n")?
+    0
+}

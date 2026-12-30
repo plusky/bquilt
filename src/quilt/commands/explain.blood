@@ -1,0 +1,281 @@
+namespace bquilt
+
+priv const EXPLAIN_HISTORY: u64 = 12
+priv const EXPLAIN_OUTPUT: u64 = 256 * 1024
+priv const EXPLAIN_INDEX: u64 = 8 * 1024 * 1024
+
+priv struct ExplainEdit {
+    index: u64,
+    status: str,
+}
+
+priv struct ExplainPath {
+    count: u64 = 0,
+    edits: Vec<ExplainEdit> = [],
+}
+
+priv struct Explain {
+    active: bool = false,
+    prior: Vec<ExplainPath> = [],
+    body: Vec<u8> = [],
+    previews: u64 = 8,
+    index_bytes: u64 = EXPLAIN_INDEX,
+}
+
+priv fn explain_target(q: Q, name: [u8]) -> u64 fails { Problem } {
+    if name.is_empty() { return std.u64.MAX }
+    let quoted: Vec<u8> = []
+    check_quote(mut quoted, name)
+    let patch = qfind(q, name, false) ?? {
+        fail Problem { message: "Unknown or ambiguous patch", path: move quoted }
+    }
+    let i = qindex(q.names, patch)
+    if i < q.applied.len() { fail Problem { message: "Patch is already applied", path: move quoted } }
+    for j in i + 1..q.names.len() {
+        if q.names[j] == patch { fail Problem { message: "Duplicate patch name", path: move quoted } }
+    }
+    i
+}
+
+priv fn explain_prior(mut state: Explain, id: u64, index: u64, status: str) {
+    if state.prior.len() <= id {
+        state.prior.reserve(id + 1 - state.prior.len())
+        while state.prior.len() <= id { state.prior.push(ExplainPath {}) }
+    }
+    let edit = ExplainEdit { index, status: status.clone() }
+    let n = state.prior[id].count
+    if n < EXPLAIN_HISTORY { state.prior[id].edits.push(move edit) }
+    else { state.prior[id].edits[n % EXPLAIN_HISTORY] = move edit }
+    state.prior[id].count += 1
+}
+
+// Keep separate byte positions: -l folds runs of horizontal whitespace on each side.
+priv fn explain_difference(a: [u8], b: [u8], loose: bool) -> (u64, u64) {
+    if !loose {
+        let n = std.bytes.common_prefix_len(a, b)
+        return (n, n)
+    }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        if (a[i] == ' ' || a[i] == '\t') && (b[j] == ' ' || b[j] == '\t') {
+            while i < a.len() && (a[i] == ' ' || a[i] == '\t') { i += 1 }
+            while j < b.len() && (b[j] == ' ' || b[j] == '\t') { j += 1 }
+        } else if a[i] == b[j] { i += 1; j += 1 }
+        else { break }
+    }
+    (i, j)
+}
+
+// Score short lines from both ends of the hunk, preferring the nearest tie.
+priv fn explain_near(h: Hunk, before: [Line], data: [u8], lines: [u64], center: u64, loose: bool) -> u64 {
+    let n = lines.len() - 1
+    let best = center
+    let score: u64 = 0
+    let distance: u64 = 0
+    for at in sub_floor(center, 128)..=std.num.min(n, center + 128) {
+        let count: u64 = 0
+        for i in 0..std.num.min(before.len(), 16) {
+            let k = if i < 8 || before.len() <= 16 { i } else { before.len() - 16 + i }
+            if at + k >= n { break }
+            let wanted = content(h, before[k])
+            let actual = data[lines[at + k]..lines[at + k + 1]]
+            if wanted.len() > 256 || actual.len() > 256 || std.bytes.eq(wanted, "\n") { continue }
+            let (a, b) = explain_difference(wanted, actual, loose)
+            if a == wanted.len() && b == actual.len() { count += 1 }
+        }
+        let d = std.num.max(at, center) - std.num.min(at, center)
+        if count > score || (count == score && d < distance) {
+            best = at
+            score = count
+            distance = d
+        }
+    }
+    best
+}
+
+priv fn explain_snippet(mut out: Vec<u8>, line: [u8], pos: u64) {
+    let lf = line.ends_with("\n")
+    let end = if lf { line.len() - 1 } else { line.len() }
+    let start = std.num.min(sub_floor(pos, 32), sub_floor(end, 96))
+    let stop = std.num.min(end, start + 96)
+    if start > 0 { out.push_str("...") }
+    check_quote(mut out, line[start..stop])
+    if stop < end { out.push_str("...") }
+    if !lf { out.push_str(" [no LF]") }
+    out.push('\n')
+}
+
+priv fn explain_byte(mut out: Vec<u8>, side: str, number: u64, line: [u8], pos: u64) {
+    out.push_str("        $side line $number, byte ${pos + 1} (")
+    if pos == line.len() { out.push_str("end of line") }
+    else {
+        let hex: [u8] = "0123456789abcdef"
+        out.push_str("0x")
+        out.push(hex[(line[pos] >> 4).to_u64()])
+        out.push(hex[(line[pos] & 15).to_u64()])
+    }
+    out.push_str("): ")
+    explain_snippet(mut out, line, pos)
+}
+
+priv fn explain_context(mut out: Vec<u8>, h: Hunk, before: [Line], data: [u8], lines: [u64],
+                        expected: u64, previous: i64, loose: bool) {
+    let n = lines.len() - 1
+    if before.is_empty() { out.push_str("      Input has $n lines; no text to match for this insertion.\n"); return }
+    let start = sub_floor(expected, 1)
+    let guess = if previous < 0 { sub_floor(start, (-previous).to_u64()) } else { start + previous.to_u64() }
+    let at = explain_near(h, before, data, lines, std.num.min(guess, n), loose)
+    if at < n { out.push_str("      Nearby input at line ${at + 1} (estimated):\n") }
+    let room: u64 = 256 * 1024
+    for i in 0..std.num.min(before.len(), 256) {
+        let j = at + i
+        let wanted = content(h, before[i])
+        let actual = if j < n { data[lines[j]..lines[j + 1]] } else { data[data.len()..] }
+        let (a, b) = explain_difference(wanted[..std.num.min(room, wanted.len())], actual[..std.num.min(room, actual.len())], loose)
+        if a == room || b == room { out.push_str("        Byte comparison limit reached.\n"); return }
+        if j < n && a == wanted.len() && b == actual.len() {
+            room -= std.num.max(a, b)
+            continue
+        }
+        if j > 0 {
+            out.push_str("        $j | ")
+            explain_snippet(mut out, data[lines[j - 1]..lines[j]], 0)
+        }
+        explain_byte(mut out, "expected", expected + i, wanted, a)
+        if j == n { out.push_str("        actual: end of file after line $n\n"); return }
+        explain_byte(mut out, "actual", j + 1, actual, b)
+        if j + 1 < n {
+            out.push_str("        ${j + 2} | ")
+            explain_snippet(mut out, data[lines[j + 1]..lines[j + 2]], 0)
+        }
+        return
+    }
+    if before.len() > 256 { out.push_str("        Line comparison limit reached.\n") }
+    else { out.push_str("        Full context matches outside the permitted placement.\n") }
+}
+
+priv fn explain_hunks(mut state: Explain, file: FilePatch, detail: CheckFile, reverse: bool, opt: QPush, data: [u8]) {
+    let lines: Vec<u64> = []
+    let previous: i64 = 0
+    let matched = !detail.hunks.is_empty()
+    let create = if reverse { file.new.is_empty() || file.deleted_file } else { file.old.is_empty() || file.new_file }
+    for i in 0..file.hunks.len() {
+        if state.body.len() >= EXPLAIN_OUTPUT { return }
+        let h = file.hunks[i]
+        let before = if reverse { h.after.view_of() } else { h.before.view_of() }
+        let where = if before.is_empty() { "after line" } else { "line" }
+        if i >= detail.hunks.len() {
+            let expected = if reverse { h.new_line } else { h.old_line }
+            if !before.is_empty() { expected += 1 }
+            state.body.push_str("    Hunk #${i + 1}: expected $where $expected; skipped\n")
+            continue
+        }
+        let info = detail.hunks[i]
+        let p = info.place
+        state.body.push_str("    Hunk #${i + 1}: expected $where ${info.expected}; ")
+        if p.found {
+            previous = p.offset
+            if p.count == 0 { state.body.push_str("actual after line ${p.line}") }
+            else { state.body.push_str("actual line ${p.line + 1}") }
+            if p.offset != 0 { state.body.push_str(", offset ${p.offset}") }
+            if p.fuzz > 0 {
+                let tail = before.len() - p.skip - p.count
+                state.body.push_str(", fuzz ${p.fuzz} (ignored ${p.skip} leading, $tail trailing)")
+            }
+            if info.alternative != 0 { state.body.push_str(", ambiguous: also matches line ${info.alternative}") }
+            state.body.push('\n')
+            continue
+        }
+        matched = false
+        if create && !data.is_empty() {
+            state.body.push_str("FAILED: creation target is not empty\n")
+            continue
+        }
+        state.body.push_str("FAILED")
+        if p.misordered { state.body.push_str(": overlaps or precedes an earlier hunk") }
+        state.body.push('\n')
+        if state.previews == 0 || (lines.is_empty() && data.len() > state.index_bytes) {
+            state.body.push_str("      Context omitted: diagnostic limit reached.\n")
+            continue
+        }
+        if lines.is_empty() {
+            lines = line_offsets(data)
+            state.index_bytes -= data.len()
+        }
+        state.previews -= 1
+        explain_context(mut state.body, h, before, data, lines, info.expected, previous, opt.loose)
+    }
+    let remove = if reverse { file.old.is_empty() || file.new_file } else { file.new.is_empty() || file.deleted_file }
+    if matched && remove && !detail.error.is_empty() {
+        state.body.push_str("    Deletion would leave unmatched content in the file.\n")
+    }
+}
+
+// Failed sections still have their exact input here, before rollback or a reverse probe.
+priv fn explain_file(mut tree: CheckTree, file: FilePatch, detail: CheckFile, reverse: bool, opt: QPush) {
+    if tree.explain.body.len() >= EXPLAIN_OUTPUT { return }
+    tree.explain.body.push_str("  ")
+    check_quote(mut tree.explain.body, detail.path)
+    if !detail.rename_to.is_empty() {
+        tree.explain.body.push_str(" -> ")
+        check_quote(mut tree.explain.body, detail.rename_to)
+    }
+    if detail.binary { tree.explain.body.push_str(" (binary)") }
+    if detail.blocked { tree.explain.body.push_str(": blocked; skipped") }
+    if !detail.error.is_empty() { tree.explain.body.push_str(": ${detail.error}") }
+    tree.explain.body.push('\n')
+    if file.hunks.is_empty() { return }
+    if !detail.error.is_empty() && tree.ids.index_of_slice_opt(detail.path) is .Some(id) {
+        explain_hunks(mut tree.explain, file, detail, reverse, opt, tree.files[id].image.data)
+    } else { explain_hunks(mut tree.explain, file, detail, reverse, opt, "") }
+}
+
+priv fn explain_history(mut out: Vec<u8>, tree: CheckTree, q: Q, report: CheckPatch) {
+    for id in report.touched {
+        if id >= tree.explain.prior.len() || tree.explain.prior[id].count == 0 { continue }
+        let prior = tree.explain.prior[id]
+        out.push_str("  Prior patches touching ")
+        check_quote(mut out, tree.ids.keys_view()[id])
+        out.push_str(":\n")
+        let start = prior.count - prior.edits.len()
+        if start > 0 { out.push_str("    ... $start earlier\n") }
+        for j in start..prior.count {
+            let edit = prior.edits[j % EXPLAIN_HISTORY]
+            out.push_str("    ")
+            if tree.files[id].blocked && j + 1 == prior.count { out.push_str("blocked by ") }
+            out.push_str("#${edit.index + 1} ")
+            check_quote(mut out, q.names[edit.index])
+            out.push_str(" (${edit.status})\n")
+        }
+        if out.len() >= EXPLAIN_OUTPUT { out.push_str("  History output limit reached.\n"); return }
+    }
+}
+
+priv fn explain_report(q: Q, i: u64, status: str, report: CheckPatch, tree: CheckTree, entry: Entry,
+                       push: QPush, strict: bool) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    let out = bytes("#${i + 1} ")
+    check_quote(mut out, q.names[i])
+    out.push_str(": $status")
+    if status == "warning" && strict { out.push_str(" (fails --strict)") }
+    if !report.error.message.is_empty() { out.push_str(": ${report.error.message}") }
+    if !report.error.path.is_empty() { out.push(' '); check_quote(mut out, report.error.path) }
+    out.push('\n')
+    if !report.files.is_empty() {
+        out.push_str("  Input: -p${entry.strip}, fuzz limit ${push.fuzz}")
+        if !push.directory.is_empty() { out.push_str(", -d "); check_quote(mut out, push.directory) }
+        if entry.reverse { out.push_str(", reverse") }
+        if push.loose { out.push_str(", ignore whitespace changes") }
+        out.push('\n')
+    }
+    if report.no_op { out.push_str("  no-op: no change to file contents, existence or mode\n") }
+    if report.possibly_already_applied { out.push_str("  Possibly already applied: reverse matches (heuristic).\n") }
+    qout(out)?
+    qout(tree.explain.body)?
+    if tree.explain.body.len() >= EXPLAIN_OUTPUT { qout("  Detail output limit reached.\n")? }
+    out.clear()
+    explain_history(mut out, tree, q, report)
+    qout(out)?
+    if report.failed || report.blocked || (strict && status == "warning") { 1 } else { 0 }
+}

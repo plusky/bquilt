@@ -38,7 +38,7 @@ priv fn detect(args: [std.bytes.Bytes]) -> Workflow needs { std.os.Libc, std.sys
     for arg in args[1..] {
         let s = arg.view_of()
         if std.bytes.eq(s, "--") { break }
-        if std.bytes.eq(s, "--transactional") { return .Quilt }
+        if std.bytes.eq(s, "--transactional") || std.bytes.eq(s, "--until-failure") { return .Quilt }
         if s.starts_with("-d") || s.starts_with("--directory") || s.starts_with("-p")
             || s.starts_with("--patch-directory") { rapid_dir = true }
     }
@@ -66,7 +66,7 @@ priv fn qhelp(cmd: [u8]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError }
 Usage: bquilt [--quilt | --rapid] [--quiltrc FILE] COMMAND [OPTIONS]
 
 Stack:   new  push  pop  top  next  previous  series  applied  unapplied
-         delete  fork  rename  import  fold  refresh  setup  upgrade
+         delete  fork  rename  reorder  import  fold  refresh  setup  upgrade
 Files:   add  remove  edit  vi  revert  snapshot  files  patches
 Review:  check  diff  header  annotate  graph  grep  mail
 Tools:   doctor  recover  man  completions
@@ -86,9 +86,11 @@ workflow. Otherwise bquilt detects the layout of the working tree.
 priv fn qsyntax(cmd: [u8]) -> str {
     if std.bytes.eq(cmd, "man") { return "[--list|COMMAND]" }
     if std.bytes.eq(cmd, "completions") { return "bash|zsh|fish" }
-    if std.bytes.eq(cmd, "check") { return "[--strict] [--report] [--json] [--fuzz=N]" }
-    if std.bytes.eq(cmd, "doctor") || std.bytes.eq(cmd, "recover") { return "[-h]" }
-    if std.bytes.eq(cmd, "push") { return "[-afqvm] [--merge[=diff3]] [--fuzz=N] [--refresh] [--leave-rejects] [--color[=WHEN]] [--threads N|--transactional] [N|PATCH]" }
+    if std.bytes.eq(cmd, "check") { return "[--strict] [--report] [--json] [--fuzz=N] [--prefix|--explain PATCH]" }
+    if std.bytes.eq(cmd, "doctor") { return "[--json]" }
+    if std.bytes.eq(cmd, "recover") { return "[-h]" }
+    if std.bytes.eq(cmd, "reorder") { return "[--apply]" }
+    if std.bytes.eq(cmd, "push") { return "[-afqvm] [--merge[=diff3]] [--fuzz=N] [--refresh] [--leave-rejects] [--color[=WHEN]] [--threads N|--transactional] [N|PATCH] | --until-failure" }
     if std.bytes.eq(cmd, "pop") { return "[-afRqv] [--refresh] [N|PATCH]" }
     if std.bytes.eq(cmd, "new") { return "[-p N] PATCH" }
     if std.bytes.eq(cmd, "delete") { return "[-r] [--backup] [PATCH|-n]" }
@@ -114,6 +116,17 @@ priv fn qsyntax(cmd: [u8]) -> str {
     if std.bytes.eq(cmd, "mail") { return "(--mbox FILE|--send) [-m TEXT|-M FILE] [--prefix PREFIX] [--sender ADDRESS] [--from ADDRESS] [--to ADDRESS] [--cc ADDRESS] [--bcc ADDRESS] [--subject SUBJECT] [--reply-to MAIL] [--charset CHARSET] [--signature FILE] [FIRST [LAST]]" }
     if std.bytes.eq(cmd, "setup") { return "[-d DIR] [-v] [--sourcedir DIR] [--fuzz=N] [--spec-filter FILTER] [--slow|--fast] SPEC|SERIES" }
     ""
+}
+
+priv fn push_preview(words: [Vec<u8>]) -> bool fails { Problem } {
+    for word in words {
+        if word == b"--" { break }
+        if word == b"--until-failure" {
+            if words.len() != 1 { fail Problem { message: "Use push --until-failure by itself for a read-only preview" } }
+            return true
+        }
+    }
+    false
 }
 
 priv fn run() -> u8
@@ -157,15 +170,30 @@ priv fn run() -> u8
     }
     if std.bytes.eq(cmd, "man") { qout(man_page(words)?)?; return 0 }
     if std.bytes.eq(cmd, "completions") { qout(completions(words)?)?; return 0 }
+    let json = cmd == b"doctor" && qindex(words, "--json") < words.len()
+    run_stack(cmd, move words, rc, trace) catch {
+        Problem { message, path } if json => doctor_json_error("inspection_error", message, path)?,
+        std.os.Errno { code } if json => doctor_json_error("inspection_error", "cannot open stack (errno $code)", "")?,
+        _ => ?,
+    }
+}
+
+priv fn run_stack(cmd: Vec<u8>, move words: Vec<Vec<u8>>, rc: [u8], trace: bool) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Process, std.os.Libc, Posix, std.tasks.Tasks }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
     qconfig(rc)?
-    let args = qargs(cmd, words)
+    let preview = cmd == b"push" && push_preview(words)?
+    let reorder = cmd == b"reorder"
+    // Defaults must never turn a preview into a write.
+    let args = if reorder || preview { move words } else { qargs(cmd, words) }
     let q = Q {}
     qprepare(mut q)?
     let root = if std.bytes.eq(cmd, "setup") { setup_root(mut q, args)? } else { qroot(mut q)? }
     defer std.os.DirFd.close_quiet(move root)
     let recover = cmd == b"recover"
     let doctor = cmd == b"doctor"
-    let exclusive = recover
+    let exclusive = recover || (reorder && args.len() == 1 && args[0] == b"--apply")
     if cmd == b"push" {
         for arg in args {
             if arg == b"--" { break }
@@ -173,7 +201,10 @@ priv fn run() -> u8
         }
     }
     stack_guard(root, q.pc, exclusive, doctor || recover)?
-    if !doctor { qload(root, mut q, cmd)? }
+    if !doctor {
+        if preview || reorder { qload(root, mut q, "check")? }
+        else { qload(root, mut q, cmd)? }
+    }
     if trace {
         qerr(qcat("+ ", cmd, ""))?
         for arg in args { qerr(qcat(" ", arg, ""))? }
@@ -190,6 +221,8 @@ priv fn run() -> u8
         return 0
     }
     if cmd == b"check" { return q_check(root, q, args)? }
+    if preview { return q_check(root, q, [b"--prefix"])? }
+    if reorder { return q_reorder(root, q, args)? }
     if std.bytes.eq(cmd, "push") { return q_push(root, q, cmd, args)? }
     if std.bytes.eq(cmd, "pop") || std.bytes.eq(cmd, "fold") { return q_pop(root, q, cmd, args)? }
     if std.bytes.eq(cmd, "new") || std.bytes.eq(cmd, "fork") || std.bytes.eq(cmd, "rename")

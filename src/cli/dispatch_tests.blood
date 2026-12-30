@@ -2,7 +2,7 @@ namespace bquilt
 
 test "transactional push and diagnostics select quilt; rapid cannot claim the journal" {
     provide { std.sys.Host, std.os.Libc } {
-        for cmd in ["doctor", "check", "recover"] {
+        for cmd in ["doctor", "check", "recover", "reorder"] {
             assert detect([std.bytes.Bytes.from_vec(bytes(cmd))])? == .Quilt
         }
         let args: Vec<std.bytes.Bytes> = []
@@ -13,6 +13,18 @@ test "transactional push and diagnostics select quilt; rapid cannot claim the jo
         assert (try series(".bquilt-journal\n")).is_err()
         assert (try series(".bquilt-journal/one\n")).is_err()
         assert series("sub/.bquilt-journal\n")?.len() == 1
+    }
+}
+
+test "push preview is unambiguous and leaves a literal patch name after -- alone" {
+    provide { std.sys.Host, std.os.Libc } {
+        let args: Vec<std.bytes.Bytes> = []
+        for word in ["push", "--until-failure"] { args.push(std.bytes.Bytes.from_vec(bytes(word))) }
+        assert detect(args)? == .Quilt
+        assert push_preview([b"--until-failure"])?
+        assert !push_preview([b"--", b"--until-failure"])?
+        assert (try push_preview([b"-a", b"--until-failure"])).is_err()
+        assert (try push_preview([b"--until-failure", b"2"])).is_err()
     }
 }
 

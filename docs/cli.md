@@ -9,7 +9,7 @@ bquilt [--quilt | --rapid] [--quiltrc FILE] COMMAND [OPTIONS]
 
 ```console
 $ bquilt --quilt push -h
-Usage: bquilt push [-afqvm] [--merge[=diff3]] [--fuzz=N] [--refresh] [--leave-rejects] [--color[=WHEN]] [--threads N|--transactional] [N|PATCH]
+Usage: bquilt push [-afqvm] [--merge[=diff3]] [--fuzz=N] [--refresh] [--leave-rejects] [--color[=WHEN]] [--threads N|--transactional] [N|PATCH] | --until-failure
 $ bquilt pop -h
 Usage: bquilt pop [-afRqv] [--refresh] [N|PATCH]
 ```
@@ -24,7 +24,7 @@ Usage: bquilt pop [-afRqv] [--refresh] [N|PATCH]
 
 | Condition, in order | Workflow |
 |---|---|
-| `--transactional` | Quilt |
+| `--transactional` or `--until-failure` | Quilt |
 | `-d` / `--directory` or `-p` / `--patch-directory` | Rapid |
 | `.pc/.version` or a nonempty `QUILT_PC`, `QUILT_PATCHES` or `QUILT_SERIES` | Quilt |
 | `series` in the current directory | Rapid |
@@ -53,7 +53,7 @@ PATH="$aliases:$PATH" rapidquilt --version
 | Track files | `add`, `remove`, `edit`, `vi`, `revert`, `snapshot` |
 | Review and share | `diff`, `header`, `annotate`, `graph`, `grep`, `mail` |
 | Prepare a tree | `setup`, `upgrade` |
-| Analyse and recover (bquilt extensions) | `check`, `doctor`, `recover` |
+| Analyse and recover (bquilt extensions) | `check`, `reorder`, `doctor`, `recover` |
 
 Quilt reads settings from the environment and configuration files.
 `--quiltrc FILE` selects a file, and `--quiltrc -` disables configuration
@@ -94,6 +94,8 @@ overlapping changes.
 ```sh
 bquilt check --report
 bquilt check --strict --json > ../stack-report.json
+bquilt check --prefix
+bquilt check --explain fix.patch
 ```
 
 `check` reads the current tree and simulates the remaining patches in
@@ -109,6 +111,22 @@ before dropping or reordering a patch. Failures and blocked patches
 give a nonzero exit status. `--strict` also fails on warnings such as
 offsets, fuzz and ambiguous matches.
 
+`check --prefix` shows how many remaining patches could apply before the
+first failure and which later exact matches could move ahead of it.
+`--strict` stops the prefix at the first warning too. The simulation
+continues after the stop to find independent work. `push --until-failure`
+is a **read-only** shorthand for `check --prefix`; use it alone. It
+ignores `QUILT_PUSH_ARGS`. Use `--quilt push N` to apply the first `N`.
+
+`check --explain PATCH` simulates through one unapplied patch and reports
+its hunk locations, nearby context on failure and earlier edits to the
+same paths. Its exit status refers to that patch. For up to eight failed
+hunks it looks within 128 lines of the expected location, adjusted for
+the previous offset. These locations are estimates. It indexes up to
+8 MiB of input for excerpts and lists up to twelve recent touches per
+path. Use `--strict` or `--fuzz=N` as needed. Omit `--prefix`, `--report`
+and `--json`.
+
 The JSON object includes `patches` in series order and a `summary`.
 Each patch has a one-based `index`, `status` (`passed`, `warning`,
 `failed` or `blocked`), `dependencies` and `files`. Matched hunks
@@ -116,12 +134,52 @@ include `expected_line`, `line`, `offset`, `fuzz` and, when found,
 `alternative_line`. String values preserve path bytes one for one:
 after parsing JSON in Python, use `name.encode("latin-1")` to recover
 the original bytes. An invalid stack can fail before a report starts.
+Dependencies on an already applied patch come from its backup paths.
+A rapid push that kept no backups leaves no such history. An empty
+dependency list alone is insufficient reason to reorder the series.
+With `--prefix`, the extra `prefix` object contains `count` (excluding
+already applied patches), `stop_index` (`null` on success) and
+`independent` (one-based series indices, in order).
 
-`check` and `doctor` read plain, gzip and zstd patches in-process.
+`check`, `reorder` and `doctor` read plain, gzip and zstd patches in-process.
 Compressed input has a 256 MiB decompressed limit. Other compression
 formats require a separate decompressor and cannot be inspected this way.
 `doctor` checks metadata and backup paths without replaying the patches.
 It refuses linked patch directories, including those from `setup`.
+
+`doctor --json` writes a single object to stdout and exits with status 1
+on findings. `summary` gives `healthy`, the number of `findings`, the
+`layout` (`quilt`, `rapid` or `uninitialized`), `applied` and `total`.
+Unavailable layout and counts are `null`. The `findings` array is sorted
+by path bytes, `kind` and `message`. Check `kind` in scripts, for example
+`pending_transaction`, `missing_backup`, `orphan_backup`, `broken_series`
+or `inspection_error`. Decode each `path` using the same Latin-1 rule as
+for `check`. A healthy report has an empty `findings` array.
+
+### Reorder the remaining series
+
+```sh
+bquilt reorder                 # Preview old and new series positions
+bquilt reorder --apply         # Recompute, verify and replace the series
+```
+
+Suppose `one` is applied, `two` fails on `f`, `three` edits `f`, and
+`four` and `five` edit `g` in order. If both edits to `g` apply exactly,
+the proposed order is `one four five two three`. The applied prefix stays
+fixed. The two groups keep their internal order. Offsets, fuzz, ambiguous
+matches, possible duplicates and multiply linked targets prevent a patch
+from moving forward.
+Check for dependencies across files, such as a caller that needs a new
+function. The simulation cannot infer those.
+
+Reordering requires a regular series with one hard link and local,
+readable patch sources. It refuses linked patch sources, malformed input
+and unexpected backups for unapplied patches. `--apply` must be explicit;
+`QUILT_REORDER_ARGS` is ignored. Leave other tools idle while it runs.
+Only the series changes. Options and inline comments travel with each
+entry. Standalone comments, blank lines and line endings stay in place.
+Success means the proposal was verified or no moves were available.
+Run `check` again to see what still needs fixing.
 
 ### Apply a series with editable backups
 
@@ -143,7 +201,9 @@ Start a serial push with `bquilt --quilt push -a --transactional`.
 If a patch fails, bquilt attempts to undo the entire invocation. You
 can also select a count or a patch name. The journal requires extra
 space under `.pc`. Omit `-f`, `--leave-rejects`, `--refresh` and
-multiple workers when using this option.
+multiple workers when using this option. Transactions refuse files
+with special permission bits or without owner read permission. They
+also refuse to edit both a path and one of its descendants.
 
 If the process stops unexpectedly:
 
@@ -157,12 +217,15 @@ If the process stops unexpectedly:
 Recovery requires the journal. Ordinary pushes and rapid pushes do
 not create one. A transaction protects against process interruption;
 power loss can also destroy unsynced journal data. Keep separate backups.
-The journal lives at `.pc/.bquilt-journal`. Keep it and the quilt
+The journal lives at `.pc/.bquilt-journal` by default. Keep it and the quilt
 backups together in the original working tree. Recovery checks the
 series, file contents and modes and refuses unexpected changes. It
-does not recreate hard-link relationships. An interruption can leave
-`.bquilt.*` temporary files. Inspect them before removing any: they
-may contain an earlier file version.
+does not recreate hard-link relationships. A newly initialized `.pc`
+can remain after rollback. An interruption can leave `.bquilt.*`
+temporary files. `doctor` checks the root and stack directories. Also
+look in the directories of edited files, since it skips unrelated
+subtrees. Inspect temporary files before removing any: they may
+contain an earlier file version.
 
 ### Patches in a subdirectory
 

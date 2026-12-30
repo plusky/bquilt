@@ -115,6 +115,22 @@ blocks later patches touching those paths. The report links each path
 to its preceding patch. For a movable hunk, the ambiguity test looks
 for another match between the neighbouring placements.
 
+[`reorder`](../src/quilt/commands/reorder.blood) shares the `check --prefix`
+simulation. After the first failure, each entry either joins the longer
+prefix or stays behind. The second group marks both patch header paths,
+including rename endpoints and alternate filenames. An entry can advance
+only on an exact pass with no overlap with this group. Marking ancestors
+also catches file/directory conflicts without comparing every pair of
+patches. Siblings in a directory can still move independently.
+
+The planner copies whole entries into the proposed order and parses the
+result again. A second simulation must reproduce each patch's status,
+input digest, affected paths and resulting file types, modes and content
+digests. `--apply` holds an exclusive working-directory lock, checks the
+series and applied list again and replaces the series atomically.
+The lock coordinates bquilt processes. GNU quilt and editors can still
+change files while the planner runs.
+
 With `--threads N`, [`qparallel`](../src/quilt/commands/parallel.blood)
 stages windows of up to 64 patches using `std.tasks.for_n_bounded`.
 All readers finish before the first write. The writer tracks earlier
@@ -134,9 +150,9 @@ written in total. Replacing the list every time would write 500,500.
 
 ### Transactional push
 
-`push --transactional` and `recover` take an exclusive advisory lock
-on the working directory. Other bquilt commands take a shared lock
-and check for a pending journal before opening the stack. Locking
+`push --transactional`, `recover` and `reorder --apply` take an exclusive
+advisory lock on the working directory. Other stack commands take a shared
+lock. Only `doctor` and `recover` allow a pending journal. Locking
 the directory lets `doctor` and `check` inspect an uninitialized tree
 without creating `.pc`. External tools must stay idle during a push.
 
@@ -269,6 +285,15 @@ workers to finish a batch before dropping its patch data. Each group
 retains file contents, modes and any requested backups across batches.
 Readers can look up unchanged path names in the map from the previous
 batch. The scheduler resolves new paths and renames in series order.
+
+The path index starts with room for `min(selected patches, 32768)`
+entries. Blood 0.0.28's `std.SecureMap.capacity_bytes<Vec<u8>, u64>`
+reports 1,900,560 bytes (1.81 MiB) for that upper starting capacity.
+Reserving one entry for each of the 67,062 patches in the kernel series
+would request 3,862,144 bytes (3.68 MiB). Repeated edits reuse an entry,
+while one patch can introduce many paths. The index can grow. These
+figures cover its backing arrays; filename bytes, file contents and
+allocator overhead are separate.
 
 With one requested worker, a batch holds up to 16 patches. With several,
 the first batch holds up to 256 patches, or 8,192 if at least 4,096

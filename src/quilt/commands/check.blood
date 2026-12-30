@@ -4,20 +4,36 @@ priv struct CheckOptions {
     strict: bool = false,
     report: bool = false,
     json: bool = false,
+    prefix: bool = false,
+    explain: Vec<u8> = [],
     push: QPush = QPush {},
 }
 
 priv fn check_args(args: [Vec<u8>]) -> CheckOptions fails { Problem } {
     let opt = CheckOptions {}
-    for arg in args {
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
         if arg == b"--strict" { opt.strict = true }
         else if arg == b"--report" { opt.report = true }
         else if arg == b"--json" { opt.json = true }
-        else if arg.view_of().starts_with("--fuzz=") {
+        else if arg == b"--prefix" { opt.prefix = true }
+        else if arg == b"--explain" {
+            if !opt.explain.is_empty() { fail Problem { message: "Only one --explain PATCH is allowed" } }
+            if i == args.len() || args[i].is_empty() || args[i].view_of().starts_with("--") {
+                fail Problem { message: "Missing patch for --explain" }
+            }
+            opt.explain = args[i].clone()
+            i += 1
+        } else if arg.view_of().starts_with("--fuzz=") {
             let .Some(n) = number(arg[7..]) else { fail Problem { message: "Invalid fuzz factor" } }
             opt.push.fuzz = n
             opt.push.explicit_fuzz = true
         } else { fail Problem { message: "Unknown check option", path: arg.clone() } }
+    }
+    if !opt.explain.is_empty() && (opt.json || opt.report || opt.prefix) {
+        fail Problem { message: "--explain cannot be combined with --prefix, --json or --report" }
     }
     opt
 }
@@ -32,13 +48,19 @@ priv struct CheckPath {
     staged: bool = false,
     original: Image = Image {},
     failed: bool = false,
+    held: bool = false,
+    held_child: bool = false,
+    linked: bool = false,
 }
 
 priv struct CheckTree {
     guard: Q,
+    explain: Explain = Explain {},
     sources: std.SecureMap<Vec<u8>, bool>,
     ids: std.SecureMap<Vec<u8>, u64>,
     files: Vec<CheckPath> = [],
+    planning: bool = false,
+    reorder: bool = false,
 }
 
 @derive(Copy)
@@ -62,6 +84,8 @@ priv struct CheckPatch {
     error: Problem = Problem { message: "" },
     files: Vec<CheckFile> = [],
     touched: Vec<u64> = [],
+    paths: Vec<u64> = [],
+    input_digest: Vec<u8> = [],
     failed: bool = false,
     blocked: bool = false,
     no_op: bool = false,
@@ -124,6 +148,12 @@ priv fn check_load(root: std.os.DirFd, mut tree: CheckTree, id: u64)
     }
     let image = load(root, path, false) catch {
         std.os.Errno { code } => fail Problem { message: "Cannot read target (errno $code)", path: path.clone() },
+    }
+    if tree.planning && image.exists {
+        let .Some(st) = edit_stat(root, path) ?? .None else {
+            fail Problem { message: "Cannot verify target links", path: path.clone() }
+        }
+        tree.files[id].linked = std.sys.stat_nlink(st) > 1
     }
     tree.files[id].image = move image
     tree.files[id].loaded = true
@@ -274,6 +304,7 @@ priv fn check_run(root: std.os.DirFd, mut tree: CheckTree, patch: Patch, reverse
         let detail = CheckFile { binary: !file.binary.is_empty() }
         check_file(root, mut tree, mut report.touched, file, reverse, opt, probe, mut detail) catch {
             Problem { message, path } => {
+                if tree.planning && !probe { report.error = Problem { message: message.clone(), path: path.clone() } }
                 detail.error = move message
                 if detail.path.is_empty() { detail.path = move path }
             },
@@ -287,6 +318,7 @@ priv fn check_run(root: std.os.DirFd, mut tree: CheckTree, patch: Patch, reverse
             }
         }
         if !detail.repeated { report.possibly_already_applied = false }
+        if !probe && tree.explain.active { explain_file(mut tree, file, detail, reverse, opt) }
         if !probe { report.files.push(move detail) }
         else if report.failed || report.blocked { break }
     }
@@ -386,6 +418,14 @@ priv fn check_one(root: std.os.DirFd, base: std.os.DirFd, mut tree: CheckTree, i
     if report.failed && !report.blocked {
         let back = check_run(root, mut tree, patch, !entry.reverse, opt, true)
         report.possibly_already_applied = !back.failed && !back.blocked
+    }
+    if tree.planning {
+        // Even a header name not selected this time can affect the choice on replay.
+        for file in patch.files {
+            if !file.old.is_empty() { report.paths.push(check_id(mut tree, file.old)) }
+            if !file.new.is_empty() && file.old != file.new { report.paths.push(check_id(mut tree, file.new)) }
+        }
+        if tree.reorder { report.input_digest = bytes(std.crypto.sha256(input)) }
     }
     report
 }
@@ -521,6 +561,15 @@ priv fn q_check(root: std.os.DirFd, q: Q, args: [Vec<u8>]) -> u8
     fails { Problem, std.os.Errno, std.sys.IoError }
 {
     let opt = check_args(args)?
+    let plan = CheckPlan {}
+    check_scan(root, q, opt, mut plan)?
+}
+
+priv fn check_scan(root: std.os.DirFd, q: Q, opt: CheckOptions, mut plan: CheckPlan) -> u8
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Random }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    let focus = explain_target(q, opt.explain)?
     let start = q.applied.len()
     let summary = CheckSummary { applied: start, remaining: q.names.len() - start }
     let base = if q.linked_patches.is_empty() { root.open_dir_at_bytes(".")? }
@@ -529,7 +578,8 @@ priv fn q_check(root: std.os.DirFd, q: Q, args: [Vec<u8>]) -> u8
     // Keep names out of qtarget's linear root-series lookup; index aliases before simulating any edit.
     let guard = Q { pc: q.pc.clone(), series: q.series.clone(), patches: q.patches.clone(),
                     positions: q.positions.clone(), raw: q.raw.clone() }
-    let tree = CheckTree { guard: move guard, sources: std.SecureMap.new()?, ids: std.SecureMap.new()? }
+    let tree = CheckTree { guard: move guard, sources: std.SecureMap.new()?, ids: std.SecureMap.new()?,
+                           planning: opt.prefix || plan.reorder, reorder: plan.reorder }
     let names = std.SecureMap.new<Vec<u8>, u64>()?
     for i in 0..q.names.len() {
         if !names.contains(q.names[i]) { names.insert(q.names[i].clone(), i) }
@@ -538,11 +588,22 @@ priv fn q_check(root: std.os.DirFd, q: Q, args: [Vec<u8>]) -> u8
     let inputs: Vec<Result<QioTarget, Problem>> = []
     for i in 0..q.names.len() {
         let source = try check_source(base, q, i, names)
+        if plan.reorder {
+            match source {
+                .Ok(target) => {
+                    if target.path != qpatch(q, q.names[i]) {
+                        fail Problem { message: "Cannot reorder linked patches", path: q.names[i].clone() }
+                    }
+                },
+                .Err(problem) => fail Problem { message: problem.message.clone(), path: q.names[i].clone() },
+            }
+        }
         if q.linked_patches.is_empty() && source is .Ok(target) { tree.sources.insert(target.path.clone(), true) }
         if i >= start { inputs.push(move source) }
         else if start < q.names.len() {
             for path in qfiles(root, q, q.names[i])? {
                 let id = check_id(mut tree, path)
+                if focus != std.u64.MAX { explain_prior(mut tree.explain, id, i, "applied") }
                 tree.files[id].last = i + 1
             }
         }
@@ -554,6 +615,7 @@ priv fn q_check(root: std.os.DirFd, q: Q, args: [Vec<u8>]) -> u8
         out.push_str("\"already_applied_basis\":\"reverse application succeeded (heuristic)\",\"patches\":[")
     }
     for i in start..q.names.len() {
+        tree.explain.active = i == focus
         let entry = Entry { name: [] }
         let push = opt.push.clone()
         let report = if refresh {
@@ -564,19 +626,25 @@ priv fn q_check(root: std.os.DirFd, q: Q, args: [Vec<u8>]) -> u8
             }
         }
         let status = check_status(mut summary, report)
+        if i == focus { return explain_report(q, i, status, report, tree, entry, push, opt.strict)? }
+        if tree.planning { check_plan(mut plan, mut tree, report, i, status, opt.strict, q.names[i])? }
         if opt.report || opt.json { check_report(mut out, q, i, status, report, tree, entry, push, opt.json) }
         for id in report.touched {
+            if focus != std.u64.MAX { explain_prior(mut tree.explain, id, i, status) }
             if tree.files[id].last != 0 { summary.dependencies += 1 }
             tree.files[id].last = i + 1
             tree.files[id].blocked = report.failed || report.blocked
         }
         if out.len() >= 65536 { qout(out)?; out.clear() }
     }
+    if plan.reorder { return 0 }
     if opt.json {
         out.push_str("],\"summary\":")
         out.push_str(std.json.encode(summary))
+        if opt.prefix { prefix_report(mut out, q, plan, true) }
         out.push_str("}\n")
     } else {
+        if opt.prefix { prefix_report(mut out, q, plan, false) }
         out.push_str("Remaining patches: ${summary.remaining} (passed: ${summary.passed}, warnings: ${summary.warnings}, failed: ${summary.failed}, blocked: ${summary.blocked})\n")
         out.push_str("File edits: ${summary.files}, hunks checked: ${summary.hunks} (failed: ${summary.failed_hunks}, offsets: ${summary.offsets}, fuzz: ${summary.fuzz}, ambiguous: ${summary.ambiguous})\n")
         out.push_str("No-op: ${summary.no_op}, possibly already applied: ${summary.possibly_already_applied}, possible file dependencies: ${summary.dependencies} (heuristic)\n")

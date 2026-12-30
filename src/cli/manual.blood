@@ -1,6 +1,6 @@
 namespace bquilt
 
-priv const COMMANDS: str = "add annotate applied check completions delete diff doctor edit files fold fork graph grep header import mail man new next patches pop previous push recover refresh remove rename revert series setup snapshot top unapplied upgrade vi"
+priv const COMMANDS: str = "add annotate applied check completions delete diff doctor edit files fold fork graph grep header import mail man new next patches pop previous push recover refresh remove rename reorder revert series setup snapshot top unapplied upgrade vi"
 
 priv fn manual_entry(cmd: str) -> (str, str, str) {
     if cmd == "add" { return ("track files in a patch", "Save the current contents before editing. A file that does not exist yet can be added before creating it.", "add src/file.c") }
@@ -10,7 +10,7 @@ priv fn manual_entry(cmd: str) -> (str, str, str) {
     if cmd == "completions" { return ("generate shell completions", "Write a completion script to standard output. Save it as bquilt for Bash, _bquilt for Zsh or bquilt.fish for Fish in the shell completion directory.", "completions bash > bquilt.bash") }
     if cmd == "delete" { return ("remove a patch from the series", "Default to the top patch. Restore its saved files before removing the entry. The patch file stays on disk unless requested otherwise.", "delete -n") }
     if cmd == "diff" { return ("show changes in tracked files", "Compare the working files with their backups. By default show changes belonging to the top patch. Limit the output by naming files.", "diff -z") }
-    if cmd == "doctor" { return ("diagnose stack inconsistencies", "Check the series and quilt metadata for inconsistencies. Report problems without changing the stack or working files.", "doctor") }
+    if cmd == "doctor" { return ("diagnose stack inconsistencies", "Check the series and quilt metadata for inconsistencies. Report problems without changing the stack or working files.", "doctor --json") }
     if cmd == "edit" || cmd == "vi" { return ("track files and open an editor", "Add files to the top patch before editing them. Run refresh to record the edits.", "$cmd src/file.c") }
     if cmd == "files" { return ("list files touched by patches", "Default to the top patch. Use a patch name to inspect an earlier patch.", "files -al") }
     if cmd == "fold" { return ("apply a diff to the top patch", "Read a patch from standard input. Its changes become part of the working files. Review them with diff before running refresh.", "fold -p1 < fix.patch") }
@@ -31,6 +31,7 @@ priv fn manual_entry(cmd: str) -> (str, str, str) {
     if cmd == "refresh" { return ("record tracked edits in a patch", "Regenerate PATCH or the top patch from its backups and the tracked files. Check the changes with diff before refreshing.", "refresh --no-timestamps") }
     if cmd == "remove" { return ("stop tracking files in a patch", "Restore the files from their backups and remove them from the patch. This discards changes made since add.", "remove src/file.c") }
     if cmd == "rename" { return ("change the name of a patch", "Rename the patch file and its entries in the stack. Default to the top patch.", "rename revised.patch") }
+    if cmd == "reorder" { return ("propose a new order for unapplied patches", "Move clean, independent patches ahead of failures, preserving relative order within each group. By default, print the proposal without writing files. The applied prefix, patch files and working files stay unchanged even with --apply.", "reorder") }
     if cmd == "revert" { return ("discard unrecorded file changes", "Reconstruct files from the backup and the recorded patch. Files stay tracked. Use diff -z to inspect edits first.", "revert src/file.c") }
     if cmd == "series" { return ("list the patch series", "Show the series in application order, including patches that have yet to be applied.", "series -v") }
     if cmd == "setup" { return ("prepare a source tree and patch series", "Read a series or a supported build recipe, extract its sources and prepare the patch directory. Arbitrary shell commands are refused.", "setup -d work package.spec") }
@@ -71,7 +72,11 @@ priv fn doc_options(cmd: str) -> Vec<(str, str)> {
         ("--report", "Show detailed findings and patch dependencies."),
         ("--json", "Write a machine-readable JSON report to standard output."),
         ("--fuzz=N", "Set the maximum fuzz factor for the simulation."),
+        ("--prefix", "Show the longest clean prefix of the unapplied series and any later independent patches that pass."),
+        ("--explain PATCH", "Explain the result for one unapplied patch in plain text. Incompatible with --prefix, --report and --json."),
     ] }
+    if cmd == "doctor" { return [("--json", "Write the findings as machine-readable JSON to standard output.")] }
+    if cmd == "reorder" { return [("--apply", "Write the proposed order to the series file only after validation succeeds.")] }
     if cmd == "push" { return [
         ("-a", "Apply all remaining patches."),
         ("-f", "Keep successful hunks and mark a failed patch for refresh."),
@@ -81,6 +86,7 @@ priv fn doc_options(cmd: str) -> Vec<(str, str)> {
         ("--fuzz N", "Set the maximum fuzz factor."),
         ("--threads N", "Stage changes with up to N workers and apply patches in series order."),
         ("--transactional", "Keep an undo journal for the entire serial push. Incompatible with -f, --leave-rejects, --refresh and parallel staging."),
+        ("--until-failure", "Run check --prefix without applying patches or writing files. Use alone, without other push options or operands."),
         ("--leave-rejects", "Write failed hunks to reject files."),
         ("--refresh", "Refresh patches after applying them."),
         ("--color[=WHEN]", "Choose always, auto or never."),
@@ -206,7 +212,7 @@ and patches/series selects quilt mode.
 "#)
         man_options(mut out, "")
         out.push(".TP\n.B \\-h \\-\\-help\nPrint usage. Place after a command for its syntax.\n.SH COMMANDS\n")
-        out.push("In addition to the 31 GNU quilt commands, bquilt and its quilt alias provide check, doctor, recover, man and completions.\n")
+        out.push("In addition to the 31 GNU quilt commands, bquilt and its quilt alias provide check, doctor, recover, reorder, man and completions.\n")
         for name in names {
             let entry = manual_entry(name)
             out.push(".TP\n.B $name\n${roff(entry.0)}. See bquilt\\-$name(1).\n")
@@ -226,6 +232,12 @@ Inspect the remaining quilt patches before applying them:
 .EX
 bquilt check \-\-report
 bquilt \-\-quilt push \-a \-\-transactional
+.EE
+.PP
+Preview the clean prefix and a proposed order without writing files:
+.EX
+bquilt \-\-quilt push \-\-until\-failure
+bquilt reorder
 .EE
 .PP
 Check a rapid series without writing files:
@@ -299,6 +311,8 @@ Use quilt mode from the start for a reversible stack.
         out.push("Zero on success. A nonzero status indicates failure or an unsatisfied query.\n")
     }
     out.push(".SH SEE ALSO\n")
+    if cmd == "push" || cmd == "reorder" { out.push(".BR bquilt\\-check (1),\n") }
+    if cmd == "check" { out.push(".BR bquilt\\-reorder (1),\n") }
     if cmd == "push" { out.push(".BR bquilt\\-recover (1),\n") }
     if cmd == "recover" || cmd == "check" { out.push(".BR bquilt\\-push (1),\n") }
     out.push(if cmd == "" { ".BR bquilt\\-push (1),\n.BR bquilt\\-pop (1),\n.BR bquilt\\-refresh (1)\n" } else { ".BR bquilt (1)\n" })

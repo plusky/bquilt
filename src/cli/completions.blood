@@ -29,6 +29,7 @@ priv fn shell_completion(zsh: bool) -> str {
 "# }
     out.push(r#"    local mode=auto cmd='' prev='' word skip='' kind='' candidate
     local -a choices
+    local omit='' patch_list=series
     for word in "${args[@]}"; do
         if [[ -n $skip ]]; then
             skip=''
@@ -43,6 +44,14 @@ priv fn shell_completion(zsh: bool) -> str {
         elif [[ $word == -- ]]; then
             kind='file'
             break
+        elif [[ $cmd == push ]]; then
+            if [[ $word == --until-failure ]]; then return 0; fi
+            omit=--until-failure
+        elif [[ $cmd == check ]]; then
+            case $word in
+                --prefix|--report|--json) omit=--explain ;;
+                --explain) omit='--prefix --report --json --explain' ;;
+            esac
         fi
         prev=$word
     done
@@ -77,6 +86,10 @@ priv fn shell_completion(zsh: bool) -> str {
             setup:--spec-filter) choices=(obs) ;;
             import:-d) choices=(o a n) ;;
             import:-P) kind='file' ;;
+            check:--explain)
+                if [[ $mode == rapid ]]; then return 0; fi
+                kind='patch'
+                patch_list=unapplied ;;
             *:-P|*:--combine) kind='patch' ;;
             diff:-p|refresh:-p) choices=(0 1 ab) ;;
             *:-p) choices=(0 1) ;;
@@ -105,12 +118,19 @@ priv fn shell_completion(zsh: bool) -> str {
             fi ;;
         esac
     fi
+    if [[ -z $kind && -n $omit ]]; then
+        local -a allowed=()
+        for candidate in "${choices[@]}"; do
+            [[ " $omit " == *" $candidate "* ]] || allowed+=("$candidate")
+        done
+        choices=("${allowed[@]}")
+    fi
 "#)
     if zsh {
         out.push(r#"    case $kind in
         dir) _files -/ ;;
         file) _files ;;
-        patch) compadd -- "${(@f)$(command bquilt --quilt --quiltrc - series 2>/dev/null)}" ;;
+        patch) compadd -- "${(@f)$(command bquilt --quilt --quiltrc - "$patch_list" 2>/dev/null)}" ;;
         *)
             local ret=1
             compadd -- "${(@)choices:#*=}" && ret=0
@@ -128,7 +148,7 @@ priv fn shell_completion(zsh: bool) -> str {
         patch)
             while IFS= read -r candidate; do
                 [[ $candidate == "$cur"* ]] && COMPREPLY+=("$candidate")
-            done < <(command bquilt --quilt --quiltrc - series 2>/dev/null) ;;
+            done < <(command bquilt --quilt --quiltrc - "$patch_list" 2>/dev/null) ;;
         *)
             for candidate in "${choices[@]}"; do
                 [[ $candidate == "$cur"* ]] && COMPREPLY+=("$candidate")
@@ -147,6 +167,16 @@ complete -F _bquilt bquilt
 
 priv fn fish_flags(mut out: str, cmd: str, condition: str) {
     for pair in doc_options(cmd) {
+        let when = condition.clone()
+        if pair.0 == "--until-failure" { when.push("; and test (commandline -opc)[-1] = push") }
+        if cmd == "check" {
+            if pair.0 == "--explain PATCH" {
+                when.push(r#"; and not string match -qr -- "^--(prefix|report|json)\$" (commandline -opc)"#)
+            }
+            else if pair.0 == "--report" || pair.0 == "--json" || pair.0 == "--prefix" {
+                when.push("; and not contains -- --explain (commandline -opc)")
+            }
+        }
         let spec = ""
         for word in std.text.split_whitespace(pair.0) {
             let name = completion_word(word)
@@ -155,7 +185,10 @@ priv fn fish_flags(mut out: str, cmd: str, condition: str) {
             else if name.starts_with("-") { spec.push(" -s ${std.text.strip_prefix(name, "-") ?? ""}") }
             else if name == "DIR" { spec.push(" -x -a '(__fish_complete_directories)'") }
             else if name == "FILE" || name == "MAIL" { spec.push(" -r -F") }
-            else if name == "PATCH" { spec.push(" -x -a '(command bquilt --quilt --quiltrc - series 2>/dev/null)'") }
+            else if name == "PATCH" {
+                let query = if cmd == "check" { "unapplied" } else { "series" }
+                spec.push(" -x -a '(command bquilt --quilt --quiltrc - $query 2>/dev/null)'")
+            }
             else { spec.push(" -x") }
         }
         if pair.0 == "-b --backup POLICY" { spec.push(" -a 'always onfail never'") }
@@ -167,7 +200,7 @@ priv fn fish_flags(mut out: str, cmd: str, condition: str) {
         if pair.0 == "--edge-labels LABELS" { spec.push(" -a files") }
         if pair.0 == "-p LEVEL" { spec.push(" -a '0 1 ab'") }
         if pair.0 == "-d MODE" { spec.push(" -a 'o a n'") }
-        out.push("complete -c bquilt -n '$condition'$spec -d '${pair.1}'\n")
+        out.push("complete -c bquilt -n '$when'$spec -d '${pair.1}'\n")
     }
 }
 
@@ -194,12 +227,16 @@ priv fn fish_completion() -> str {
                 break
         end
     end
+    if test "$cmd" = push; and contains -- --until-failure (commandline -opc)
+        return 1
+    end
     contains -- $cmd $argv; or contains -- $mode:$cmd $argv
 end
 complete -c bquilt -s h -l help -d 'Show usage'
 complete -c bquilt -n '__bquilt_at rapid:.' -f -a push
 complete -c bquilt -n '__bquilt_at rapid:.' -l version
-complete -c bquilt -n '__bquilt_at check doctor recover' -f
+complete -c bquilt -n '__bquilt_at check doctor recover reorder' -f
+complete -c bquilt -n 'contains -- --until-failure (commandline -opc)' -f
 complete -c bquilt -n '__bquilt_at completions' -f -a 'bash zsh fish'
 "#
     fish_flags(mut out, "", "__bquilt_at auto:. quilt:.")

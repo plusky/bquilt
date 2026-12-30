@@ -148,7 +148,7 @@ jobs:
           ln -s bquilt quilt
           ln -s bquilt rapidquilt
           export QUILTRC=-
-          for cmd in check doctor recover; do
+          for cmd in check doctor recover reorder; do
             ./quilt man "$cmd" | cmp - "share/man/man1/bquilt-$cmd.1"
             ./quilt "$cmd" -h
           done
@@ -178,6 +178,7 @@ jobs:
           printf 'after\n' | cmp - .pc/two.patch/file
           printf 'updated\n' | cmp - file
           ../bquilt doctor
+          ../bquilt doctor --json | python3 -m json.tool > /dev/null
           ../quilt pop -a
           printf 'bad.patch\n' >> patches/series
           printf '%s\n' '--- a/file' '+++ b/file' '@@ -1 +1 @@' '-missing' '+oops' > patches/bad.patch
@@ -186,6 +187,19 @@ jobs:
           printf 'before\n' | cmp - file
           ../quilt push --transactional 2
           printf 'updated\n' | cmp - file
+          printf 'other.patch\n' >> patches/series
+          printf '%s\n' '--- /dev/null' '+++ b/other' '@@ -0,0 +1 @@' '+new' > patches/other.patch
+          if ../bquilt check --explain bad.patch; then exit 1; fi
+          if ../bquilt check --prefix > prefix; then exit 1; fi
+          if ../quilt push --until-failure > preview; then exit 1; fi
+          cmp prefix preview
+          ../bquilt reorder
+          printf 'one.patch\ntwo.patch\nbad.patch\nother.patch\n' | cmp - patches/series
+          ../bquilt reorder --apply
+          printf 'one.patch\ntwo.patch\nother.patch\nbad.patch\n' | cmp - patches/series
+          [[ ! -e other ]]
+          ../quilt push
+          printf 'new\n' | cmp - other
       - name: Build and check RPM and DEB payloads
         env:
           VERSION: ${{ needs.version.outputs.version }}

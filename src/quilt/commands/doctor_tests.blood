@@ -17,6 +17,149 @@ priv fn doctor_expect(root: std.os.DirFd, q: Q, code: u8, findings: [Vec<u8>]) -
     }
 }
 
+priv fn doctor_json_capture(root: std.os.DirFd, q: Q, code: u8) -> Vec<u8>
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Random }
+    fails { Problem, std.os.Errno, std.sys.IoError }
+{
+    provide { std.sys.Stdio.Capture } {
+        assert q_doctor(root, q, [b"--json"])? == code
+        assert std.sys.Stdio.CaptureControl.stderr_bytes().is_empty()
+        std.sys.Stdio.CaptureControl.stdout_bytes()
+    }
+}
+
+test "doctor JSON reports healthy fresh, rapid and quilt stacks without changing text output" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-doctor-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q {}
+        qput(root, q.series, "# no patches\n")?
+        assert std.bytes.eq(doctor_json_capture(root, q, 0)?,
+            "{\"name_encoding\":\"latin-1\",\"findings\":[],\"summary\":{\"healthy\":true,\"layout\":\"uninitialized\",\"applied\":0,\"total\":0,\"findings\":0}}\n")
+        assert !qexists(root, q.pc)
+        qput(root, "series", "a\nb\n")?
+        qput(root, "patches/a", "")?
+        qput(root, "patches/b", "")?
+        qput(root, ".pc/applied-patches", "a\n")?
+        let rapid = doctor_json_capture(root, q, 0)?
+        assert std.json.Cursor.new(rapid).field("summary")?.field("layout")?.as_str()? == "rapid"
+        assert !qexists(root, ".pc/.version") && !qexists(root, ".pc/a")
+        qdb(root, q)?
+        qmkdir(root, ".pc/a")?
+        let quilt = doctor_json_capture(root, q, 0)?
+        let summary = std.json.Cursor.new(quilt).field("summary")?
+        assert summary.field("healthy")?.as_bool()?
+        assert summary.field("layout")?.as_str()? == "quilt"
+        assert summary.field("applied")?.as_u64()? == 1 && summary.field("total")?.as_u64()? == 2
+        assert q_doctor(root, q, [])? == 0
+        assert std.bytes.eq(std.sys.Stdio.CaptureControl.stdout_bytes(), "doctor: OK (quilt 2, 1 of 2 applied)\n")
+        assert std.sys.Stdio.CaptureControl.stderr_bytes().is_empty()
+    }
+}
+
+test "doctor JSON sorts typed journal and backup findings and quotes raw paths" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-doctor-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q {}
+        let _ = pop_test_stack(root, [b"p\xff"])?
+        qput(root, b"patches/p\xff", b"--- a/f\xfe\n+++ b/f\xfe\n@@ -1 +1 @@\n-a\n+b\n")?
+        let orphan = b".pc/z\n doctor: missing backup: \"x\"\\\x7f\x80\xff"
+        qmkdir(root, orphan)?
+        qmkdir(root, ".pc/another")?
+        qput(root, ".pc/.bquilt-journal", "pending")?
+        let result = doctor_json_capture(root, q, 1)?
+        let doc = std.json.Cursor.new(result)
+        assert doc.field("name_encoding")?.as_str()? == "latin-1"
+        assert !doc.field("summary")?.field("healthy")?.as_bool()?
+        assert doc.field("summary")?.field("findings")?.as_u64()? == 4
+        let issues = doc.field("findings")?
+        assert issues.index(0)?.field("kind")?.as_str()? == "pending_transaction"
+        assert issues.index(0)?.field("message")?.as_str()?.contains("bquilt recover")
+        assert issues.index(1)?.field("kind")?.as_str()? == "orphan_backup"
+        assert issues.index(1)?.field("path")?.as_str()? == ".pc/another"
+        assert issues.index(2)?.field("kind")?.as_str()? == "missing_backup"
+        assert issues.index(3)?.field("kind")?.as_str()? == "orphan_backup"
+        assert std.bytes.rfind(result, "\"path\":\".pc/p\\u00ff/f\\u00fe\"").is_some()
+        assert std.bytes.rfind(result, "\"path\":\".pc/z\\u000a doctor: missing backup: \\\"x\\\"\\\\\\u007f\\u0080\\u00ff\"").is_some()
+        assert read_image(root, ".pc/.bquilt-journal", false)?.data == b"pending"
+        assert !qexists(root, b".pc/p\xff/f\xfe")
+        root.unlink_at_bytes(orphan, std.os.AT_REMOVEDIR)?
+        qmkdir(root, orphan)?
+        assert result == doctor_json_capture(root, q, 1)?
+        qunlink(root, ".pc/.bquilt-journal")?
+        root.unlink_at_bytes(".pc/another", std.os.AT_REMOVEDIR)?
+        qput(root, b".pc/p\xff/f\xfe", "a\n")?
+        assert q_doctor(root, q, [])? == 1
+        assert std.sys.Stdio.CaptureControl.stderr_bytes() == qcat("doctor: orphan backup directory: ", orphan, "\n")
+        assert std.sys.Stdio.CaptureControl.stdout_bytes().is_empty()
+    }
+}
+
+test "doctor JSON reports broken series and untrusted metadata even before counts are available" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-doctor-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q {}
+        let missing = doctor_json_capture(root, q, 1)?
+        assert std.bytes.eq(missing,
+            "{\"name_encoding\":\"latin-1\",\"findings\":[{\"kind\":\"broken_series\",\"message\":\"missing series file\",\"path\":\"patches/series\"}],\"summary\":{\"healthy\":false,\"layout\":null,\"applied\":null,\"total\":null,\"findings\":1}}\n")
+        qdb(root, q)?
+        for value in ["../outside\n", "a\x00b", "p -pbad\n"] {
+            qput(root, q.series, value)?
+            let result = doctor_json_capture(root, q, 1)?
+            assert std.json.Cursor.new(result).field("findings")?.index(0)?.field("kind")?.as_str()? == "broken_series"
+        }
+        qput(root, ".pc/.quilt_patches", "../outside\n")?
+        qput(root, ".pc/.bquilt-journal", "pending")?
+        let invalid = doctor_json_capture(root, q, 1)?
+        let doc = std.json.Cursor.new(invalid)
+        assert doc.field("summary")?.field("findings")?.as_u64()? == 2
+        assert doc.field("findings")?.index(0)?.field("kind")?.as_str()? == "pending_transaction"
+        assert doc.field("findings")?.index(1)?.field("kind")?.as_str()? == "invalid_metadata"
+        assert doc.field("findings")?.index(1)?.field("path")?.as_str()? == ".pc/.quilt_patches"
+        root.rename_at_bytes(".pc", root, "real")?
+        save(root, ".pc", Image { exists: true, mode: 0o120777, data: b"real" }, false, 4096, 0)?
+        let linked = doctor_json_capture(root, q, 1)?
+        assert std.json.Cursor.new(linked).field("findings")?.index(0)?.field("path")?.as_str()? == ".pc"
+        let nested = doctor_json_capture(root, Q { pc: b".pc/db" }, 1)?
+        assert std.json.Cursor.new(nested).field("findings")?.index(0)?.field("kind")?.as_str()? == "inspection_error"
+        assert read_image(root, "real/.bquilt-journal", false)?.data == b"pending"
+    }
+}
+
+test "doctor JSON orders findings for a single name by kind and retains the parsed counts" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-doctor-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q {}
+        qdb(root, q)?
+        qput(root, q.series, "first\nother\nother\n")?
+        qput(root, "patches/first", "")?
+        qput(root, "patches/other", "")?
+        qput(root, ".pc/applied-patches", "other\nother\n")?
+        let result = doctor_json_capture(root, q, 1)?
+        let doc = std.json.Cursor.new(result)
+        let summary = doc.field("summary")?
+        assert summary.field("findings")?.as_u64()? == 4
+        assert summary.field("total")?.as_u64()? == 3 && summary.field("applied")?.as_u64()? == 2
+        let issues = doc.field("findings")?
+        assert issues.index(0)?.field("kind")?.as_str()? == "missing_backup"
+        assert issues.index(0)?.field("path")?.as_str()? == ".pc/other"
+        assert issues.index(1)?.field("kind")?.as_str()? == "applied_mismatch"
+        assert issues.index(2)?.field("kind")?.as_str()? == "duplicate_applied"
+        assert issues.index(3)?.field("kind")?.as_str()? == "duplicate_patch"
+    }
+}
+
 test "doctor checks fresh, new and popped stacks without initializing or refreshing them" {
     provide { PopTest, std.os.Libc, Posix } {
         let tmp = std.r#test.TempDir.with_prefix("bquilt-doctor-")?

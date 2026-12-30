@@ -1,0 +1,142 @@
+namespace bquilt
+
+test "prefix stops at failure or a strict warning and lists only independent exact passes" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "patches/series", "offset\nfailed\nblocked\nlater\nother\n")?
+        qput(root, "f", "header\nstart\n")?
+        qput(root, "g", "wrong\n")?
+        qput(root, "patches/offset", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-start\n+next\n")?
+        qput(root, "patches/failed", "--- a/g\n+++ b/g\n@@ -1 +1 @@\n-old\n+new\n")?
+        qput(root, "patches/blocked", "--- a/g\n+++ b/g\n@@ -1 +1 @@\n-new\n+more\n")?
+        qput(root, "patches/later", "--- a/f\n+++ b/f\n@@ -2 +2 @@\n-next\n+end\n")?
+        qput(root, "patches/other", "--- /dev/null\n+++ b/h\n@@ -0,0 +1 @@\n+ok\n")?
+        let q = Q {}
+        qload(root, mut q, "check")?
+        let normal = check_capture(root, q, [b"--prefix", b"--json"])?
+        assert normal.code == 1
+        let prefix = std.json.Cursor.new(normal.out).field("prefix")?
+        assert prefix.field("count")?.as_u64()? == 1 && prefix.field("stop_index")?.as_u64()? == 2
+        assert prefix.field("independent")?.index(0)?.as_u64()? == 4
+        assert prefix.field("independent")?.index(1)?.as_u64()? == 5
+        let strict = check_capture(root, q, [b"--prefix", b"--json", b"--strict"])?
+        let stopped = std.json.Cursor.new(strict.out).field("prefix")?
+        assert stopped.field("count")?.as_u64()? == 0
+        assert stopped.field("independent")?.index(0)?.as_u64()? == 5
+        let text = check_capture(root, q, [b"--prefix"])?
+        assert std.bytes.rfind(text.out, "Stop before #2 \"failed\"").is_some()
+        assert !qexists(root, ".pc") && !qexists(root, "h")
+        assert load(root, "f", false)?.data == b"header\nstart\n"
+    }
+}
+
+test "reorder preserves the applied prefix, option bytes, line endings and independent chains" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let before = b"# stack\r\ndone\nbad # wait\r\n# note\n pair/\xff -p0 -R # keep\nfollow"
+        let after = b"# stack\r\ndone\n pair/\xff -p0 -R # keep\r\n# note\nfollow\nbad # wait"
+        save(root, "patches/series", Image { exists: true, mode: 0o100640, data: bytes(before) }, true, 4096, 0)?
+        qput(root, ".pc/.version", "2\n")?
+        qput(root, ".pc/applied-patches", "done\n")?
+        qput(root, ".pc/done/f", "initial\n")?
+        qput(root, "f", "one\n")?
+        qput(root, "patches/done", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-initial\n+one\n")?
+        qput(root, "patches/bad", "--- a/g\n+++ b/g\n@@ -1 +1 @@\n-old\n+new\n")?
+        qput(root, b"patches/pair/\xff", "--- f\n+++ f\n@@ -1 +1 @@\n-two\n+one\n")?
+        qput(root, "patches/follow", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-two\n+three\n")?
+        let q = Q {}
+        qload(root, mut q, "check")?
+        provide { std.sys.Stdio.Capture } {
+            assert q_reorder(root, q, [])? == 0
+            assert std.bytes.rfind(std.sys.Stdio.CaptureControl.stdout_bytes(), "pair/\\u00ff").is_some()
+        }
+        assert load(root, q.series, false)?.data == before
+        assert q_reorder(root, q, [b"--apply"])? == 0
+        let result = load(root, q.series, false)?
+        assert result.data == after && result.mode == 0o100640
+        assert load(root, "f", false)?.data == b"one\n"
+        assert load(root, ".pc/applied-patches", false)?.data == b"done\n"
+        assert load(root, ".pc/done/f", false)?.data == b"initial\n"
+        qload(root, mut q, "check")?
+        assert q_reorder(root, q, [b"--apply"])? == 0
+        assert load(root, q.series, false)?.data == after
+    }
+}
+
+test "reorder keeps rename endpoints, ancestors and transitive edits behind the failure" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "patches/series", "bad\nrename\nchild\nparent\nok\n")?
+        qput(root, "patches/bad", "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n--- a/d/f\n+++ b/d/f\n@@ -1 +1 @@\n-x\n+y\n")?
+        qput(root, "patches/rename", "diff --git a/a b/b\nrename from a\nrename to b\n")?
+        qput(root, "patches/child", "--- /dev/null\n+++ b/b/z\n@@ -0,0 +1 @@\n+x\n")?
+        qput(root, "patches/parent", "--- /dev/null\n+++ b/d\n@@ -0,0 +1 @@\n+x\n")?
+        qput(root, "patches/ok", "--- /dev/null\n+++ b/different\n@@ -0,0 +1 @@\n+x\n")?
+        let q = Q {}
+        qload(root, mut q, "check")?
+        assert q_reorder(root, q, [b"--apply"])? == 0
+        assert load(root, q.series, false)?.data == b"ok\nbad\nrename\nchild\nparent\n"
+        assert !qexists(root, "different") && !qexists(root, ".pc")
+    }
+}
+
+test "reorder does not treat hard links to the same working file as independent" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q {}
+        qput(root, q.series, "bad\nalias\nlater\n")?
+        qput(root, "a", "initial\n")?
+        root.link_at_bytes("a", root, "b", 0)?
+        qput(root, "patches/bad", "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-wrong\n+next\n")?
+        qput(root, "patches/alias", "--- a/b\n+++ b/b\n@@ -1 +1 @@\n-initial\n+other\n")?
+        qput(root, "patches/later", "--- a/b\n+++ b/b\n@@ -1 +1 @@\n-other\n+final\n")?
+        qload(root, mut q, "check")?
+        let result = check_capture(root, q, [b"--prefix", b"--json"])?
+        assert std.bytes.rfind(result.out, "\"independent\":[]").is_some()
+        assert q_reorder(root, q, [b"--apply"])? == 0
+        assert load(root, q.series, false)?.data == q.raw
+        assert std.sys.stat_nlink(root.fstatat_bytes("b", 0)?) == 2
+    }
+}
+
+test "reorder refuses incomplete evidence and a changed or linked series without writes" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q {}
+        qput(root, q.series, "bad\nok\n")?
+        qput(root, "patches/ok", "--- /dev/null\n+++ b/g\n@@ -0,0 +1 @@\n+x\n")?
+        qload(root, mut q, "check")?
+        let apply: Vec<Vec<u8>> = [b"--apply"]
+        let missing: Option<u8> = try q_reorder(root, q, apply)
+        assert missing.is_none()
+        qput(root, "patches/bad", "malformed\n")?
+        let malformed: Option<u8> = try q_reorder(root, q, apply)
+        assert malformed.is_none()
+        qput(root, "patches/bad", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-x\n+y\n")?
+        root.link_at_bytes(q.series, root, "alias", 0)?
+        let linked: Option<u8> = try q_reorder(root, q, apply)
+        assert linked.is_none()
+        assert load(root, "alias", false)?.data == q.raw
+        qunlink(root, "alias")?
+        qput(root, q.series, "bad\nok\n# edited\n")?
+        let stale: Option<u8> = try q_reorder(root, q, apply)
+        assert stale.is_none()
+        assert load(root, q.series, false)?.data == b"bad\nok\n# edited\n"
+        assert !qexists(root, ".pc") && !qexists(root, "g")
+    }
+}

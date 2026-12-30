@@ -1,0 +1,153 @@
+namespace bquilt
+
+test "explain selects one remaining patch and refuses conflicting output options" {
+    let q = Q { names: [b"done", b"one.patch", b"two.patch", b"two.diff"], applied: [b"done"] }
+    assert explain_target(q, "one")? == 1
+    assert explain_target(q, "patches/two.diff")? == 3
+    assert (try explain_target(q, "done")).is_err()
+    assert (try explain_target(q, "two")).is_err()
+    assert (try explain_target(q, "unknown")).is_err()
+    assert (try check_args([b"--explain"])).is_err()
+    assert (try check_args([b"--explain", b""])).is_err()
+    assert (try check_args([b"--explain", b"one", b"--explain", b"two"])).is_err()
+    assert (try check_args([b"--explain", b"one", b"--json"])).is_err()
+    assert (try check_args([b"--report", b"--explain", b"one"])).is_err()
+    assert (try check_args([b"--explain", b"--report"])).is_err()
+}
+
+test "explain finds shifted context in simulated input and escapes paths and mismatch bytes" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "series", b"done\nprepare\nedit\xff -p0 -d sub -R\nlater\n")?
+        qput(root, ".pc/.version", "2\n")?
+        qput(root, ".pc/applied-patches", "done\n")?
+        qput(root, b".pc/done/sub/f\xfe", "original\n")?
+        let before = b"other\nprefix\nleft\nold\nright\n"
+        qput(root, b"sub/f\xfe", before)?
+        qput(root, "prepare", b"--- a/sub/f\xfe\n+++ b/sub/f\xfe\n@@ -4 +4 @@\n-old\n+val\x1b\xff\n")?
+        qput(root, b"edit\xff", b"--- f\xfe\n+++ f\xfe\n@@ -1,3 +1,3 @@\n left\n-desired\n+val\x00\xfd\n right\n")?
+        let q = Q { patches: b"." }
+        qload(root, mut q, "check")?
+        let result = check_capture(root, q, [b"--explain", b"edit\xff", b"--fuzz=0"])?
+        assert result.code == 1
+        let text = result.out
+        for c in text { assert c == '\n' || (c >= 32 && c < 127) }
+        for needle in ["#3 \"edit\\u00ff\": failed", "sub/f\\u00fe", "reverse", "Hunk #1: expected line 1",
+                       "input at line 3", "left", "right", "expected line 2, byte 4", "0x00", "actual line 4, byte 4",
+                       "0x1b", "val\\u001b\\u00ff", "val\\u0000\\u00fd", "#1 \"done\"", "#2 \"prepare\""] {
+            assert std.bytes.rfind(text, needle).is_some()
+        }
+        assert std.bytes.rfind(text, "later").is_none()
+        assert load(root, b"sub/f\xfe", false)?.data == before
+        assert load(root, ".pc/applied-patches", false)?.data == b"done\n"
+        assert !qexists(root, b"sub/f\xfe.rej") && !qexists(root, ".pc/prepare")
+    }
+}
+
+test "explain exit status only considers the requested patch including strict warnings and blocking" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "patches/series", "bad\nwarning.patch\nclean\nblocked\nsame\nmissing\n")?
+        qput(root, "f", "prefix\nold\nold\n")?
+        qput(root, "g", "unexpected\n")?
+        qput(root, "patches/bad", "--- a/g\n+++ b/g\n@@ -1 +1 @@\n-before\n+after\n")?
+        qput(root, "patches/warning.patch", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n")?
+        qput(root, "patches/clean", "--- a/f\n+++ b/f\n@@ -2 +2 @@\n-new\n+done\n")?
+        qput(root, "patches/blocked", "--- a/g\n+++ b/g\n@@ -1 +1 @@\n-after\n+next\n")?
+        qput(root, "patches/same", "")?
+        let q = Q {}
+        qload(root, mut q, "check")?
+        let warn = check_capture(root, q, [b"--explain", b"warning"])?
+        assert warn.code == 0
+        assert std.bytes.rfind(warn.out, "actual line 2").is_some()
+        assert std.bytes.rfind(warn.out, "offset 1").is_some()
+        assert std.bytes.rfind(warn.out, "ambiguous: also matches line 3").is_some()
+        assert check_capture(root, q, [b"--strict", b"--explain", b"warning"])?.code == 1
+        let clean = check_capture(root, q, [b"--explain", b"clean", b"--strict"])?
+        assert clean.code == 0 && std.bytes.rfind(clean.out, "expected line 2; actual line 2").is_some()
+        assert std.bytes.rfind(clean.out, "\"bad\"").is_none() && std.bytes.rfind(clean.out, "Remaining patches").is_none()
+        let blocked = check_capture(root, q, [b"--explain", b"blocked"])?
+        assert blocked.code == 1 && std.bytes.rfind(blocked.out, "blocked by #1 \"bad\"").is_some()
+        assert std.bytes.rfind(blocked.out, "unexpected").is_none()
+        let same = check_capture(root, q, [b"--explain", b"same"])?
+        assert same.code == 0 && std.bytes.rfind(same.out, "no-op").is_some()
+        assert check_capture(root, q, [b"--explain", b"same", b"--strict"])?.code == 1
+        let missing = check_capture(root, q, [b"--explain", b"missing"])?
+        assert missing.code == 1 && std.bytes.rfind(missing.out, "Missing patch").is_some()
+        assert !qexists(root, ".pc") && !qexists(root, "g.rej")
+    }
+}
+
+test "explain respects loose matching, fuzz overrides and a previous section in the selected patch" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "patches/series", "edit -l -F1\n")?
+        qput(root, "f", "first\nmiddle\trow\nlast\n")?
+        qput(root, "patches/edit", "--- a/f\n+++ b/f\n@@ -3 +3 @@\n-last\n+intermediate\n--- a/f\n+++ b/f\n@@ -1,3 +1,3 @@\n first\n-middle row\n+new\n expected\n")?
+        let q = Q {}
+        qload(root, mut q, "check")?
+        let fuzzy = check_capture(root, q, [b"--explain", b"edit"])?
+        assert fuzzy.code == 0 && std.bytes.rfind(fuzzy.out, "fuzz 1").is_some()
+        let exact = check_capture(root, q, [b"--fuzz=0", b"--explain", b"edit"])?
+        assert exact.code == 1 && std.bytes.rfind(exact.out, "actual line 3, byte 1").is_some()
+        assert std.bytes.rfind(exact.out, "intermediate").is_some()
+        assert load(root, "f", false)?.data == b"first\nmiddle\trow\nlast\n"
+    }
+}
+
+test "explain distinguishes missing inputs, EOF and missing line endings and clips around late mismatches" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "patches/series", "compare\n")?
+        qput(root, "f", "same")?
+        qput(root, "g", "")?
+        let prefix = Vec.filled<u8>(512, 'x')
+        qput(root, "h", qcat(prefix, "A", "\n"))?
+        let patch = bytes("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-same\n+edit\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-line\n+edit\n")
+        patch.push_str("--- a/missing\n+++ b/missing\n@@ -7 +7 @@\n-before\n+edit\n--- a/h\n+++ b/h\n@@ -1 +1 @@\n-")
+        patch.push_bytes(prefix)
+        patch.push_str("B\n+edit\n")
+        qput(root, "patches/compare", patch)?
+        let q = Q {}
+        qload(root, mut q, "check")?
+        let result = check_capture(root, q, [b"--explain", b"compare"])?
+        assert result.code == 1
+        for needle in ["byte 5 (0x0a)", "byte 5 (end of line)", "[no LF]", "end of file after line 0",
+                       "Missing target", "expected line 7; skipped", "byte 513 (0x42)", "byte 513 (0x41)"] {
+            assert std.bytes.rfind(result.out, needle).is_some()
+        }
+        assert std.bytes.rfind(result.out, prefix).is_none() && !qexists(root, ".pc")
+    }
+}
+
+test "explain identifies a creation conflict and a deletion with unmatched content" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "patches/series", "layout\n")?
+        qput(root, "f", "already here\n")?
+        qput(root, "g", "remove\nkeep\n")?
+        qput(root, "patches/layout", "--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@\n+new\n--- a/g\n+++ /dev/null\n@@ -1 +0,0 @@\n-remove\n")?
+        let q = Q {}
+        qload(root, mut q, "check")?
+        let result = check_capture(root, q, [b"--explain", b"layout"])?
+        assert result.code == 1
+        assert std.bytes.rfind(result.out, "creation target is not empty").is_some()
+        assert std.bytes.rfind(result.out, "Deletion would leave unmatched content").is_some()
+        assert load(root, "g", false)?.data == b"remove\nkeep\n" && !qexists(root, ".pc")
+    }
+}
