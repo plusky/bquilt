@@ -71,6 +71,12 @@ test "quilt extensions agree across usage, options, manuals and shell completion
         let script = completions([shell.clone()])?
         assert script.contains("dpkg-source") && script.contains("both old new edit")
         assert script.contains("refresh-only") && script.contains("rejects-to")
+        if shell == b"fish" {
+            for flag in ["--rejects-to", "-a", "--json"] { assert script.contains("not contains -- $flag (commandline -opc)") }
+        } else {
+            assert script.contains(r#"-a) omit="$omit -a""#)
+            assert script.contains(r#"--json) omit="$omit --explain --json""#)
+        }
     }
 }
 

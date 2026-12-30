@@ -49,16 +49,22 @@ priv fn shell_completion(zsh: bool) -> str {
             omit="$omit --until-failure"
             if [[ $mode != rapid ]]; then
                 case $word in
+                    -a) omit="$omit -a" ;;
                     --refresh-only|--refresh-only=*) mode=selected ;;
                     --rejects-to|--rejects-to=*) mode=quilt; omit="$omit -f -m --merge --transactional --threads --leave-rejects --rejects-to --refresh --refresh-only" ;;
+                    --transactional|--threads|--threads=*|--refresh|--leave-rejects|--merge|--merge=*|-f*|-m*|-[aqv]*[fm]*)
+                        omit="$omit --rejects-to --refresh-only" ;;
+                    -*) omit="$omit --refresh-only" ;;
                 esac
             fi
         elif [[ $cmd == check ]]; then
             case $word in
-                --json) omit="$omit --explain" ;;
+                --json) omit="$omit --explain --json" ;;
                 --report) omit="$omit --explain --refresh-plan" ;;
-                --strict|--fuzz|--fuzz=*) omit="$omit --refresh-plan" ;;
-                --prefix|--profile|--profile=*|--omit-next) omit="$omit --prefix --explain --refresh-plan --profile --omit-next" ;;
+                --strict|--fuzz=0) omit="$omit --refresh-plan" ;;
+                --fuzz|--fuzz=*) omit="$omit --refresh-plan --profile" ;;
+                --prefix|--omit-next) omit="$omit --prefix --explain --refresh-plan --profile --omit-next" ;;
+                --profile|--profile=*) omit="$omit --fuzz= --prefix --explain --refresh-plan --profile --omit-next" ;;
                 --refresh-plan) omit="$omit --strict --report --fuzz= --prefix --explain --refresh-plan --profile --omit-next" ;;
                 --explain) omit='--prefix --report --json --explain --refresh-plan --profile --omit-next' ;;
             esac
@@ -184,6 +190,17 @@ priv fn fish_flags(mut out: str, cmd: str, condition: str) {
         if cmd == "push" {
             if pair.0 == "-a" || pair.0 == "--refresh-only PATCH" { when.push(" selected:push") }
             if pair.0 is "-a" | "-q" | "-v" | "--fuzz N" | "--color[=WHEN]" | "--rejects-to DIR" { when.push(" isolated:push") }
+            if pair.0 == "-a" { when.push("; and not contains -- -a (commandline -opc)") }
+            if pair.0 is "--rejects-to DIR" | "--refresh-only PATCH" {
+                when.push(r#"; and not string match -qr -- "^(-[aqv]*[fm]|--(transactional|threads|refresh|leave-rejects|merge)(=|\$))" (commandline -opc)"#)
+            }
+            if pair.0 == "--rejects-to DIR" {
+                when.push("; and not contains -- --rejects-to (commandline -opc)[1..-2]")
+                when.push(r#"; and not string match -qr -- "^--rejects-to=" (commandline -opc)"#)
+            }
+            if pair.0 == "--refresh-only PATCH" {
+                when.push(r#"; and not string match -qr -- "^(-[aqv]*[qv]|--(fuzz|color)(=|\$))" (commandline -opc)"#)
+            }
         }
         if pair.0 == "--until-failure" { when.push("; and test (commandline -opc)[-1] = push") }
         if cmd == "check" {
@@ -193,12 +210,16 @@ priv fn fish_flags(mut out: str, cmd: str, condition: str) {
             }
             else if pair.0 == "--report" || pair.0 == "--json" {
                 when.push("; and not contains -- --explain (commandline -opc)")
+                if pair.0 == "--json" { when.push("; and not contains -- --json (commandline -opc)") }
             }
             else if pair.0 == "--profile NAME" {
-                when.push(r#"; and not string match -qr -- "^--(explain|prefix|refresh-plan|profile=.*|omit-next)\$" (commandline -opc)"#)
+                when.push(r#"; and not string match -qr -- "^--(explain|prefix|refresh-plan|profile=.*|omit-next|fuzz(=0*[1-9].*)?)\$" (commandline -opc)"#)
                 when.push("; and not contains -- --profile (commandline -opc)[1..-2]")
             }
-            else if pair.0 != "--strict" && pair.0 != "--fuzz=N" {
+            else if pair.0 == "--fuzz=N" {
+                when.push(r#"; and not string match -qr -- "^--profile(=|\$)" (commandline -opc)"#)
+            }
+            else if pair.0 != "--strict" {
                 when.push(r#"; and not string match -qr -- "^--(explain|prefix|refresh-plan|profile(=.*)?|omit-next)\$" (commandline -opc)"#)
             }
             if pair.0 == "--refresh-plan" {
