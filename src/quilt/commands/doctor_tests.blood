@@ -292,6 +292,47 @@ test "doctor reports conflicting names and applied log errors without trusting t
     }
 }
 
+test "doctor recognizes temporary-looking targets without backups in rapid and unapplied patches" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-doctor-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q {}
+        qput(root, "series", "a\nb\n")?
+        qput(root, "patches/a", "--- a/.bquilt.0.0.0\n+++ b/.bquilt.0.0.0\n@@ -1 +1 @@\n-old\n+new\n")?
+        qput(root, "patches/b", "--- a/.bquilt.1.0.0\n+++ b/.bquilt.1.0.0\n@@ -1 +1 @@\n-old\n+new\n")?
+        qput(root, ".pc/applied-patches", "a\n")?
+        qput(root, ".bquilt.0.0.0", "new\n")?
+        qput(root, ".bquilt.1.0.0", "old\n")?
+        assert doctor_expect(root, q, 0, [b"rapid", b"1 of 2"])?
+        qput(root, ".bquilt.999.0.0", "partial")?
+        assert doctor_expect(root, q, 1, [b"interrupted", b".bquilt.999.0.0"])?
+    }
+}
+
+test "doctor distinguishes tracked temporary-looking paths from interrupted writes during refresh" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-doctor-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q {}
+        let _ = pop_test_stack(root, [b"one"])?
+        qput(root, "patches/one", "--- a/.bquilt.0.0.0\n+++ b/.bquilt.0.0.0\n@@ -1 +1 @@\n-old\n+new\n")?
+        qput(root, ".pc/one/.bquilt.0.0.0", "old\n")?
+        qput(root, ".bquilt.0.0.0", "new\n")?
+        assert doctor_expect(root, q, 0, [])?
+        qput(root, ".pc/one~refresh", "")?
+        qput(root, ".pc/one/.bquilt.123.0.0", "partial")?
+        let json = doctor_json_capture(root, q, 1)?
+        let report = json.view_of()
+        assert report.find(0, report.len(), ".bquilt.0.0.0") == report.len()
+        assert report.find(0, report.len(), ".pc/one/.bquilt.123.0.0") < report.len()
+        assert report.find(0, report.len(), "pending_refresh") < report.len()
+    }
+}
+
 test "doctor finds nested orphans, refresh markers, interrupted writes and a pending journal" {
     provide { PopTest, std.os.Libc, Posix } {
         let tmp = std.r#test.TempDir.with_prefix("bquilt-doctor-")?

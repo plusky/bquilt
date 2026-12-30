@@ -212,10 +212,12 @@ priv fn fish_completion() -> str {
     set -l skip
     for word in (commandline -opc)[2..-1]
         if test "$cmd" = push
+            test "$word" = --; and break
             if test "$word" = --until-failure
                 set cmd preview
+                break
             end
-            break
+            continue
         end
         if set -q skip[1]
             set skip

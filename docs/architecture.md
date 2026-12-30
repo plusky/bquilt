@@ -104,9 +104,11 @@ same history to distinguish edits to different patches.
 Adding or deleting a text file needs just one unified diff hunk. For
 files up to 1 MiB, [`diff` and `refresh`](../src/quilt/commands/diff.blood)
 can write it directly using the same labels and line endings. This saves
-one process per file. Other formats, custom options or tools, translated
-diagnostics, binary data and two-sided comparisons still use external
-`diff`.
+one process per file. The shortcut requires `-u`, a `PATH` that selects
+`/usr/bin/diff`, a C, POSIX or C.UTF-8 message locale, empty
+`QUILT_DIFF_OPTS`, `DIFF_OPTIONS` and `LANGUAGE`, and an unset
+`POSIXLY_CORRECT`. Binary data, two-sided comparisons and other settings
+still use the selected external tool.
 
 When a command needs to reconstruct a file, `qseries_options` interprets
 the series entry, `qparse` handles quilt's additional patch formats, and

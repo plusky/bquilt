@@ -182,6 +182,9 @@ jobs:
           ../bquilt doctor --json | python3 -m json.tool > /dev/null
           if QUILT_DOCTOR_ARGS=--json QUILT_PC=../bad ../bquilt doctor > finding; then exit 1; fi
           grep -F '"kind":"inspection_error"' finding
+          printf 'unsupported statement\n' > broken.rc
+          if QUILT_DOCTOR_ARGS=--json ../bquilt --quiltrc broken.rc doctor > finding; then exit 1; fi
+          grep -F '"message":"Unsupported statement in quiltrc"' finding
           ../quilt pop -a
           printf 'bad.patch\n' >> patches/series
           printf '%s\n' '--- a/file' '+++ b/file' '@@ -1 +1 @@' '-missing' '+oops' > patches/bad.patch

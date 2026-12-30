@@ -478,6 +478,30 @@ test "refresh rolls back edits, backup, series and marker if the timestamp canno
     }
 }
 
+test "one-sided diff writes small text directly only with the system utility and known locale" {
+    provide { std.sys.Env.Test, std.os.Libc, Posix } {
+        std.sys.Env.TestControl.set("PATH", "/usr/bin")
+        std.sys.Env.TestControl.set("LC_ALL", "C")
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let base = qd_temp(root)?
+        defer root.remove_tree_at_bytes(base)?
+        let file = join_path(base, "f")
+        qput(root, file, "text\n")?
+        let added = qd_one_sided(root, "/dev/null", file, "a", "b") ?? QResult {}
+        assert added.code == 1 && added.out == b"--- a\n+++ b\n@@ -0,0 +1 @@\n+text\n"
+        assert qd_one_sided(root, file, file, "a", "b").is_none()
+        assert qd_one_sided(root, "/dev/null", "/dev/null", "a", "b").is_none()
+        qput(root, file, b"text\x00")?
+        assert qd_one_sided(root, file, "/dev/null", "a", "b").is_none()
+        qput(root, file, Vec.filled<u8>(1048577, 'a'))?
+        assert qd_one_sided(root, file, "/dev/null", "a", "b").is_none()
+        std.sys.Env.TestControl.set("LC_ALL", "fr_FR.UTF-8")
+        qput(root, file, "text")?
+        assert qd_one_sided(root, file, "/dev/null", "a", "b").is_none()
+    }
+}
+
 test "one-sided unified diff and refresh preserve line endings and quoted byte labels" {
     provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
         let root = std.os.DirFd.open_dir_bytes(".")?

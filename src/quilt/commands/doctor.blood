@@ -9,6 +9,7 @@ priv struct DoctorFinding {
 priv struct DoctorReport {
     json: bool,
     findings: Vec<DoctorFinding> = [],
+    root_temps: Set<Vec<u8>> = Set.new(),
     layout: str = "",
     applied: u64 = 0,
     total: u64 = 0,
@@ -245,7 +246,10 @@ priv fn doctor_scan(root: std.os.DirFd, q: Q, ids: DoctorIndex, has_pc: bool, mu
                         continue
                     }
                 }
-                if doctor_temporary(leaf) { doctor_issue(mut out, "interrupted_operation", "possible interrupted operation", full) }
+                if doctor_temporary(leaf) {
+                    if path == b"." { let _ = out.root_temps.insert(move full) }
+                    else { doctor_issue(mut out, "interrupted_operation", "possible interrupted operation", full) }
+                }
                 continue
             }
             let name = full[q.pc.len() + 1..]
@@ -312,22 +316,21 @@ priv fn doctor_patch(root: std.os.DirFd, q: Q, ids: DoctorIndex, name: [u8], ent
     }
     let files = if backed { qfiles(root, q, name)? } else { [] }
     let refresh = backed && stack_mode(root, qcat(db, "~refresh", ""))? != 0
-    if refresh || src.mode == 0 {
+    if src.mode == 0 {
         for file in files {
             if doctor_temporary(file[leaf_start(file)..]) {
                 doctor_issue(mut out, "interrupted_operation", "possible interrupted operation", join_path(db, file))
             }
         }
-    }
-    if src.mode == 0 {
         // `new` and pushes of empty patches can have no patch file or timestamp.
         if rapid || !backed || stamp != 0 || !files.is_empty() {
             doctor_issue(mut out, "missing_source", "missing patch source", path)
         }
         return
     }
-    if !backed { return }
+    if !backed && out.root_temps.is_empty() { return }
     let backups: std.SecureMap<Vec<u8>, u32> = std.SecureMap.with_capacity(files.len())?
+    let temporary = false
     if out.json { files.sort() }
     for file in move files {
         try {
@@ -339,21 +342,37 @@ priv fn doctor_patch(root: std.os.DirFd, q: Q, ids: DoctorIndex, name: [u8], ent
         let backup = join_path(db, file)
         let mode = inspect_mode(root, backup)?
         if mode != 0o100000 && mode != 0o120000 { doctor_issue(mut out, "invalid_backup", "invalid backup file", backup) }
+        if refresh && doctor_temporary(file[leaf_start(file)..]) { temporary = true }
         backups.insert(move file, mode)
     }
-    if refresh { return }
-    let data = check_read(root, src.path, if rapid { [] } else { path })?
+    if refresh && !temporary { return }
+    // Without a current backup set, headers only help identify temporary-looking targets.
+    let names_only = refresh || !backed
+    let data = check_read(root, src.path, if rapid { [] } else { path }) catch {
+        Problem { .. } if names_only => [],
+        _ => ?,
+    }
     let parsed = try {
         if rapid { parse_patch(data, patch.strip, .Scan)? } else { qparse(data, patch.strip)? }
     } catch {
+        BadPatch { .. } if names_only => Patch {},
         BadPatch { at, reason } => fail Problem { message: "invalid patch ($reason at byte $at)", path: move path },
     }
     qscope_patch(mut parsed, opt.directory)
     for file in parsed.files {
-        doctor_target(q, ids, file.old)?
-        doctor_target(q, ids, file.new)?
         let old = backups.contains(file.old)
         let new = backups.contains(file.new)
+        if !out.root_temps.is_empty() {
+            if old || !backed { let _ = out.root_temps.remove(file.old) }
+            if new || !backed { let _ = out.root_temps.remove(file.new) }
+        }
+        if names_only {
+            if old { backups.insert(file.old.clone(), 0) }
+            if new { backups.insert(file.new.clone(), 0) }
+            continue
+        }
+        doctor_target(q, ids, file.old)?
+        doctor_target(q, ids, file.new)?
         if file.rename {
             // Rapid can encounter an already renamed destination.
             if !old && (!rapid || patch.reverse || !new) {
@@ -402,6 +421,10 @@ priv fn doctor_check(root: std.os.DirFd, mut q: Q, has_pc: bool, mut out: Doctor
             std.os.Errno { code } => doctor_issue(mut out, "inspection_error", "cannot inspect patch or backups (errno $code)", name),
             std.sys.IoError { .. } => doctor_issue(mut out, "inspection_error", "cannot read patch", name),
         }
+    }
+    let pending = std.mem.replace(mut out.root_temps, Set.new())
+    for path in pending.items_view() {
+        doctor_issue(mut out, "interrupted_operation", "possible interrupted operation", path)
     }
 }
 
