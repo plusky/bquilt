@@ -600,6 +600,80 @@ rounds respectively. The extra byte can also change the number of
 pages and write calls, so compare builds at the same size. These
 experiments are separate from the 40 release configurations.
 
+#### Limiting concurrent Btrfs exchanges
+
+We let four writers prepare files but only three exchange them at
+once. A semaphore covered the no-follow file check and `RENAME_EXCHANGE`.
+Writes, fallback renames, cleanup and rollback ran outside it. A second
+build used four permits to measure the cost of the same code without
+limiting the writers. On each architecture the two semaphore builds
+differed by just one byte: the permit count. The unchanged cross-build
+remained the control. We required a lower median than both releases
+and rapidquilt. The extra check against 0.1.1 made no difference here:
+0.1.2 was faster.
+
+| Build | Elapsed (s) | p90 (s) | vs control | vs 4 permits | vs 0.1.2 | vs 0.1.1 | vs rapidquilt |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Published 0.1.2 | 1.536 (1.482–1.655) | 1.638 | 4/12 | 7/12 | — | 9/12 | 11/12 |
+| Published 0.1.1 | 1.622 (1.539–1.664) | 1.660 | 2/12 | 3/12 | 3/12 | — | 9/12 |
+| Unchanged cross-build | 1.557 (1.478–1.614) | 1.608 | — | 9/12 | 8/12 | 10/12 | 11/12 |
+| Four permits | 1.578 (1.499–1.671) | 1.627 | 3/12 | — | 5/12 | 9/12 | 11/12 |
+| Three permits | 1.554 (1.424–1.632) | 1.616 | 5/12 | 6/12 | 7/12 | 10/12 | 10/12 |
+| rapidquilt | 1.687 (1.591–1.857) | 1.735 | 1/12 | 1/12 | 1/12 | 3/12 | — |
+
+**We kept the existing four writers without a semaphore.** In 12
+uninstrumented kernel rounds on eight x86_64 cores, the three-permit
+build won only 5/12 pairs against the control. Its median was 2.9 ms
+lower and its p90 was 8.0 ms higher. Against four permits, its median
+and p90 were both lower (by 24.1 and 11.4 ms respectively), but it won
+only 6/12 pairs. Its median was 18.6 ms slower than published 0.1.2.
+It did not qualify for confirmation.
+
+Published 0.1.2 lost to rapidquilt by 64.0 ms in round 3. Across the
+eight six-program Btrfs comparisons, 0.1.2 beat rapidquilt in **90/96**
+rounds: 43/48 when it ran before rapidquilt and 47/48 when it ran
+after. These comparisons are separate from the release matrix.
+
+We checked the limit in 18 separate kernel traces, running the
+control and both semaphore builds in all six orders. All three reached
+four active writers. Each push made 21,262 exchanges. Four exchange
+calls overlapped for a median 40.2 ms in the control and 42.6 ms with
+four permits. With three permits, the traces confirmed the expected
+limit of three simultaneous calls. This check measures concurrency;
+it cannot tell us how long the filesystem held a lock.
+
+Writers took longer to reach the exchange with three permits. We
+timed each exchanged file from successful temporary file creation to
+the start of the exchange. We took the nearest-rank p90 across files
+within each push. The median of these six p90s was 51.7 µs with
+three permits, 44.1 µs in the control and 43.8 µs with four permits.
+For 6–8% of exchanged files, three other exchanges were
+in progress when creation finished. In that subset the figures were
+76.8, 44.8 and 42.2 µs respectively. The subset varied by run. The interval
+includes writing, closing, file checks, scheduling and probe overhead,
+so it cannot isolate time waiting for a permit.
+
+With file tracing, the three-permit build saved faster than the control
+in 1/6 rounds and faster than four permits in 1/6. With Linux phase
+profiling alone in 18 separate pushes in the same orders, it won 4/6
+against the control and 2/6 against four permits. All 108 kernel pushes
+passed the output checks. Only the 72 uninstrumented pushes contributed
+to the table.
+
+On both architectures, after 128 injected `EOPNOTSUPP` errors, the
+next 129 exchanges succeeded. In a separate test, we forced cleanup to
+fail on four files. Both builds restored all four original hard links
+and completed the other 253 writes. After we restored the inputs, all
+257 succeeded on retry.
+
+On ARM64 Btrfs we separately tested a patch replacing 1,024 nine-byte
+files across 32 directories, each hard-linked to an original. We used
+the same six programs, eight workers and 12 balanced rounds. All 72
+pushes passed the output and hard-link checks. Three permits beat the
+unchanged build in 7/12 pairs and the four-permit build in 7/12.
+Both the trial (median 221 ms) and published 0.1.2 (214 ms) beat
+rapidquilt (262 ms) in 12/12 pairs.
+
 ## Synthetic series
 
 This [2,000-patch series](benchmarks.md#generating-the-synthetic-series)
