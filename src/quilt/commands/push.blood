@@ -142,7 +142,7 @@ priv fn qpush_restore_messages(state: State) needs { std.sys.Stdio } fails { std
     }
 }
 
-priv fn qpush_one(root: std.os.DirFd, q: Q, index: u64, defaults: QPush) -> bool
+priv fn qpush_one(root: std.os.DirFd, q: Q, index: u64, defaults: QPush, mut cache: QTxCache) -> bool
     needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Process }
     fails { Problem, std.os.Errno, std.sys.IoError }
 {
@@ -181,7 +181,7 @@ priv fn qpush_one(root: std.os.DirFd, q: Q, index: u64, defaults: QPush) -> bool
         if opt.verbose { qpush_restore_messages(reversed)? }
         return false
     }
-    if opt.transactional { qtx_record(root, q, index, state)? }
+    if opt.transactional { qtx_record(root, q, index, state, mut cache)? }
     qpush_commit(root, q, index, state, opt.directory, opt.transactional)?
     if !qexists(root, path) { qout(qcat("Patch ", label, " does not exist; applied empty patch\n"))? }
     else if state.backups.is_empty() { qout(qcat("Patch ", label, " appears to be empty; applied\n"))? }
@@ -283,8 +283,9 @@ priv fn qpush_serial(root: std.os.DirFd, q: Q, cmd: [u8], start: u64, last: u64,
         }
     }
     let active = if opt.refresh { q.clone() } else { Q {} }
+    let cache = QTxCache {}
     for i in start..last {
-        if !qpush_one(root, q, i, opt)? { return false }
+        if !qpush_one(root, q, i, opt, mut cache)? { return false }
         if opt.refresh {
             active.applied.push(q.names[i].clone())
             if q_refresh(root, active, "refresh", qargs("refresh", []))? != 0 { return false }

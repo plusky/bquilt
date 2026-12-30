@@ -142,7 +142,7 @@ priv fn qtx_header(root: std.os.DirFd, q: Q, st: std.sys.CStat) -> std.bytes.Byt
     out
 }
 
-priv fn qtx_read(root: std.os.DirFd, q: Q) -> QTx
+priv fn qtx_load(root: std.os.DirFd, q: Q) -> (Vec<u8>, u64)
     needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
 {
     let dir = parent_dir(root, join_path(q.pc, ".bquilt-journal"), false)?
@@ -164,7 +164,14 @@ priv fn qtx_read(root: std.os.DirFd, q: Q) -> QTx
     if data.len() < header.len() + 32 || !std.bytes.starts_with(data, header) { fail qtx_bad() }
     let end = data.len() - 32
     if !std.bytes.eq(data[end..], std.crypto.sha256(data[..end])) { fail qtx_bad() }
-    let r = std.bytes.Reader.new(data[header.len()..end])
+    (move data, header.len())
+}
+
+priv fn qtx_read(root: std.os.DirFd, q: Q) -> QTx
+    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+{
+    let (data, offset) = qtx_load(root, q)?
+    let r = std.bytes.Reader.new(data[offset..data.len() - 32])
     let pid = r.u32_le() ?? { fail qtx_bad() }
     let creation = r.u32_le() ?? { fail qtx_bad() }
     let phase = r.u32_le() ?? { fail qtx_bad() }
@@ -232,7 +239,7 @@ priv fn qtx_creation(dir: std.os.DirFd) -> u32 needs { std.os.Libc } fails { std
 
 // Publish only complete journals. A killed writer can leave a private staging
 // file, but cannot tear the last record or expose a partially written undo flag.
-priv fn qtx_publish(root: std.os.DirFd, q: Q, tx: QTx, begin: bool)
+priv fn qtx_publish(root: std.os.DirFd, q: Q, tx: QTx, begin: bool) -> [u8; 32]
     needs { std.os.Libc, Posix } fails { std.os.Errno }
 {
     let dir = parent_dir(root, join_path(q.pc, ".bquilt-journal"), false)?
@@ -246,18 +253,18 @@ priv fn qtx_publish(root: std.os.DirFd, q: Q, tx: QTx, begin: bool)
             _ => ?,
         }
         errdefer discard_temp(dir, tmp)
-        qtx_write(root, q, tx, creation, move fd)?
+        let digest = qtx_write(root, q, tx, creation, move fd)?
         if begin {
             let src = tmp.clone()
             src.push(0)
             let _ = Posix.exchange(dir.raw_fd(), src, dir.raw_fd(), b".bquilt-journal\x00", std.os.RENAME_NOREPLACE)?
         } else { dir.rename_at_bytes(tmp, dir, ".bquilt-journal")? }
-        return
+        return digest
     }
     fail std.os.Errno { code: std.os.EEXIST }
 }
 
-priv fn qtx_write(root: std.os.DirFd, q: Q, tx: QTx, creation: u32, move fd: std.os.Fd)
+priv fn qtx_write(root: std.os.DirFd, q: Q, tx: QTx, creation: u32, move fd: std.os.Fd) -> [u8; 32]
     needs { std.os.Libc } fails { std.os.Errno }
 {
     defer std.os.close(move fd)?
@@ -289,4 +296,5 @@ priv fn qtx_write(root: std.os.DirFd, q: Q, tx: QTx, creation: u32, move fd: std
     let digest = std.crypto.sha256(out)
     out.push_bytes(digest)
     std.os.write_all(fd, out)?
+    digest
 }

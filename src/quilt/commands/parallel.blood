@@ -73,9 +73,10 @@ priv fn qparallel(root: std.os.DirFd, q: Q, start: u64, last: u64, opt: QPush, t
     let seen: Option<std.SecureMap<u64, bool>> = if last - start < 2 || !q.linked_patches.is_empty() {
         .None
     } else { try std.SecureMap.new() }
+    let cache = QTxCache {}
     let .Some(earlier) = move seen else {
         for i in start..last {
-            if !qpush_one(root, q, i, opt)? { return false }
+            if !qpush_one(root, q, i, opt, mut cache)? { return false }
             if !opt.quiet { qout("\n")? }
         }
         return true
@@ -96,7 +97,7 @@ priv fn qparallel(root: std.os.DirFd, q: Q, start: u64, last: u64, opt: QPush, t
             // An unplanned entry can change arbitrary inputs in the rest of this window.
             if item.existing.is_empty() && item.missing.is_empty() { serial = true }
             if serial || item.state.backups.is_empty() || !qparallel_fresh(root, item, earlier) {
-                if !qpush_one(root, q, i, opt)? { return false }
+                if !qpush_one(root, q, i, opt, mut cache)? { return false }
             } else {
                 qout(qcat("Applying patch ", qdisplay(q, q.names[i]), "\n"))?
                 qout(item.state.messages)?

@@ -84,13 +84,27 @@ priv fn qtx_begin(root: std.os.DirFd, q: Q)
     let start = qtx_start(q, log)?
     if start != q.applied.len() { fail qtx_bad() }
     let tx = QTx { log: move log, start, pid: std.os.current_pid() }
-    qtx_publish(root, q, tx, true)?
+    let _ = qtx_publish(root, q, tx, true)?
 }
 
-priv fn qtx_record(root: std.os.DirFd, q: Q, index: u64, state: State)
+priv struct QTxCache {
+    last: Option<(QTx, [u8; 32])> = .None,
+}
+
+priv fn qtx_record(root: std.os.DirFd, q: Q, index: u64, state: State, mut cache: QTxCache)
     needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
 {
-    let tx = qtx_read(root, q)?
+    // Reuse decoded steps only after checking the inode and recomputing the published digest.
+    let prior = std.mem.replace(mut cache.last, .None)
+    let tx = match move prior {
+        .None => qtx_read(root, q)?,
+        .Some(entry) => {
+            let (previous, digest) = move entry
+            let (data, _) = qtx_load(root, q)?
+            if !std.bytes.eq(data[data.len() - 32..], digest) { fail qtx_bad() }
+            move previous
+        },
+    }
     if tx.undo || tx.pid != std.os.current_pid() || index != tx.start + tx.steps.len()
         || index >= q.names.len() || state.failed == 0 || !state.rejects.is_empty() { fail qtx_bad() }
     let name = q.names[index]
@@ -104,10 +118,11 @@ priv fn qtx_record(root: std.os.DirFd, q: Q, index: u64, state: State)
     let parents = qtx_keep(root, base)?
     if parents <= q.pc.len() { fail qtx_bad() }
     let keep = parents - q.pc.len() - 1
-    let creation = if keep == 0 { tx.creation } else { qtx_new_mode(root, base, parents)? }
     let log = join_path(q.pc, "applied-patches")
     if !qtx_matches(q, tx, load(root, log, false)?, index) { fail qtx_changed(log) }
+    let creation = if keep == 0 || state.backups.is_empty() { tx.creation } else { qtx_new_mode(root, base, parents)? }
     let first = tx.edits.len()
+    let probe = std.u64.MAX
     for b in state.backups {
         let f = state.files[b.file]
         qtarget(q, f.path)?
@@ -116,8 +131,14 @@ priv fn qtx_record(root: std.os.DirFd, q: Q, index: u64, state: State)
         let n = qtx_keep(root, f.path)?
         let after = qtx_stamp(f.image)
         if f.image.exists {
-            if after.mode == 0 { after.mode = qtx_new_mode(root, f.path, n)? }
-            else if (after.mode & 0o170000) == 0o120000 {
+            if after.mode == 0 {
+                if probe != std.u64.MAX && std.bytes.eq(tx.edits[probe].path[..tx.edits[probe].keep], f.path[..n]) {
+                    after.mode = tx.edits[probe].after.mode
+                } else {
+                    after.mode = qtx_new_mode(root, f.path, n)?
+                    probe = tx.edits.len()
+                }
+            } else if (after.mode & 0o170000) == 0o120000 {
                 if f.image.data.is_empty() || f.image.data.contains(0) { fail qtx_changed(f.path) }
                 after.mode = 0o120777
             } else { after.mode = 0o100000 | (after.mode & 0o777) }
@@ -128,7 +149,8 @@ priv fn qtx_record(root: std.os.DirFd, q: Q, index: u64, state: State)
         qtx_add(q, mut tx, QTxEdit { path: f.path.clone(), keep: n, before, after, index })?
     }
     tx.steps.push(QTxStep { index, keep, creation, first, end: tx.edits.len() })
-    qtx_publish(root, q, tx, false)?
+    let digest = qtx_publish(root, q, tx, false)?
+    cache.last = .Some((move tx, digest))
 }
 
 priv fn qtx_finish(root: std.os.DirFd, q: Q)
@@ -164,7 +186,7 @@ priv fn qtx_rollback(root: std.os.DirFd, q: Q)
     let plan = qtx_plan(root, q, tx, current)?
     if !tx.undo {
         tx.undo = true
-        qtx_publish(root, q, tx, false)?
+        let _ = qtx_publish(root, q, tx, false)?
     }
     qtx_restore(root, q, tx, plan.restore)?
     if !qtx_matches(q, tx, current, tx.start) {

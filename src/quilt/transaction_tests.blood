@@ -1,10 +1,10 @@
 namespace bquilt
 
-priv fn qtx_test_push(root: std.os.DirFd, q: Q, i: u64, src: [u8])
+priv fn qtx_test_push(root: std.os.DirFd, q: Q, i: u64, src: [u8], mut cache: QTxCache)
     needs { std.os.Libc, Posix } fails { Problem, BadPatch, std.os.Errno }
 {
     let state = qpush_stage(root, q, qparse(src, 1)?, src, false, QPush {})?
-    qtx_record(root, q, i, state)?
+    qtx_record(root, q, i, state, mut cache)?
     qpush_commit(root, q, i, state, "", true)?
 }
 
@@ -32,11 +32,13 @@ test "transaction recovery restores the entire push after reloading the advanced
         let fd = root.open_at_bytes("a", std.os.O_WRONLY | std.os.O_CLOEXEC, 0)?
         defer std.os.close_quiet(move fd)
         std.os.futimens(fd.borrow().raw_fd(), std.os.FileTimes { access: stamp, modified: stamp })?
+        let expected = std.sys.stat_mtime(fd.fstat()?)
         root.link_at_bytes("a", root, "other", 0)?
         save(root, "link", Image { exists: true, mode: 0o120000, data: b"../\xff" }, true, 4096, 0)?
         qtx_begin(root, q)?
-        qtx_test_push(root, q, 1, b"--- a/a\n+++ b/a\n@@ -1 +1 @@\n-start\n+middle\n--- /dev/null\n+++ b/existing/sub/\xff\n@@ -0,0 +1 @@\n+new\n--- a/empty\n+++ b/empty\n@@ -0,0 +1 @@\n+filled\n")?
-        qtx_test_push(root, q, 2, "diff --git a/a b/a\nold mode 100751\nnew mode 100644\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-middle\n+last\ndiff --git a/link b/moved\nrename from link\nrename to moved\nindex 0000000..1111111 120000\n")?
+        let cache = QTxCache {}
+        qtx_test_push(root, q, 1, b"--- a/a\n+++ b/a\n@@ -1 +1 @@\n-start\n+middle\n--- /dev/null\n+++ b/existing/sub/\xff\n@@ -0,0 +1 @@\n+new\n--- a/empty\n+++ b/empty\n@@ -0,0 +1 @@\n+filled\n", mut cache)?
+        qtx_test_push(root, q, 2, "diff --git a/a b/a\nold mode 100751\nnew mode 100644\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-middle\n+last\ndiff --git a/link b/moved\nrename from link\nrename to moved\nindex 0000000..1111111 120000\n", mut cache)?
         assert load(root, "a", false)?.data == b"last\n" && !qexists(root, "link")
         assert load(root, "other", false)?.data == b"start\n"
         let fresh = Q { pc: b"metadata/pc" }
@@ -46,7 +48,7 @@ test "transaction recovery restores the entire push after reloading the advanced
         let a = load(root, "a", false)?
         assert a.data == b"start\n" && a.mode == 0o100751 && load(root, "other", false)?.data == a.data
         let modified = std.sys.stat_mtime(root.fstatat_bytes("a", 0)?)
-        assert modified.sec == stamp.sec && modified.nsec == stamp.nsec
+        assert modified.sec == expected.sec && modified.nsec == expected.nsec
         let link = load(root, "link", false)?
         assert link.data == b"../\xff" && link.mode == 0o120777 && !qexists(root, "moved")
         assert qdir(root, "existing") && !qexists(root, "existing/sub")
@@ -71,11 +73,14 @@ test "transaction records new targets using their own directory's creation mode"
         let tx = qtx_read(root, q)?
         // Simulate a different default ACL under .pc without requiring setfacl.
         tx.creation = if mode == 0o100600 { 0o100644 } else { 0o100600 }
-        qtx_publish(root, q, tx, false)?
-        let src = b"--- /dev/null\n+++ b/sub/nested/f\n@@ -0,0 +1 @@\n+new\n"
+        let _ = qtx_publish(root, q, tx, false)?
+        let src = b"--- /dev/null\n+++ b/sub/nested/f\n@@ -0,0 +1 @@\n+new\n--- /dev/null\n+++ b/sub/g\n@@ -0,0 +1 @@\n+second\n"
         let state = qpush_stage(root, q, qparse(src, 1)?, src, false, QPush {})?
-        qtx_record(root, q, 0, state)?
-        assert qtx_read(root, q)?.edits[0].after.mode == mode
+        let cache = QTxCache {}
+        qtx_record(root, q, 0, state, mut cache)?
+        let recorded = qtx_read(root, q)?
+        assert recorded.edits.len() == 2
+        for edit in recorded.edits { assert edit.after.mode == mode }
         assert !qexists(root, "sub/nested")
         qtx_rollback(root, q)?
     }
@@ -94,10 +99,11 @@ test "transaction stops after recording, during backup, or between target writes
         let tmpname = bytes(".bquilt.$pid.0.0")
         for stop in 0..3u64 {
             qtx_begin(root, q)?
-            qtx_test_push(root, q, 0, "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-initial\n+first\n")?
+            let cache = QTxCache {}
+            qtx_test_push(root, q, 0, "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-initial\n+first\n", mut cache)?
             let src = b"--- a/a\n+++ b/a\n@@ -1 +1 @@\n-first\n+second\n--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\n+new\n"
             let state = qpush_stage(root, q, qparse(src, 1)?, src, false, QPush {})?
-            qtx_record(root, q, 1, state)?
+            qtx_record(root, q, 1, state, mut cache)?
             if stop == 1 { qput(root, join_path(".pc/two", tmpname), "partial")? }
             if stop == 2 {
                 qput(root, ".pc/two/a", "first\n")?
@@ -128,7 +134,8 @@ test "transaction checks every target, backup, applied list and unexpected direc
         qput(root, "a", "old\n")?
         qput(root, "sub/b", "old\n")?
         qtx_begin(root, q)?
-        qtx_test_push(root, q, 0, "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n--- a/sub/b\n+++ b/sub/b\n@@ -1 +1 @@\n-old\n+new\n")?
+        let cache = QTxCache {}
+        qtx_test_push(root, q, 0, "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n--- a/sub/b\n+++ b/sub/b\n@@ -1 +1 @@\n-old\n+new\n", mut cache)?
         for path in ["sub/b", ".pc/one/sub/b", ".pc/one/.timestamp", ".pc/applied-patches"] {
             let original = read_image(root, path, false)?
             qput(root, path, "edited\n")?
@@ -169,10 +176,11 @@ test "transaction retries interrupted undo and backup cleanup with the original 
         qput(root, "a", "old\n")?
         for cleanup in [false, true] {
             qtx_begin(root, q)?
-            qtx_test_push(root, q, 0, "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\n+created\n")?
+            let cache = QTxCache {}
+            qtx_test_push(root, q, 0, "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\n+created\n", mut cache)?
             let tx = qtx_read(root, q)?
             tx.undo = true
-            qtx_publish(root, q, tx, false)?
+            let _ = qtx_publish(root, q, tx, false)?
             qput(root, "a", "old\n")?
             if cleanup {
                 qunlink(root, "new")?
@@ -200,8 +208,9 @@ test "transaction refuses pre-existing backup and refresh marker and preserves s
             qtx_begin(root, q)?
             let again: Option<()> = try qtx_begin(root, q)
             assert again.is_none()
-            qtx_test_push(root, q, 0, "")?
-            let record: Option<()> = try qtx_record(root, q, 1, State {})
+            let cache = QTxCache {}
+            qtx_test_push(root, q, 0, "", mut cache)?
+            let record: Option<()> = try qtx_record(root, q, 1, State {}, mut cache)
             assert record.is_none()
             qtx_rollback(root, q)?
             assert load(root, path, false)?.data == b"keep" && !qexists(root, ".pc/one")
@@ -209,10 +218,52 @@ test "transaction refuses pre-existing backup and refresh marker and preserves s
             if qdir(root, ".pc/next") { root.unlink_at_bytes(".pc/next", std.os.AT_REMOVEDIR)? }
         }
         qtx_begin(root, q)?
-        qtx_test_push(root, q, 0, "")?
+        let cache = QTxCache {}
+        qtx_test_push(root, q, 0, "", mut cache)?
         qtx_finish(root, q)?
         assert qdir(root, ".pc/one") && load(root, ".pc/applied-patches", false)?.data == b"one\n"
         assert !qexists(root, ".pc/.bquilt-journal")
+    }
+}
+
+test "transaction stops if the journal is edited or replaced between steps" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { names: [b"one", b"two", b"three"] }
+        qdb(root, q)?
+        let path = b".pc/.bquilt-journal"
+        for change in ["replace", "mode", "header", "body"] {
+            qtx_begin(root, q)?
+            let cache = QTxCache {}
+            for i in 0..2u64 {
+                qtx_record(root, q, i, State {}, mut cache)?
+                qpush_commit(root, q, i, State {}, "", true)?
+            }
+            let tx = qtx_read(root, q)?
+            assert tx.steps.len() == 2
+            if change == "replace" { let _ = qtx_publish(root, q, tx, false)? }
+            else {
+                let fd = root.open_at_bytes(path, std.os.O_WRONLY, 0)?
+                defer std.os.close_quiet(move fd)
+                if change == "mode" { std.os.fchmod(fd.borrow().raw_fd(), 0o644)? }
+                else {
+                    let (_, offset) = qtx_load(root, q)?
+                    let at = if change == "header" { 0u64 } else { offset + 8 }
+                    assert fd.pwrite(b"\x01", at)? == 1
+                }
+            }
+            let changed = load(root, path, false)?
+            let record: Option<()> = try qtx_record(root, q, 2, State {}, mut cache)
+            assert record.is_none() && cache.last.is_none()
+            assert load(root, path, false)?.data == changed.data
+            if change != "replace" { let _ = qtx_publish(root, q, tx, false)? }
+            qtx_rollback(root, q)?
+            assert !qexists(root, ".pc/one") && !qexists(root, ".pc/two")
+            assert !qexists(root, ".pc/applied-patches") && !qexists(root, path)
+        }
     }
 }
 
@@ -225,16 +276,17 @@ test "transaction rejects torn, foreign, symlinked and unsafe journals" {
         let q = Q { names: [b"one"] }
         qdb(root, q)?
         qtx_begin(root, q)?
-        qtx_test_push(root, q, 0, "--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@\n+new\n")?
+        let cache = QTxCache {}
+        qtx_test_push(root, q, 0, "--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@\n+new\n", mut cache)?
         let path = b".pc/.bquilt-journal"
         let tx = qtx_read(root, q)?
         for bad in ["../f", "patches/f", ".pc/.version", "/absolute", "", "a//b"] {
             tx.edits[0].path = bytes(bad)
-            qtx_publish(root, q, tx, false)?
+            let _ = qtx_publish(root, q, tx, false)?
             assert qtx_test_refused(root, q)
         }
         tx.edits[0].path = b"f"
-        qtx_publish(root, q, tx, false)?
+        let _ = qtx_publish(root, q, tx, false)?
         root.rename_at_bytes(path, root, "foreign")?
         save(root, path, read_image(root, "foreign", false)?, false, 4096, 0)?
         assert qtx_test_refused(root, q)
