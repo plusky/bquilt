@@ -386,7 +386,7 @@ priv fn save_group(root: std.os.DirFd, state: State, opt: Options, slot: u64, bt
         if file.image.exists && resolve_parent(root, file.path, true) is .Some(dir) {
             defer std.os.DirFd.close_quiet(move dir)
             let name = file.path[leaf_start(file.path)..]
-            replace_on_mount(dir, name, file.image, opt.buffer_size, slot, btrfs)?
+            replace_on_mount(dir, name, file.image, opt.buffer_size, slot, btrfs, .None)?
         } else {
             save(root, file.path, file.image, file.image.exists, opt.buffer_size, slot)?
         }

@@ -154,13 +154,18 @@ written in total. Replacing the list every time would write 500,500.
 advisory lock on the working directory. Other stack commands take a shared
 lock. Only `doctor` and `recover` allow a pending journal. Locking
 the directory lets `doctor` and `check` inspect an uninitialized tree
-without creating `.pc`. External tools must stay idle during a push.
+without creating `.pc`. Keep external tools idle until a transaction
+finishes or recovery completes.
 
 The serial push publishes a private [journal](../src/quilt/transaction_log.blood)
 before each `qpush_commit` and replaces the applied list atomically at
-each step. It records modes, content digests and absent paths. Recovery
+each step. It records modes, content digests and absent paths. New files
+can inherit different permissions in the work tree, the backup subtree
+and `.pc`. An empty probe in each relevant parent observes the effect
+of its default ACL and the process umask before the first write. Recovery
 [validates the whole plan](../src/quilt/transaction_check.blood) before
-restoring the first backup of each changed file. It keeps the backups
+restoring the first backup of each changed file. It sets modification
+times on staged regular files before replacing the targets. It keeps the backups
 until the original files and log are in place, so an interrupted
 [rollback](../src/quilt/transaction.blood) can resume. Rewriting the
 journal and log per patch costs more as the stack grows.

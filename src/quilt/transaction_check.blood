@@ -37,7 +37,7 @@ priv fn qtx_backups(root: std.os.DirFd, q: Q, tx: QTx, step: QTxStep, optional: 
 {
     let base = join_path(q.pc, q.names[step.index])
     qtx_absent(root, qcat(base, "~refresh", ""))?
-    let empty = qtx_stamp(Image { exists: true, mode: tx.creation })
+    let empty = qtx_stamp(Image { exists: true, mode: step.creation })
     let allowed: Map<Vec<u8>, bool> = Map.new()
     for edit in tx.edits[step.first..step.end] {
         let backup = join_path(base, edit.path)

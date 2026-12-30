@@ -12,7 +12,7 @@ test "a cloned undo image is independent of later writes" {
         let original = read_image(root, "f", false)?
         if !qpush_clone(root, "f", "undo/f", original)? {
             assert !qexists(root, "undo/f")
-            qpush_backup(root, "f", "undo/f", original)?
+            qpush_copy(root, "f", "undo/f", original, true)?
         }
         let fd = root.open_at_bytes("f", std.os.O_WRONLY, 0)?
         defer std.os.close_quiet(move fd)

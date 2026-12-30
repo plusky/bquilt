@@ -34,6 +34,15 @@ priv fn qtx_keep(root: std.os.DirFd, path: [u8]) -> u64
     0
 }
 
+// New directories inherit their nearest existing ancestor's default ACL.
+priv fn qtx_new_mode(root: std.os.DirFd, path: [u8], keep: u64) -> u32
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let dir = parent_dir(root, path[..path.find_byte(keep, path.len(), '/')], false)?
+    defer std.os.DirFd.close_quiet(move dir)
+    qtx_creation(dir)?
+}
+
 priv fn qtx_trim(root: std.os.DirFd, path: [u8], keep: u64)
     needs { std.os.Libc } fails { std.os.Errno }
 {
@@ -95,6 +104,7 @@ priv fn qtx_record(root: std.os.DirFd, q: Q, index: u64, state: State)
     let parents = qtx_keep(root, base)?
     if parents <= q.pc.len() { fail qtx_bad() }
     let keep = parents - q.pc.len() - 1
+    let creation = if keep == 0 { tx.creation } else { qtx_new_mode(root, base, parents)? }
     let log = join_path(q.pc, "applied-patches")
     if !qtx_matches(q, tx, load(root, log, false)?, index) { fail qtx_changed(log) }
     let first = tx.edits.len()
@@ -103,9 +113,10 @@ priv fn qtx_record(root: std.os.DirFd, q: Q, index: u64, state: State)
         qtarget(q, f.path)?
         let before = if f.existed { qtx_stamp(b.original) } else { qtx_stamp(Image {}) }
         if !qtx_equal(before, qtx_stamp(load(root, f.path, false)?)) { fail qtx_changed(f.path) }
+        let n = qtx_keep(root, f.path)?
         let after = qtx_stamp(f.image)
         if f.image.exists {
-            if after.mode == 0 { after.mode = tx.creation }
+            if after.mode == 0 { after.mode = qtx_new_mode(root, f.path, n)? }
             else if (after.mode & 0o170000) == 0o120000 {
                 if f.image.data.is_empty() || f.image.data.contains(0) { fail qtx_changed(f.path) }
                 after.mode = 0o120777
@@ -114,10 +125,9 @@ priv fn qtx_record(root: std.os.DirFd, q: Q, index: u64, state: State)
         if !qtx_valid_mode(before.mode) || !qtx_valid_mode(after.mode) {
             fail Problem { message: "Cannot preserve file mode for rollback", path: f.path.clone() }
         }
-        let n = qtx_keep(root, f.path)?
         qtx_add(q, mut tx, QTxEdit { path: f.path.clone(), keep: n, before, after, index })?
     }
-    tx.steps.push(QTxStep { index, keep, first, end: tx.edits.len() })
+    tx.steps.push(QTxStep { index, keep, creation, first, end: tx.edits.len() })
     qtx_publish(root, q, tx, false)?
 }
 
@@ -141,7 +151,7 @@ priv fn qtx_restore(root: std.os.DirFd, q: Q, tx: QTx, ids: [u64])
         let backup = qbackup(q, q.names[e.index], e.path)
         let original = read_image(root, backup, false)?
         if !qtx_equal(qtx_stamp(original), e.before) { fail qtx_changed(backup) }
-        save(root, e.path, original, false, 65536, 0)?
+        qpush_copy(root, backup, e.path, original, false)?
     }
 }
 

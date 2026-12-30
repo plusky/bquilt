@@ -28,18 +28,25 @@ test "transaction recovery restores the entire push after reloading the advanced
         qmkdir(root, "existing")?
         qput(root, "empty", "")?
         save(root, "a", Image { exists: true, mode: 0o100751, data: b"start\n" }, true, 4096, 0)?
+        let stamp = std.os.Timespec { sec: 1600000000, nsec: 123456789 }
+        let fd = root.open_at_bytes("a", std.os.O_WRONLY | std.os.O_CLOEXEC, 0)?
+        defer std.os.close_quiet(move fd)
+        std.os.futimens(fd.borrow().raw_fd(), std.os.FileTimes { access: stamp, modified: stamp })?
         root.link_at_bytes("a", root, "other", 0)?
         save(root, "link", Image { exists: true, mode: 0o120000, data: b"../\xff" }, true, 4096, 0)?
         qtx_begin(root, q)?
         qtx_test_push(root, q, 1, b"--- a/a\n+++ b/a\n@@ -1 +1 @@\n-start\n+middle\n--- /dev/null\n+++ b/existing/sub/\xff\n@@ -0,0 +1 @@\n+new\n--- a/empty\n+++ b/empty\n@@ -0,0 +1 @@\n+filled\n")?
         qtx_test_push(root, q, 2, "diff --git a/a b/a\nold mode 100751\nnew mode 100644\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-middle\n+last\ndiff --git a/link b/moved\nrename from link\nrename to moved\nindex 0000000..1111111 120000\n")?
         assert load(root, "a", false)?.data == b"last\n" && !qexists(root, "link")
+        assert load(root, "other", false)?.data == b"start\n"
         let fresh = Q { pc: b"metadata/pc" }
         qload(root, mut fresh, "pop")?
         assert fresh.applied.len() == 3
         qtx_rollback(root, fresh)?
         let a = load(root, "a", false)?
         assert a.data == b"start\n" && a.mode == 0o100751 && load(root, "other", false)?.data == a.data
+        let modified = std.sys.stat_mtime(root.fstatat_bytes("a", 0)?)
+        assert modified.sec == stamp.sec && modified.nsec == stamp.nsec
         let link = load(root, "link", false)?
         assert link.data == b"../\xff" && link.mode == 0o120777 && !qexists(root, "moved")
         assert qdir(root, "existing") && !qexists(root, "existing/sub")
@@ -47,6 +54,30 @@ test "transaction recovery restores the entire push after reloading the advanced
         assert load(root, "metadata/pc/applied-patches", false)?.data == b"# preserve\nold"
         assert load(root, "metadata/pc/old/a", false)?.data == b"earlier\n"
         assert !qexists(root, "metadata/pc/group") && !qexists(root, "metadata/pc/.bquilt-journal")
+    }
+}
+
+test "transaction records new targets using their own directory's creation mode" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q { names: [b"one"] }
+        qdb(root, q)?
+        qput(root, "sub/probe", "")?
+        let mode = read_image(root, "sub/probe", false)?.mode
+        qtx_begin(root, q)?
+        let tx = qtx_read(root, q)?
+        // Simulate a different default ACL under .pc without requiring setfacl.
+        tx.creation = if mode == 0o100600 { 0o100644 } else { 0o100600 }
+        qtx_publish(root, q, tx, false)?
+        let src = b"--- /dev/null\n+++ b/sub/nested/f\n@@ -0,0 +1 @@\n+new\n"
+        let state = qpush_stage(root, q, qparse(src, 1)?, src, false, QPush {})?
+        qtx_record(root, q, 0, state)?
+        assert qtx_read(root, q)?.edits[0].after.mode == mode
+        assert !qexists(root, "sub/nested")
+        qtx_rollback(root, q)?
     }
 }
 

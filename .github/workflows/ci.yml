@@ -182,10 +182,13 @@ jobs:
           ../quilt pop -a
           printf 'bad.patch\n' >> patches/series
           printf '%s\n' '--- a/file' '+++ b/file' '@@ -1 +1 @@' '-missing' '+oops' > patches/bad.patch
+          touch -d @1600000000 file
           if ../bquilt push -a --transactional; then exit 1; fi
           [[ ! -e .pc/.bquilt-journal && ! -s .pc/applied-patches ]]
+          [[ $(stat -c %Y file) == 1600000000 ]]
           printf 'before\n' | cmp - file
           ../quilt push --transactional 2
+          [[ ! -e .pc/.bquilt-journal ]]
           printf 'updated\n' | cmp - file
           printf 'other.patch\n' >> patches/series
           printf '%s\n' '--- /dev/null' '+++ b/other' '@@ -0,0 +1 @@' '+new' > patches/other.patch

@@ -47,18 +47,17 @@ priv fn qpush_reflink(move fd: std.os.Fd, input: std.os.Fd, st: std.sys.CStat, o
     true
 }
 
-priv fn qpush_backup(root: std.os.DirFd, path: [u8], backup: [u8], original: Image)
+priv fn qpush_copy(root: std.os.DirFd, src: [u8], dest: [u8], original: Image, create_dirs: bool)
     needs { std.os.Libc, Posix } fails { std.os.Errno }
 {
-    save(root, backup, original, true, 65536, 0)?
-    if (original.mode & 0o170000) != 0o100000 { return }
-    let st = root.fstatat_bytes(path, std.os.AT_SYMLINK_NOFOLLOW)?
-    let dir = parent_dir(root, backup, false)?
+    let times: Option<std.os.FileTimes> = .None
+    if (original.mode & 0o170000) == 0o100000 {
+        let .Some(st) = edit_stat(root, src)? else { fail std.os.Errno { code: std.os.ENOENT } }
+        times = .Some(edit_times(st))
+    }
+    let dir = image_parent(root, dest, create_dirs)?
     defer std.os.DirFd.close_quiet(move dir)
-    let fd = dir.open_at_bytes(backup[leaf_start(backup)..], std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow() | std.os.O_NONBLOCK, 0)?
-    defer std.os.close_quiet(move fd)
-    let times = std.os.FileTimes { access: std.sys.stat_atime(st), modified: std.sys.stat_mtime(st) }
-    std.os.futimens(fd.borrow().raw_fd(), times)?
+    replace_on_mount(dir, dest[leaf_start(dest)..], original, 65536, 0, on_btrfs(dir), times)?
 }
 
 priv fn qpush_undo(root: std.os.DirFd, state: State, count: u64, directory: [u8]) -> bool needs { std.os.Libc, Posix } {
@@ -122,7 +121,7 @@ priv fn qpush_commit(root: std.os.DirFd, q: Q, index: u64, state: State, directo
         let path = state.files[b.file].path
         let backup = join_path(base, path)
         if transactional && qpush_clone(root, path, backup, b.original)? { continue }
-        qpush_backup(root, path, backup, b.original)?
+        qpush_copy(root, path, backup, b.original, true)?
     }
     for b in state.backups {
         let f = state.files[b.file]
@@ -261,7 +260,10 @@ priv fn q_push(root: std.os.DirFd, q: Q, cmd: [u8], args: [Vec<u8>]) -> u8
         let ok = qpush_serial(root, q, cmd, start, last, opt)?
         if opt.transactional {
             if ok { qtx_finish(root, q)? }
-            else { qtx_rollback(root, q)? }
+            else {
+                errdefer { qerr("Rollback incomplete; run 'bquilt recover'\n") ?? {} }
+                qtx_rollback(root, q)?
+            }
         }
         if !ok { return 1 }
     }
