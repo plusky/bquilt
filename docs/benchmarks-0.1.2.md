@@ -516,6 +516,90 @@ because the medians do not preserve the pairing between runs.
 All these kernel and ARM64 stress tests are separate from the 40
 release configurations.
 
+#### Btrfs tree locks and large writes
+
+We tested whether spreading large writes among metadata operations
+would reduce contention on eight x86_64 cores. One of four writers
+preferred runs containing an existing regular file whose replacement
+exceeded 64 KiB. Only single-file groups could give a run priority.
+The other three writers preferred the remaining runs. Each writer
+could drain either queue. The trial kept each file's temporary slot
+and the original order for reporting errors.
+
+| Build | Elapsed (s) | p90 (s) | vs control | vs 0.1.2 | vs 0.1.1 | vs rapidquilt |
+|---|---:|---:|---:|---:|---:|---:|
+| Published 0.1.2 | 1.600 (1.433–1.675) | 1.659 | 5/12 | — | 10/12 | 10/12 |
+| Published 0.1.1 | 1.616 (1.527–1.707) | 1.680 | 2/12 | 2/12 | — | 10/12 |
+| Unchanged cross-build | 1.557 (1.462–1.650) | 1.644 | — | 7/12 | 10/12 | 12/12 |
+| One writer per directory | 1.462 (1.404–1.582) | 1.571 | 10/12 | 11/12 | 12/12 | 12/12 |
+| Separate large writes | 1.530 (1.455–1.691) | 1.631 | 7/12 | 5/12 | 9/12 | 11/12 |
+| rapidquilt | 1.701 (1.575–1.784) | 1.764 | 0/12 | 2/12 | 2/12 | — |
+
+**We kept the existing scheduler.** In 12 uninstrumented rounds the
+trial lowered the control's median by 27.5 ms and p90 by 13.6 ms, but
+won only 7/12 pairs. It needed 10 wins to advance. The directory
+scheduler was fastest in this session. Its three results against the
+same control were 12/12, 6/12 and 10/12. The middle result was the
+independent confirmation, so the improvement remains unconfirmed.
+
+Published 0.1.2 lost to rapidquilt by 10.5 and 4.6 ms in rounds 3
+and 11. Across the seven six-program comparisons on eight-worker
+Btrfs, published 0.1.2 beat rapidquilt in **79/84** rounds.
+
+The trial spread out large replacements as intended. We traced the
+control, the directory scheduler and the trial in all six orders.
+In each of the 18 pushes, 1,914 of 24,766 regular file replacements
+exceeded 64 KiB. We timed each from temporary file creation through
+cleanup, then counted only intervals with four replacements in progress.
+Within those intervals, the time with at least two large replacements
+fell in all six pairs, from a median of 69.1 ms for the control to
+17.7 ms for the trial. Time with exactly one rose from 309 to 417 ms.
+This did not consistently shorten the push.
+
+We profiled saving in two separate sets of 34 pushes. Each set included
+four rounds with the control, both releases and rapidquilt, then six
+rounds with the control, the directory scheduler and the new trial.
+For lock and writeback counts, we used the first and last counter
+snapshots fully inside each save phase. The median sampling interval
+was 10.3 ms with tracepoints and 15.9 ms without. Save times came
+from the phase markers and peak RSS covered the whole push.
+
+- **Tree locks.** We counted Btrfs read and write lock acquisitions
+  by the push process and its descendants using Linux tracepoints.
+  At a threshold of 100 µs, the median count was 143 for published
+  0.1.2 and 11,439 for rapidquilt. In the six trial rounds, the
+  medians were 110 for the control and 128 for the trial. Latency includes
+  scheduling delays. These counts cannot tell us how long a thread
+  held a lock.
+- **Writeback.** No push task reported a `balance_dirty_pages` or
+  `writeback_wait` event in the tracepoint runs. In the other 34 pushes,
+  the host wrote 137–345 MiB of pages during saving. The first
+  sample after exit still showed 230–555 MiB in writeback. These
+  host-wide counters include unrelated work. With this lighter sampling,
+  the trial finished saving sooner in 3/6 pairs and used less peak
+  memory in 2/6 (median 1,094 vs 1,089 MiB for the control).
+
+The probes affected the workload. Median save time for published 0.1.2
+was 1.834 s with tracepoints and 1.213 s with lighter sampling. We
+observed 513 pages swapped out on the host during one 0.1.1 tracepoint
+run and no swap activity during the uninstrumented pushes. All 158
+kernel pushes passed the output checks. Only the 72 uninstrumented
+pushes contributed to the table.
+
+On ARM64 Btrfs, we tested the cutoff separately with eight workers.
+One patch changed the first line of 1,024 files across 32 directories,
+each file linked to a separate original. We varied the size of 256
+of those files by one byte. We alternated which size ran first and
+rotated the trial, control, both releases and rapidquilt through
+each position twice per size. All 100 pushes passed the output checks.
+
+At 65,536 bytes no run qualified for priority, yet the trial beat the
+control 6/10 times (median 286 vs 310 ms). At 65,537 bytes it won 3/10
+(299 vs 286 ms). Published 0.1.2 beat rapidquilt in 7/10 and 8/10
+rounds respectively. The extra byte can also change the number of
+pages and write calls, so compare builds at the same size. These
+experiments are separate from the 40 release configurations.
+
 ## Synthetic series
 
 This [2,000-patch series](benchmarks.md#generating-the-synthetic-series)
