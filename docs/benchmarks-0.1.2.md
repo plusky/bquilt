@@ -210,7 +210,7 @@ We cross-built the trials and an unchanged 0.1.2 control with the same
 Blood settings as above, Clang 21.1.8 and Zig 0.12.0. Use this control
 to isolate each change. The published executable came from native CI.
 
-Both six-program comparisons used the same cross-built control (SHA-256
+All three six-program comparisons used the same control (SHA-256
 `451ada5c960eb5563d3c223b2f48eaa45b8885ba3948c06b9ab6724b51e432d0`).
 In each block of six rounds every program ran once in each position and
 immediately preceded each other program once within rounds.
@@ -345,6 +345,54 @@ exit was shorter in every pair (median saving 39.5 ms). The preceding
 interval from `Saving` to `.pc` creation took a median 47.0 ms longer.
 These are paired differences. The trial won only 6/12 complete pushes
 against the control. We kept the original save path.
+
+#### Freeing buffers without trimming the heap
+
+We reused the previous table's “Free buffers during saving” binary
+and built a second version with just the explicit heap trim removed.
+Both trials free completed file buffers while the writers handle the
+last quarter of runs. We repeated the eight-worker x86_64 Btrfs test
+for 12 uninstrumented rounds on fresh hard-linked trees.
+
+| Build | Elapsed (s) | p90 (s) | vs control | vs 0.1.2 | vs rapidquilt |
+|---|---:|---:|---:|---:|---:|
+| Published 0.1.2 | 1.553 (1.417–1.621) | 1.615 | 3/12 | — | 11/12 |
+| Published 0.1.1 | 1.596 (1.514–1.706) | 1.688 | 1/12 | 3/12 | 7/12 |
+| Unchanged cross-build | 1.514 (1.464–1.607) | 1.544 | — | 9/12 | 12/12 |
+| Free early and trim | 1.452 (1.390–1.619) | 1.591 | 9/12 | 10/12 | 11/12 |
+| Free early without trimming | 1.511 (1.398–1.653) | 1.599 | 6/12 | 7/12 | 12/12 |
+| rapidquilt | 1.649 (1.519–1.692) | 1.673 | 0/12 | 1/12 | — |
+
+Both the unchanged control and the trial without trimming beat
+rapidquilt in every round. Published 0.1.2 lost round 2 by 42.3 ms,
+again when rapidquilt recorded its fastest time of the session.
+The trial without trimming beat the one with trimming in 2/12 rounds.
+Neither trial reached 10 wins against the control, and both had a
+higher p90. Published 0.1.2 now had a 39.0 ms higher median than the
+cross-build, reversing the order seen in both earlier sessions.
+
+We then timed the control and both trials with the separate observer
+in all six orders twice. Median paired differences (without trim
+minus with trim) were −39.8 ms from `Saving` to `.pc` creation
+(shorter in 10/12 rounds) and +36.1 ms from there to exit (longer
+in all 12). At the `.pc` notification, the observer read `/proc` and
+found median anonymous resident memory of 1,087 MiB without trimming
+and 347 MiB with it.
+
+The whole push without trimming won 7/12 observed rounds against the
+trimming build. The median paired difference went from +39.5 ms in
+the uninstrumented rounds to −4.8 ms under observation. The phase
+measurements cannot explain this reversal across runs.
+
+Six separate Linux profiles per build showed the same trade-off.
+Removing the trim shortened `Saving` to `Arena` by a paired median
+39.8 ms and lengthened `Arena` to exit by 37.6 ms. In four additional
+traced pairs, the trim itself took a median 87.4 ms. Writers completed
+1,283–1,578 file exchanges during each call. That overlap means the
+call duration alone cannot tell us how much time trimming added.
+
+All 134 pushes in this session passed the main comparison's output
+checks.
 
 ## Synthetic series
 
