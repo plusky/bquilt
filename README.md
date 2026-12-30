@@ -335,10 +335,11 @@ counts, CPU placement, ranges, memory, faults, context switches and
   replace the following line or panic.
 - A reverse rename moves the file back to its original name. If neither
   name exists, bquilt reports a missing source and leaves both names absent.
-- A rename to a new path writes the destination before removing the
-  source. For a reused path, bquilt keeps the original inode available
-  for rollback. rapidquilt can lose the source on a failed destination
-  write, even with backups requested.
+- Rapid push writes a new rename destination before removing the source.
+  If several existing paths change, bquilt needs permission to create
+  temporary hard links so it can restore the original inodes on failure.
+  rapidquilt can lose the source on a failed destination write, even
+  with backups requested.
 - If a reverse edit removes a newline, the next patch sees the joined line
   even when both edits run in a single push. rapidquilt can retain the old
   line boundary until the file is reopened.

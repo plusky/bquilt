@@ -439,8 +439,51 @@ priv fn save_workers(states: [State], limit: u64) -> u64 {
     limit
 }
 
+priv fn save_owners(states: [State], strips: u64, runs: [(u64, u64)]) -> Vec<u64>
+    needs { std.sys.Random } fails { std.sys.IoError }
+{
+    let seen: std.SecureMap<Vec<u8>, u64> = std.SecureMap.new()?
+    let owners: Vec<u64> = Vec.with_capacity(runs.len())
+    for j in 0..runs.len() {
+        owners.push(j)
+        // Longer runs have one parent. A singleton rename can join several parents.
+        let i = save_index(states.len(), strips, runs[j].0)
+        for file in states[i].files {
+            let parent = file.path[..leaf_start(file.path)]
+            if seen.index_of_slice_opt(parent) is .Some(pos) {
+                let a = leader(mut owners, seen.values_view()[pos])
+                let b = leader(mut owners, j)
+                owners[std.num.max(a, b)] = std.num.min(a, b)
+            } else {
+                seen.insert(bytes(parent), j)
+            }
+        }
+    }
+    owners
+}
+
+priv fn save_lanes(states: [State], strips: u64, runs: [(u64, u64)]) -> Vec<Vec<u64>>
+    needs { std.sys.Random }
+{
+    // Lack of a map seed must not introduce a new save error.
+    let owners = save_owners(states, strips, runs) catch {
+        std.sys.IoError { .. } => Vec.filled(runs.len(), 0u64),
+    }
+    let slot = Vec.filled(runs.len(), 0u64)
+    let lanes: Vec<Vec<u64>> = []
+    for j in 0..runs.len() {
+        let id = leader(mut owners, j)
+        if id == j {
+            slot[id] = lanes.len()
+            lanes.push([])
+        }
+        lanes[slot[id]].push(j)
+    }
+    lanes
+}
+
 priv fn save_states(root: std.os.DirFd, states: [State], entries: [Entry], opt: Options, failed: bool)
-    needs { std.os.Libc, Posix, std.sys.Stdio, std.tasks.Tasks } fails { std.os.Errno, std.sys.IoError }
+    needs { std.os.Libc, Posix, std.sys.Stdio, std.tasks.Tasks, std.sys.Random } fails { std.os.Errno, std.sys.IoError }
 {
     if !opt.quiet { std.sys.Stdio.write_out("Saving modified files...\n")? }
     if opt.verbose >= 2 {
@@ -459,16 +502,24 @@ priv fn save_states(root: std.os.DirFd, states: [State], entries: [Entry], opt: 
     let limit = std.num.min(opt.threads, if btrfs { 4 } else { 64 })
     let strips = std.num.min(states.len(), if limit == 1 { 1u64 } else { limit * 8 })
     let writers = save_workers(states, limit)
-    if btrfs && writers > 1 && !failed && states.len() > strips {
-        let runs = btrfs_runs(states, strips)
-        let writes = std.tasks.for_n_bounded(runs.len(), writers) { j =>
-            let (k, count) = runs[j]
-            let start = save_index(states.len(), strips, k)
+    if btrfs && writers > 1 {
+        let runs: Vec<(u64, u64)> = []
+        if !failed && states.len() > strips {
+            runs = btrfs_runs(states, strips)
+        } else {
+            for k in 0..states.len() { runs.push((k, 1)) }
+        }
+        let lanes = save_lanes(states, strips, runs)
+        let writes = std.tasks.for_n_bounded(lanes.len(), writers) { lane =>
             let first = (states.len(), 0i32)
-            for offset in 0..count {
-                let i = start + offset
-                if (try save_group(root, states[i], opt, i, true)) is .Err(e) && first.0 == states.len() {
-                    first = (k + offset * strips, e.code)
+            for j in lanes[lane] {
+                let (k, count) = runs[j]
+                let start = save_index(states.len(), strips, k)
+                for offset in 0..count {
+                    let i = start + offset
+                    if (try save_group(root, states[i], opt, i, true)) is .Err(e) && k + offset * strips < first.0 {
+                        first = (k + offset * strips, e.code)
+                    }
                 }
             }
             first
@@ -557,6 +608,7 @@ priv fn apply_batch(root: std.os.DirFd, mut item: BatchFile, batch: [Parsed], ar
 {
     let lines = std.mem.take(mut item.lines)
     let edits = std.mem.replace(mut item.edits, Edits {})
+    if opt.threads > 1 { edits.enabled = item.actions.len() > 1 }
     for a in item.actions {
         let i = offset + a.index
         let parsed = batch[a.index]
@@ -571,7 +623,9 @@ priv fn apply_batch(root: std.os.DirFd, mut item: BatchFile, batch: [Parsed], ar
         if item.state.failed != std.u64.MAX { break }
     }
     if !lines.is_empty() && offset + batch.len() < entries.len() { item.lines = move lines }
-    item.edits = move edits
+    // Keep repeated copies off the hot path and finish on the worker that owns the pieces.
+    if opt.threads == 1 { item.edits = move edits }
+    else if !edits.pieces.is_empty() { materialize(mut item.state.files[0].image.data, mut edits) }
     item.actions.clear()
 }
 
@@ -773,7 +827,7 @@ priv fn push(root: std.os.DirFd, entries: [Entry], mut applied: Image, opt: Opti
 
 priv fn finish_push(root: std.os.DirFd, entries: [Entry], mut applied: Image, opt: Options,
                     states: [State], limit: u64, stats: (u64, u64)) -> bool
-    needs { std.os.Libc, Posix, std.tasks.Tasks, std.sys.Stdio }
+    needs { std.os.Libc, Posix, std.tasks.Tasks, std.sys.Stdio, std.sys.Random }
     fails { std.os.Errno, std.sys.IoError }
 {
     for state in states {
