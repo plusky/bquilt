@@ -148,6 +148,9 @@ Compressed input has a 256 MiB decompressed limit. Other compression
 formats require a separate decompressor and cannot be inspected this way.
 `doctor` checks metadata and backup paths without replaying the patches.
 It refuses linked patch directories, including those from `setup`.
+If a file in the working root looks like an interrupted write, `doctor`
+may read the whole series to see whether a patch targets that name.
+Inspect any `interrupted_operation` finding before removing a file.
 
 `doctor --json` writes a single object to stdout and exits with status 1
 on findings. `summary` gives `healthy`, the number of `findings`, the

@@ -37,6 +37,8 @@ on the behavior of a particular version.
   Successful quilt pushes still produce version 2 stacks.
   Leave GNU quilt idle during reordering and until any interrupted
   transaction has been recovered. It ignores bquilt's lock and journal.
+  If you tested a development build, finish recovery with the build that
+  created the journal. The format changed during 0.1.4 development.
   Both bquilt workflows reserve `.bquilt-journal` as a top-level patch
   name or directory. Rename any such patch with GNU quilt before switching.
 - On Linux, Git's `120000` symlink mode and the reported `120777`
@@ -80,7 +82,7 @@ on the behavior of a particular version.
 
 We tested the Linux binaries on ARM64 natively and x86_64 under QEMU.
 GNU quilt 0.69 (`cf91eb1`) passed all 1,371 command checks in 60 suites.
-Each bquilt 0.1.3 executable passed **1,367/1,371** checks and **59/60**
+Each bquilt 0.1.4 executable passed **1,367/1,371** checks and **59/60**
 suites. The unmodified runner reports four failures in `delete.test`
 for a single failed pop:
 
@@ -94,8 +96,16 @@ for a single failed pop:
 Separate recovery tests check the working files, backups and applied log
 after failure and retry. Both implementations passed all 38 checks in the
 optional GNU `patch-wrapper.test`, using GNU's wrapper for that test.
-The disabled `basedir.no-test` is outside those totals. Run separately,
-it passed 14/14 checks with bquilt and 13/14 with GNU quilt.
+The disabled `basedir.no-test` is outside those totals. Both bquilt
+0.1.4 executables passed 14/14 checks. We last ran this test with
+GNU quilt in the 0.1.3 comparison, when it passed 13/14.
+
+On each architecture we also ran 2,100 generated push/pop cases and
+16 mixed GNU quilt and bquilt stacks. A separate check interrupted
+`push --transactional`, verified that recovery refused to overwrite a
+subsequent edit, recovered the original prefix and popped it with GNU
+quilt. We also pushed the longer prefix after `reorder --apply` and
+popped it with GNU quilt.
 
 The [rapidquilt fixtures](https://github.com/openSUSE/rapidquilt/tree/3f0242a/testdata)
 cover 15 parsing cases, 59 application cases and 13 series. All 87 passed
@@ -110,16 +120,26 @@ tests on that reference checkout.
 
 ## Blood verification
 
-For 0.1.3 we ran 228 tests in development, release and guarded builds
-on each architecture. Five guarded properties each passed 1,024 cases.
-On ARM64 all 228 tests also passed with AddressSanitizer and again with
-UndefinedBehaviorSanitizer. ThreadSanitizer covered 30 targeted tests.
+For 0.1.4, [CI](https://github.com/plusky/bquilt/actions/runs/52785778223)
+ran 287 tests in development, release and guarded builds on each
+architecture. On ARM64 five guarded properties each passed 1,024 cases.
+All 287 tests also passed there in guarded release builds
+with guards on either side of the allocation, with AddressSanitizer
+and with UndefinedBehaviorSanitizer. ThreadSanitizer covered 35 targeted
+tests.
+
+On ARM64 we compared 256 reversible pushes on Btrfs and tmpfs and
+checked 24 reorderings against an independent model and GNU quilt.
+We interrupted transactional push at 68 points and recovery at 40,
+then checked the restored stack. Separate tests exercised inherited
+permissions, modification times, interrupted temporary files and the
+fallback when the filesystem cannot create unnamed probe files.
 
 The [CPU map tests](../src/rapid/placement_tests.blood) run without a
-specific cache topology. Separately, we traced the ARM64 binary in 24
-cases with synthetic sysfs data, including missing topology, SMT siblings,
-small worker pools and denied affinity calls. Three additional tests
-checked that a writer rejects a wider mask, restores its original mask
+specific cache topology. We last ran the ARM64 trace tests for 0.1.3.
+The 24 cases used synthetic sysfs data to cover missing topology,
+SMT siblings, small worker pools and denied affinity calls. Three additional
+tests checked that a writer rejects a wider mask, restores its original mask
 and respects an intervening change. See [writer placement](architecture.md#placing-btrfs-writers)
 for the conditions and limits.
 

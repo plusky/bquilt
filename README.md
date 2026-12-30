@@ -104,14 +104,25 @@ See the [CLI guide](docs/cli.md) or run `bquilt --help`.
 
 ## Benchmarks
 
-bquilt 0.1.3 took less time by median than rapidquilt 0.7.1 in **40/40
-configurations** on x86_64 and ARM64. It won **167/168 pairs**, losing
-one by 2.6 ms on XFS. Median peak memory was **37–59% lower** across
-22 separate kernel comparisons.
+In rapid mode, bquilt 0.1.4 finished sooner than rapidquilt 0.7.1 in
+**168/168 pairs** on x86_64 and ARM64. Median time was **2.7–56.8%
+lower** across 40 configurations. On the kernel series, median peak
+RSS was **37–59% lower**. Six 64-worker cases on x86_64 used more CPU.
 
 On eight AMD EPYC cores and Btrfs, applying 67,062 Linux 6.4 patches
-took 1.34 s with bquilt and 1.59 s with rapidquilt. See the
-[timings, CPU costs and reproduction instructions](docs/benchmarks-0.1.3.md).
+took 1.30 s with bquilt and 1.55 s with rapidquilt. A separate repeat
+showed little change from bquilt 0.1.3. See the
+[timings, resource use and reproduction instructions](docs/benchmarks-0.1.4.md).
+
+For [reversible stacks](docs/benchmarks-0.1.4.md#reversible-quilt-stacks),
+`--threads 8` cut median push time by 5–8% on 512 independent patches.
+The serial default was faster for repeated edits to the same files
+and for the series with 112 hunks per patch. `--transactional` took
+2.0–3.8 times as long as serial push.
+
+Across 714 commands in the GNU quilt test suite on ARM64, bquilt used
+6.3% less CPU than 0.1.3 and incurred 3.2% fewer minor page faults.
+Most savings came from [handling small additions and deletions in process](docs/benchmarks-0.1.4.md#diff-and-refresh).
 
 ## Architecture
 
@@ -119,8 +130,8 @@ Suppose 20 patches each change a few lines of the same large file.
 Rapid mode can keep the unchanged parts as byte ranges, collect the
 replacement text and write the final file once. While one worker
 handles those 20 edits in order, others can work on unrelated files.
-Quilt mode needs all 20 versions for `pop`, so it parallelizes the
-preparation and saves each patch in order.
+Quilt mode saves all 20 versions in order for `pop`. With `--threads`,
+workers can prepare independent patches in parallel.
 
 The fastest way to apply patches can be a poor way to write them.
 On Btrfs, several writers renaming files in one directory compete for
