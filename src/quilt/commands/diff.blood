@@ -448,8 +448,63 @@ priv fn qd_base() -> Vec<u8> needs { std.os.Libc, std.sys.Process } fails { Prob
     bytes(path[leaf_start(path)..])
 }
 
+priv fn qd_system_diff(root: std.os.DirFd) -> bool needs { std.os.Libc, std.sys.Env } {
+    if std.os.env_bytes("POSIXLY_CORRECT").is_some() || !qenv("DIFF_OPTIONS").is_empty() ||
+       !qenv("LANGUAGE").is_empty() { return false }
+    // The missing-newline marker can be translated.
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        let locale = qenv(key)
+        if locale.is_empty() { continue }
+        if !std.bytes.eq(locale, "C") && !std.bytes.eq(locale, "POSIX") &&
+           !std.bytes.eq(locale, "C.UTF-8") && !std.bytes.eq(locale, "C.utf8") { return false }
+        break
+    }
+    let path = qenv("PATH")
+    let at: u64 = 0
+    while at <= path.len() {
+        let end = path.view_of().find_byte(at, path.len(), ':')
+        let name = if end == at { bytes("diff") } else { join_path(path[at..end], "diff") }
+        if root.access_bytes(name, std.os.X_OK) { return std.bytes.eq(name, "/usr/bin/diff") }
+        at = end + 1
+    }
+    false
+}
+
+priv fn qd_one_sided(root: std.os.DirFd, old: [u8], new: [u8], a: [u8], b: [u8]) -> Option<QResult>
+    needs { std.os.Libc, Posix, std.sys.Env }
+{
+    let add = std.bytes.eq(old, "/dev/null")
+    if add == std.bytes.eq(new, "/dev/null") || !qd_system_diff(root) { return .None }
+    let path = if add { new } else { old }
+    // Bound the speculative read even for large binary files.
+    let size = qd_size(root, path) ?? { return .None }
+    if size > 1048576 { return .None }
+    let image = read_image(root, path, false) ?? { return .None }
+    if image.mode & 0o170000 != 0o100000 || image.data.contains(0) { return .None }
+    let data = image.data.view_of()
+    if data.len() == 0 { return .Some(QResult {}) }
+    let lines = std.bytes.count_byte(data, '\n') + (if data.ends_with("\n") { 0u64 } else { 1u64 })
+    let out: Vec<u8> = Vec.with_capacity(data.len() + lines + a.len() + b.len() + 64)
+    out.push_str("--- ")
+    out.push_bytes(a)
+    out.push_str("\n+++ ")
+    out.push_bytes(b)
+    out.push_str("\n@@ -")
+    qreject_range(mut out, 0, if add { 0 } else { lines })
+    out.push_str(" +")
+    qreject_range(mut out, 0, if add { lines } else { 0 })
+    out.push_str(" @@\n")
+    let at: u64 = 0
+    while at < data.len() {
+        let end = line_end(data, at)
+        write_line(mut out, if add { '+' } else { '-' }, data[at..end])
+        at = end
+    }
+    .Some(QResult { code: 1, out })
+}
+
 priv fn qd_diff(root: std.os.DirFd, o: QDiffOptions, base: [u8], pair: QDiffPair) -> QResult
-    needs { std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Env }
+    needs { std.os.Libc, Posix, std.sys.Process, std.sys.Stdio, std.sys.Env }
     fails { Problem, std.os.Errno, std.sys.IoError }
 {
     let old = qd_input(root, if o.reverse { pair.new } else { pair.old }, !(o.refresh && pair.existed))?
@@ -474,17 +529,25 @@ priv fn qd_diff(root: std.os.DirFd, o: QDiffOptions, base: [u8], pair: QDiffPair
     let orig = if ab { join_path("a", file) }
         else if !zero { qcat(base, ".orig/", file) }
         else if std.bytes.eq(new, "/dev/null") { bytes(file) } else { qcat(file, ".orig", "") }
-    let argv: Vec<Vec<u8>> = [b"diff"]
-    qd_words(mut argv, qenv("QUILT_DIFF_OPTS"))
-    argv.push(o.format.clone())
-    argv.push(b"--label")
-    argv.push(qd_label(orig, old, o.timestamps)?)
-    argv.push(b"--label")
-    argv.push(qd_label(index, new, o.timestamps)?)
-    argv.push(b"--")
-    argv.push(move old)
-    argv.push(new.clone())
-    let result = qexec(argv, "")?
+    let opts = qenv("QUILT_DIFF_OPTS")
+    let a = qd_label(orig, old, o.timestamps)?
+    let b = qd_label(index, new, o.timestamps)?
+    let simple: Option<QResult> = if opts.is_empty() && std.bytes.eq(o.format, "-u") {
+        qd_one_sided(root, old, new, a, b)
+    } else { .None }
+    let result = simple ?? {
+        let argv: Vec<Vec<u8>> = [b"diff"]
+        qd_words(mut argv, opts)
+        argv.push(o.format.clone())
+        argv.push(b"--label")
+        argv.push(move a)
+        argv.push(b"--label")
+        argv.push(move b)
+        argv.push(b"--")
+        argv.push(move old)
+        argv.push(new.clone())
+        qexec(argv, "")?
+    }
     if !result.err.is_empty() { qerr(result.err)? }
     let line = result.out[..line_end(result.out, 0)]
     let binary = (line.starts_with("Binary files ") || line.starts_with("Files ")) && line.ends_with(" differ\n")

@@ -101,6 +101,13 @@ the working files. It updates the applied list last. If a write fails,
 the backups to recover prior contents. `diff` and `refresh` use the
 same history to distinguish edits to different patches.
 
+Adding or deleting a text file needs just one unified diff hunk. For
+files up to 1 MiB, [`diff` and `refresh`](../src/quilt/commands/diff.blood)
+can write it directly using the same labels and line endings. This saves
+one process per file. Other formats, custom options or tools, translated
+diagnostics, binary data and two-sided comparisons still use external
+`diff`.
+
 When a command needs to reconstruct a file, `qseries_options` interprets
 the series entry, `qparse` handles quilt's additional patch formats, and
 `qapply_file` applies the change. Keep replay and push consistent when

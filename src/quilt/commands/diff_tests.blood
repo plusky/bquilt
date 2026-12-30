@@ -478,6 +478,32 @@ test "refresh rolls back edits, backup, series and marker if the timestamp canno
     }
 }
 
+test "one-sided unified diff and refresh preserve line endings and quoted byte labels" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let root = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move root)
+        let base = qd_temp(root)?
+        defer root.remove_tree_at_bytes(base)?
+        let q = qd_test_tree(root, base)?
+        let added = join_path(base, b"a \xff")
+        let removed = join_path(base, "b")
+        let empty = join_path(base, "c")
+        qput(root, qbackup(q, "alpha.patch", added), "")?
+        qput(root, added, b"\nA\r\n\xfe")?
+        qput(root, qbackup(q, "alpha.patch", removed), "\n")?
+        qput(root, qbackup(q, "alpha.patch", empty), "")?
+        qput(root, empty, "")?
+        let expected = qcat("--- /dev/null\n+++ \"b/", added, b"\"\n@@ -0,0 +1,3 @@\n+\n+A\r\n+\xfe\n\\ No newline at end of file\n")
+        expected.push_bytes(qcat("--- a/", removed, "\n+++ /dev/null\n@@ -1 +0,0 @@\n-\n"))
+        let args: Vec<Vec<u8>> = [b"-pab", b"--no-index", b"--no-timestamps"]
+        let diff = qd_test_call(root, q, false, args)?
+        assert diff.code == 0 && diff.err.is_empty() && diff.out == expected
+        let refresh = qd_test_call(root, q, true, args)?
+        assert refresh.code == 0 && refresh.err.is_empty()
+        assert qread(root, qpatch(q, "alpha.patch"))? == expected
+    }
+}
+
 test "diff preserves byte paths and uses a fixed UTC timestamp only for the null device" {
     provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
         let root = std.os.DirFd.open_dir_bytes(".")?
