@@ -30,6 +30,15 @@ priv fn fold_mode(image: Image) -> u32 {
     image.mode
 }
 
+// Recreating a deleted path applies the current umask and inherited ACL.
+priv fn fold_creation_mode(root: std.os.DirFd, path: [u8]) -> u32 needs { std.os.Libc } fails { Problem } {
+    try {
+        qtx_new_mode(root, path, qtx_keep(root, path)?)?
+    } catch {
+        std.os.Errno { code } => fail Problem { message: "Cannot determine creation mode (errno $code)", path: bytes(path) },
+    }
+}
+
 priv fn fold_same(a: Image, b: Image) -> bool {
     a.exists == b.exists && (!a.exists || (fold_mode(a) == fold_mode(b) && a.data == b.data))
 }
@@ -38,7 +47,7 @@ priv fn fold_supported(image: Image) -> bool {
     if !image.exists { return true }
     if image.data.contains(0) { return false }
     if fold_mode(image) == 0o120000 { return safe_path(image.data) }
-    qtx_valid_mode(image.mode)
+    image.mode != 0 && qtx_valid_mode(image.mode)
 }
 
 priv fn fold_diff(mut out: Vec<u8>, path: [u8], strip: u64, old: Image, new: Image)

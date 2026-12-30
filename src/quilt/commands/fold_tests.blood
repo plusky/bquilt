@@ -12,6 +12,17 @@ priv fn fold_test_push(root: std.os.DirFd, series: [u8]) -> Q
     q
 }
 
+priv fn fold_refused(root: std.os.DirFd, q: Q, reason: str) -> bool
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { std.os.Errno, std.sys.IoError }
+{
+    let _ = q_pop(root, q, "fold", [b"--next", b"--apply"]) catch {
+        Problem { message, .. } => { return message.starts_with(reason) },
+        _ => ?,
+    }
+    false
+}
+
 test "fold --next previews exact header choices and preserves the first backup on overlap" {
     provide { PopTest, std.os.Libc, Posix } {
         let tmp = std.r#test.TempDir.with_prefix("bquilt-fold-")?
@@ -75,7 +86,8 @@ test "fold --next edits both headers only on apply and permits a retry after can
         qput(root, "patches/a", a)?
         qput(root, "patches/b", b)?
         qput(root, "x", "old\n")?
-        let q = fold_test_push(root, "a\nb\n")?
+        qput(root, "patches/c", "Subject: three\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-new\n+last\n")?
+        let q = fold_test_push(root, "a\nb\nc\n")?
         let args: Vec<Vec<u8>> = [b"--next", b"--headers=edit", b"--apply"]
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("EDITOR", "false")
@@ -92,6 +104,73 @@ test "fold --next edits both headers only on apply and permits a retry after can
         let merged = qread(root, "patches/a")?
         assert merged.view_of().starts_with("From: one\n---\nFrom: two\n")
         assert merged.view_of().ends_with("-old\n+new\n") && qread(root, "patches/b")? == b
+        qload(root, mut q, "fold")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("EDITOR", "truncate -s -1")
+            assert q_pop(root, q, "fold", args)? == 0
+        }
+        let edited = qread(root, "patches/a")?
+        assert edited.view_of().starts_with("From: one\n---\nFrom: two\n---\nSubject: three\ndiff --git a/x b/x\n")
+    }
+}
+
+test "fold --next recreates a deleted executable and an empty file with the directory's creation mode" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-fold-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let old = Image { exists: true, mode: 0o100755, data: b"old\n" }
+        save(root, "x", old, true, 4096, 0)?
+        qput(root, "sample", "")?
+        let mode = read_image(root, "sample", false)?.mode
+        qput(root, "patches/a", "--- a/x\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n")?
+        let next = b"--- /dev/null\n+++ b/x\n@@ -0,0 +1 @@\n+new\n--- /dev/null\n+++ b/blank\n@@ -0,0 +0,0 @@\n"
+        qput(root, "patches/b", next)?
+        let q = fold_test_push(root, "a\nb\n")?
+        assert q_pop(root, q, "fold", [b"--next"])? == 0
+        assert !qexists(root, "x") && !qexists(root, "blank") && !qexists(root, ".pc/a/blank")
+        assert q_pop(root, q, "fold", [b"--next", b"--apply"])? == 0
+        for i in 0..2u64 {
+            assert fold_same(read_image(root, "x", false)?, Image { exists: true, mode, data: b"new\n" })
+            assert fold_same(read_image(root, "blank", false)?, Image { exists: true, mode })
+            assert fold_same(read_image(root, ".pc/a/x", false)?, old)
+            assert qread(root, "patches/b")? == next
+            qload(root, mut q, "pop")?
+            assert q_pop(root, q, "pop", [])? == 0
+            assert fold_same(read_image(root, "x", false)?, old) && !qexists(root, "blank")
+            if i == 0 {
+                qload(root, mut q, "push")?
+                assert q_push(root, q, "push", [])? == 0
+            }
+        }
+    }
+}
+
+test "fold --next accepts an empty top with no backups or timestamp" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-fold-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "patches/a", "")?
+        let b = b"Subject: two\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n"
+        qput(root, "patches/b", b)?
+        qput(root, "x", "old\n")?
+        let q = fold_test_push(root, "a\nb\n")?
+        qunlink(root, "patches/a")?
+        assert fold_refused(root, q, "Top patch has no source file")?
+        qput(root, "patches/a", "")?
+        qput(root, ".pc/a/x", "old\n")?
+        assert fold_refused(root, q, "Cannot fold an empty top patch with backups")?
+        qunlink(root, ".pc/a/x")?
+        assert q_pop(root, q, "fold", [b"--next"])? == 0
+        assert !qexists(root, ".pc/a/.timestamp") && qread(root, "patches/a")?.is_empty()
+        assert q_pop(root, q, "fold", [b"--next", b"--apply"])? == 0
+        assert qexists(root, ".pc/a/.timestamp") && qread(root, ".pc/a/x")? == b"old\n"
+        assert qread(root, "patches/b")? == b && qread(root, "x")? == b"new\n"
+        qload(root, mut q, "pop")?
+        assert q_pop(root, q, "pop", [])? == 0 && qread(root, "x")? == b"old\n"
     }
 }
 
@@ -172,12 +251,15 @@ test "fold --next refuses dirty tops, rejected hunks and incompatible options, t
         qput(root, "x", "x\n")?
         let q = fold_test_push(root, "a\nb\n")?
         let apply: Vec<Vec<u8>> = [b"--next", b"--apply"]
-        let cases: Vec<Vec<u8>> = [b"a\nb -p0\n", b"a\nb -R\n", b"a\nb -d src\n", b"a\nb\nb\n", b"a\nb\na\n", b"a\n"]
-        for series in cases {
+        for (series, reason) in [
+            ("a\nb -p0\n", "Incompatible"), ("a -p2\nb -p2\n", "Incompatible"), ("a\nb -R\n", "Incompatible"),
+            ("a\nb -d src\n", "Incompatible"), ("a\nb -l\n", "Incompatible"), ("a\nb -E\n", "Incompatible"),
+            ("a\nb\nb\n", "Duplicate"), ("a\nb\na\n", "Duplicate"), ("a\n", "No next patch"),
+        ] {
             qput(root, q.series, series)?
             qload(root, mut q, "fold")?
-            assert (q_pop(root, q, "fold", apply) ?? 1) == 1
-            assert read_image(root, q.series, false)?.data == series
+            assert fold_refused(root, q, reason)?
+            assert std.bytes.eq(qread(root, q.series)?, series)
         }
         qput(root, q.series, "a\nb\n")?
         qload(root, mut q, "fold")?
@@ -201,6 +283,44 @@ test "fold --next refuses dirty tops, rejected hunks and incompatible options, t
         assert q_pop(root, q, "fold", [b"--apply", b"--next", b"--headers=old"])? == 0
         assert read_image(root, "x", false)?.data == b"z\n"
         assert qd_header(read_image(root, "patches/a", false)?.data) == b"One\n"
+    }
+}
+
+test "fold --next refuses an unapplied stack, stale series and inconsistent backups" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-fold-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let a = b"--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+one\n"
+        let b = b"--- a/x\n+++ b/x\n@@ -1 +1 @@\n-one\n+two\n"
+        qput(root, "patches/a", a)?
+        qput(root, "patches/b", b)?
+        qput(root, "patches/series", "a\nb\n")?
+        qput(root, "x", "old\n")?
+        let q = Q {}
+        qload(root, mut q, "fold")?
+        assert fold_refused(root, q, "No patch applied")?
+        assert !qexists(root, ".pc") && qread(root, "x")? == b"old\n"
+        assert q_push(root, q, "push", [])? == 0
+        qload(root, mut q, "fold")?
+        qunlink(root, ".pc/a/.timestamp")?
+        assert fold_refused(root, q, "Missing top patch timestamp")?
+        assert !qexists(root, ".pc/a/.timestamp")
+        for (path, reason) in [(".pc/a/.timestamp", "Invalid patch timestamp"), ("patches/series", "Fold input changed"),
+                               (".pc/b/x", "Refusing to overwrite existing transaction or backup")] {
+            qput(root, path, "stale\n")?
+            let inputs: Option<FoldInputs> = try fold_inputs(root, q)
+            assert inputs.is_none()
+            assert fold_refused(root, q, reason)?
+            assert qread(root, path)? == b"stale\n"
+            assert qread(root, "patches/a")? == a && qread(root, "patches/b")? == b
+            assert qread(root, "x")? == b"one\n" && qread(root, ".pc/a/x")? == b"old\n"
+            assert qread(root, ".pc/applied-patches")? == b"a\n"
+            if std.bytes.eq(path, "patches/series") { qput(root, q.series, q.raw)? }
+            else { assert qread(root, q.series)? == q.raw }
+            if std.bytes.eq(path, ".pc/a/.timestamp") { qput(root, path, "")? }
+        }
     }
 }
 
@@ -286,10 +406,16 @@ test "fold --next refuses link aliases, traversal, metadata and malformed next p
         defer std.r#test.TempDir.close(move tmp)?
         let root = std.os.DirFd.open_dir_bytes(tmp.path())?
         defer std.os.DirFd.close_quiet(move root)
-        qput(root, "patches/a", "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+one\n")?
+        let a = b"--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+one\n"
+        qput(root, "patches/a", a)?
         qput(root, "x", "old\n")?
         let q = fold_test_push(root, "a\nb\n")?
         let apply: Vec<Vec<u8>> = [b"--next", b"--apply"]
+        let binary = b"diff --git a/x b/x\nGIT binary patch\nliteral 4\nLc$`aO_|F9Z1C#-5\n\nliteral 4\nLc$`aQ_{RkR1C9Y|\n\n"
+        qput(root, "patches/b", binary)?
+        assert fold_refused(root, q, "Cannot fold binary patches")?
+        assert qread(root, "patches/a")? == a && qread(root, "patches/b")? == binary
+        assert qread(root, q.series)? == q.raw && qread(root, "x")? == b"one\n"
         let link = Image { exists: true, mode: 0o120777, data: b"victim" }
         save(root, "link", link, true, 4096, 0)?
         qput(root, "victim/file", "safe\n")?
@@ -355,10 +481,15 @@ test "fold --next rejects repeated flags and stdin fold options" {
     assert (try fold_args([b"--apply"])).is_err()
     assert (try fold_args([b"--next", b"-f"])).is_err()
     assert (try fold_args([b"--next", b"-p1"])).is_err()
-    assert (try fold_args([b"--next", b"--next"])).is_err()
+    let duplicate = try fold_args([b"--next", b"--next"])
+    assert duplicate is .Err(e) && e.message == "Repeated fold option" && e.path == b"--next"
     assert (try fold_args([b"--next", b"--apply", b"--apply"])).is_err()
     assert (try fold_args([b"--next", b"--headers=old", b"--headers=new"])).is_err()
     assert (try fold_args([b"--next", b"--headers=bad"])).is_err()
+    let missing = try fold_args([b"--next", b"--headers"])
+    assert missing is .Err(e) && e.message == "Expected --headers=both|old|new|edit"
+    let invalid = try fold_args([b"--next", b"-q"])
+    assert invalid is .Err(e) && e.message == "Invalid fold option" && e.path == b"-q"
 }
 
 test "fold --next can fold again after a path cancels out above a lower patch" {
@@ -408,14 +539,28 @@ test "fold --next refuses an ambiguous empty top original instead of recording a
         qput(root, "patches/a", "--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n+one\n")?
         qput(root, "patches/b", "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-one\n+two\n")?
         let q = fold_test_push(root, "a\nb\n")?
-        assert (q_pop(root, q, "fold", [b"--next", b"--apply"]) ?? 1) == 1
+        let ambiguous = "Cannot distinguish an empty original from a creation"
+        assert fold_refused(root, q, ambiguous)?
         assert read_image(root, "x", false)?.data == b"one\n"
         assert read_image(root, ".pc/a/x", false)?.data.is_empty()
         assert read_image(root, q.series, false)?.data == q.raw
+        qput(root, "patches/a", "--- a/x\n+++ b/x\n@@ -0,0 +0,0 @@\n")?
+        qput(root, "patches/b", "--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n+two\n")?
+        qput(root, "x", "")?
+        assert fold_refused(root, q, ambiguous)?
+        assert qread(root, "x")?.is_empty() && qread(root, q.series)? == q.raw
+        qput(root, "x", "one\n")?
+        qput(root, "patches/b", "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-one\n+two\n")?
         qput(root, "patches/a", "diff --git a/x b/x\nindex 01..02 100644\n--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n+one\n")?
         assert q_pop(root, q, "fold", [b"--next", b"--apply"])? == 0
         qload(root, mut q, "pop")?
         assert q_pop(root, q, "pop", [])? == 0
         assert read_image(root, "x", false)?.data.is_empty()
+        let executable = Image { exists: true, mode: 0o100755 }
+        save(root, "x", executable, true, 4096, 0)?
+        qput(root, "patches/a", "--- /dev/null\n+++ b/x\n@@ -0,0 +1 @@\n+one\n")?
+        let again = fold_test_push(root, "a\nb\n")?
+        assert fold_refused(root, again, ambiguous)?
+        assert fold_same(read_image(root, ".pc/a/x", false)?, executable)
     }
 }

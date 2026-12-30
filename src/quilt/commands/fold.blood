@@ -13,17 +13,20 @@ priv fn fold_args(args: [Vec<u8>]) -> FoldArgs fails { Problem } {
     while i < args.len() {
         let arg = args[i]
         i += 1
+        let headers = arg == b"--headers" || arg.view_of().starts_with("--headers=")
         if arg == b"--next" && !next { next = true }
         else if arg == b"--apply" && !opt.apply { opt.apply = true }
-        else if opt.headers == 0 && (arg.view_of().starts_with("--headers=") || (arg == b"--headers" && i < args.len())) {
-            let value = if arg == b"--headers" { i += 1; args[i - 1].view_of() } else { arg[10..] }
+        else if headers && opt.headers == 0 {
+            let value: [u8] = if arg != b"--headers" { arg[10..] }
+                else if i == args.len() { "" } else { i += 1; args[i - 1].view_of() }
             if std.bytes.eq(value, "both") { opt.headers = 'b' }
             else if std.bytes.eq(value, "old") { opt.headers = 'o' }
             else if std.bytes.eq(value, "new") { opt.headers = 'n' }
             else if std.bytes.eq(value, "edit") { opt.headers = 'e' }
             else { fail Problem { message: "Expected --headers=both|old|new|edit" } }
-        }
-        else { fail Problem { message: "Invalid or repeated fold --next option", path: arg.clone() } }
+        } else if headers || arg == b"--next" || arg == b"--apply" {
+            fail Problem { message: "Repeated fold option", path: arg.clone() }
+        } else { fail Problem { message: "Invalid fold option", path: arg.clone() } }
     }
     if !next { fail Problem { message: "Expected fold --next" } }
     opt
@@ -88,8 +91,10 @@ priv fn fold_inputs(root: std.os.DirFd, q: Q) -> FoldInputs
         if (i != n - 1 && stack_overlap(a, name)) || (i != n && stack_overlap(b, name)) {
             fail Problem { message: "Duplicate or overlapping patch name", path: name.clone() }
         }
+        let mode = stack_mode(root, qpatch(q, name))?
+        if i == n - 1 && mode == 0 { fail Problem { message: "Top patch has no source file", path: name.clone() } }
         // A linked source elsewhere in the series could alias a work file.
-        if (stack_mode(root, qpatch(q, name))? & 0o170000) == 0o120000 {
+        if (mode & 0o170000) == 0o120000 {
             fail Problem { message: "Cannot fold a series with linked sources", path: name.clone() }
         }
     }
@@ -98,7 +103,7 @@ priv fn fold_inputs(root: std.os.DirFd, q: Q) -> FoldInputs
     }
     qtx_absent(root, join_path(q.pc, b))?
     qtx_absent(root, qcat(join_path(q.pc, b), "~refresh", ""))?
-    let stamp = fold_read(root, qbackup(q, a, ".timestamp"), true)?
+    let stamp = fold_read(root, qbackup(q, a, ".timestamp"), false)?
     if !stamp.data.is_empty() { fail Problem { message: "Invalid patch timestamp", path: a.clone() } }
     let series = fold_read(root, q.series, true)?
     if series.data != q.raw { fail fold_changed(q.series) }
@@ -122,6 +127,9 @@ priv fn fold_stage(root: std.os.DirFd, q: Q, a: Entry, first: QPush, old: Patch,
     fails { Problem, std.os.Errno, std.sys.IoError }
 {
     let top = pop_originals(root, q, a.name, false)?
+    if old.files.is_empty() && !top.files.is_empty() {
+        fail Problem { message: "Cannot fold an empty top patch with backups", path: a.name.clone() }
+    }
     pop_replay(mut top, old, a.reverse, first)?
     if top.failed { fail Problem { message: "Cannot replay top patch", path: a.name.clone() } }
     let files: Vec<FoldFile> = []
@@ -138,11 +146,12 @@ priv fn fold_stage(root: std.os.DirFd, q: Q, a: Entry, first: QPush, old: Patch,
         if !fold_same(current, item.result) {
             fail Problem { message: "Refresh the dirty top patch before folding", path: move item.path }
         }
-        if !item.base.exists || fold_mode(item.base) == 0o120000 {
+        if item.base.data.is_empty() || fold_mode(item.base) == 0o120000 {
             for f in old.files {
                 if f.old != item.path && f.new != item.path { continue }
-                // A plain insertion into an empty file leaves the same backup as a creation.
-                if !item.base.exists && !f.rename && edit_source(f, a.reverse) {
+                // A zero-size backup alone cannot distinguish an empty file from a placeholder.
+                if (item.base.data.is_empty() && edit_source(f, a.reverse) && !edit_metadata(f)) ||
+                   (!item.base.exists && !qtx_valid_creation(item.base.mode)) {
                     fail Problem { message: "Cannot distinguish an empty original from a creation", path: move item.path }
                 }
                 let expected = if a.reverse && f.new_mode != 0 { f.new_mode } else { f.old_mode }
@@ -163,6 +172,7 @@ priv fn fold_stage(root: std.os.DirFd, q: Q, a: Entry, first: QPush, old: Patch,
         let path = staged.files[id].path.clone()
         backup.original.exists = staged.files[id].existed
         let after = std.mem.replace(mut staged.files[id].image, Image {})
+        if after.exists && after.mode == 0 { after.mode = fold_creation_mode(root, path)? }
         if top.ids.index_of_slice_opt(path) is .Some(i) {
             if !fold_same(files[i].current, backup.original) { fail fold_changed(path) }
             files[i].after = move after
@@ -209,7 +219,11 @@ priv fn fold_plan(root: std.os.DirFd, q: Q, headers: u8) -> FoldPlan
     }
     let old_data = fold_decode(a.name, inputs.old.data)?
     let new_data = fold_decode(b.name, inputs.new.data)?
-    let old = fold_parse(q, a, first, old_data)?
+    // Push only writes a timestamp when it saves at least one original.
+    if !inputs.stamp.exists && !old_data.is_empty() {
+        fail Problem { message: "Missing top patch timestamp", path: a.name.clone() }
+    }
+    let old = if old_data.is_empty() { Patch {} } else { fold_parse(q, a, first, old_data)? }
     let new = fold_parse(q, b, second, new_data)?
     let files = fold_stage(root, q, a, first, old, second, new, new_data)?
     let patch = fold_patch(q, a, first, files, headers, old.header, new.header)?
