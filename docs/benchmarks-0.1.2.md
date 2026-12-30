@@ -871,6 +871,127 @@ six when it ran later. That fell short of the required 10/12, so we
 stopped before confirmation and the release matrix. The earlier
 preview's results cannot qualify a different executable.
 
+### Reading hard-linked kernel trees
+
+**Skipping access-time updates helped the ARM64 dry run. On both
+hosts the prior build had a lower median for a full push.**
+
+`cp -al` gives the working tree new names for the original inodes.
+Creating each link advances `ctime`. Linux's
+[`relatime` check](https://github.com/torvalds/linux/blob/v6.4/fs/inode.c#L1805-L1836)
+compares `atime` with `ctime` as well as `mtime`. The next read can
+therefore dirty an inode even when the file is in the page cache.
+On [Btrfs](https://github.com/torvalds/linux/blob/v6.4/fs/btrfs/inode.c#L5926-L5978)
+that update can join a transaction.
+
+On both hosts a dry run of the corrected preview changed 22,093 of
+80,283 regular-file access times, including `series`. On x86_64,
+rapidquilt changed the same 22,093 names. Hashing the copy **before**
+the dry run reduced the preview's count to zero: verification had
+already updated `atime`. We normally hash the source before making
+copies and check each copy after the command exits.
+
+We tried `O_NOATIME` for reads of multiply linked regular files.
+The trial left all 80,283 access times unchanged on both hosts.
+It retried without the flag on `EPERM`, `EINVAL` or `ENOTSUP`.
+We checked this separately with non-owner reads and injected errors.
+
+We used two local generic ARM64 builds differing only in the reader.
+Each pair used fresh hard-linked Btrfs trees, CPUs 0–7 and eight workers.
+Each build went first in half the pairs. Times are medians (min–max),
+excluding preparation and verification.
+
+| ARM64, eight vCPUs | Prior build (ms) | Trial (ms) | Trial wins |
+|---|---:|---:|---:|
+| Dry run | 1,131.9 (1,089.6–1,184.5) | 1,047.1 (1,018.8–1,159.0) | 7/8 |
+| Dry run after hashing | 1,041.6 (1,018.9–1,110.0) | 1,024.0 (999.1–1,054.0) | 3/4 |
+| Full push | 4,764.8 (4,615.3–5,005.6) | 4,828.8 (4,664.3–5,019.6) | 4/8 |
+
+The fresh dry-run median fell 7.5%. On full pushes, which include
+replacing files and unlinking old names, the median rose 1.3%.
+
+We repeated the six-program comparison on the dual EPYC 9354, again
+using CPUs 0–7 and eight workers. The [control](https://github.com/plusky/bquilt/actions/runs/52705340062)
+has the rename fixes. The [prior preview](https://github.com/plusky/bquilt/actions/runs/52705849623)
+also groups Btrfs writes by directory and defers repeated edits on the
+worker. The [new preview](https://github.com/plusky/bquilt/actions/runs/52711968799)
+adds the access-time change. Only the comparison with the prior preview
+isolates that change.
+
+Each program occupied each position twice per set of 12 rounds. Each
+ordered pair ran back-to-back twice. **Earlier** and **Later** count
+wins when the new preview ran before or after the named program in
+the same round. The p90 is the 11th sorted time.
+
+| Set | Program | Elapsed (ms) | p90 (ms) | Preview wins | Earlier | Later |
+|---|---|---:|---:|---:|---:|---:|
+| First | New preview | 1,464.2 (1,395.1–1,541.9) | 1,533.1 | — | — | — |
+| First | Control | 1,525.3 (1,490.1–1,630.4) | 1,627.3 | 10/12 | 5/6 | 5/6 |
+| First | Prior preview | 1,459.4 (1,323.5–1,554.0) | 1,538.8 | 5/12 | 2/6 | 3/6 |
+| First | 0.1.2 | 1,565.1 (1,454.8–1,667.4) | 1,649.7 | 11/12 | 5/6 | 6/6 |
+| First | 0.1.1 | 1,588.3 (1,551.3–1,734.6) | 1,643.5 | 12/12 | 6/6 | 6/6 |
+| First | rapidquilt | 1,642.8 (1,574.4–1,774.3) | 1,751.0 | 12/12 | 6/6 | 6/6 |
+| Repeat | New preview | 1,500.0 (1,389.8–1,597.2) | 1,565.1 | — | — | — |
+| Repeat | Control | 1,547.7 (1,402.0–1,645.1) | 1,617.3 | 9/12 | 5/6 | 4/6 |
+| Repeat | Prior preview | 1,487.6 (1,394.7–1,525.8) | 1,517.6 | 6/12 | 3/6 | 3/6 |
+| Repeat | 0.1.2 | 1,549.0 (1,478.8–1,636.8) | 1,599.5 | 9/12 | 5/6 | 4/6 |
+| Repeat | 0.1.1 | 1,622.2 (1,501.1–1,718.9) | 1,701.6 | 11/12 | 5/6 | 6/6 |
+| Repeat | rapidquilt | 1,633.5 (1,546.3–1,713.9) | 1,702.9 | 10/12 | 5/6 | 5/6 |
+
+The repeat missed the required 10 wins against the control. The new
+preview lost three times by 102.0, 53.5 and 2.3 ms. It lost twice to
+rapidquilt by 18.8 and 37.6 ms. Against the prior preview its medians
+rose 0.33% and 0.84%. We dropped the change.
+
+All 40 ARM64 and 144 x86_64 outputs passed verification. In the repeat,
+the host's `pswpin` counter rose by two pages during a 0.1.1 run and
+two during a prior-preview run, plus 14 between runs. We kept every
+sample. There were no swap-outs.
+
+Published 0.1.2 won 10/12 and 9/12 against rapidquilt. Across all
+17 six-program sets it had a lower median every time, winning **187/204**
+pairs (92/102 earlier, 95/102 later). Its largest loss was 74.2 ms.
+
+### Placing Btrfs writers on one L3 cache
+
+We ran the same [corrected preview](https://github.com/plusky/bquilt/actions/runs/52705849623)
+18 times on fresh hard-linked Btrfs trees. All pushes began on CPUs 0–7
+of one EPYC NUMA node with eight workers. CPUs 0–3 share one L3 cache
+and 4–7 share another. Each CPU in this range is a distinct physical core.
+
+When bquilt's rapid workflow printed
+[`Saving modified files...`](https://github.com/plusky/bquilt/blob/4064942ab65652f29375bb74b2a64aef1b79f353/src/rapid/push.blood#L488),
+an external observer set the affinity of **all nine threads in the child**
+until exit. It used the same calls even when keeping the original mask.
+We ran each permutation of three placements once. In the first three
+rounds we used CPUs 0–3
+for one cache and 0,1,4,5 for two. In the last three we used 4–7 and
+2,3,6,7 respectively. The observer could run on CPUs 8–127, including
+the SMT siblings of the measured cores (64–71).
+
+| Allowed CPUs during Save | Save, median (range), ms | Whole push, median (range), ms | System CPU, median, ms |
+|---|---:|---:|---:|
+| All eight | 1,059.0 (984.0–1,135.7) | 1,534.6 (1,454.3–1,613.9) | 5,255 |
+| Four sharing one L3 | 939.0 (923.1–984.6) | 1,415.4 (1,396.2–1,464.8) | 4,698 |
+| Two per L3 | 1,093.1 (1,038.1–1,125.3) | 1,566.7 (1,516.5–1,610.1) | 5,312 |
+
+Save ends when `inotify` reports the creation of `.pc`. These successful
+pushes used the default backup policy, so the first write there was the
+[applied list](https://github.com/plusky/bquilt/blob/4064942ab65652f29375bb74b2a64aef1b79f353/src/rapid/push.blood#L837-L844)
+after the writers joined. The interval includes the observer's first
+sample and affinity calls (median 0.81–0.86 ms across the three
+placements). Sampling per-thread `schedstat` about every 15 ms showed
+four threads each consuming over
+100 ms of CPU during Save in every run. System CPU covers the whole
+process, summed across threads.
+
+One L3 gave the shortest Save in all six rounds. The median paired
+reduction was 133.7 ms against all eight CPUs and 139.6 ms against
+the four split across two caches. The second comparison keeps core
+count constant. We did not count cache misses, so the timings alone
+cannot attribute the gain to fewer misses. All 18 output trees passed.
+These instrumented runs are separate from release timings.
+
 ## Synthetic series
 
 This [2,000-patch series](benchmarks.md#generating-the-synthetic-series)
