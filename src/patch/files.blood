@@ -13,6 +13,9 @@ priv shareable extern service Posix {
     fn openat2(nr: i64, ...dir: i64, @ptr name: [u8], @ptr how: [u64], len: u64) -> i64
         fails { std.os.Errno } = "syscall"
     fn mallopt(option: i32, value: i32) -> i32 = "mallopt"
+    fn cpu() -> i32 = "sched_getcpu"
+    fn get_affinity(pid: i32, size: u64, @ptr mut mask: [u8]) -> i32 = "sched_getaffinity"
+    fn set_affinity(pid: i32, size: u64, @ptr mask: [u8]) -> i32 = "sched_setaffinity"
 }
 
 priv struct Image {

@@ -55,8 +55,10 @@ PATH="$aliases:$PATH" rapidquilt --version
 
 Quilt reads settings from the environment and configuration files.
 `--quiltrc FILE` selects a file, and `--quiltrc -` disables configuration
-files. Stored patch and series paths take priority when reopening a stack.
-See [compatibility notes](../README.md#compatibility-notes) for the
+files. Settings include `QUILT_PC`, `QUILT_PATCHES`, `QUILT_SERIES`
+and `QUILT_<COMMAND>_ARGS`. Stored patch and series paths take priority
+when reopening a stack.
+See [compatibility notes](compatibility.md#gnu-quilt-069) for the
 supported configuration and setup syntax.
 
 ### Create, refresh and undo a patch
@@ -82,7 +84,8 @@ Quilt mode keeps per-patch backups and a version 2 `.pc` database.
 The default fuzz limit is two lines. If a patch fails, `bquilt top`
 shows the last applied patch. Use `push --leave-rejects` to inspect
 rejected hunks. With `push -f`, resolve rejects and run `refresh`
-before continuing.
+before continuing. Use `push --merge` or `push --merge=diff3` to merge
+overlapping changes.
 
 ### Patches in a subdirectory
 
@@ -110,10 +113,18 @@ bquilt --rapid push -d work -p "$PWD/patches" --threads 8 -a --dry-run
 bquilt --rapid push -d work -p "$PWD/patches" --threads 8 -a --stats
 ```
 
-Replace `-a` with a count or patch name to stop earlier. The default
-fuzz limit is zero. On a hunk failure, successful patches stay applied,
-`.pc/applied-patches` records progress, and `.rej` files show what failed.
-Correct the patch and repeat the push to resume.
+Replace `-a` with a count or patch name to stop earlier. Without `-d`
+and `-p`, bquilt reads `series` and `patches/` in the current directory.
+Each series entry can specify a strip count (`-p1` by default) and `-R`
+for reverse application. `-F N` allows up to N lines of fuzz (default
+zero). `-A multiapply` reports hunks that match in more than one place.
+`--threads N` overrides `RAPIDQUILT_THREADS`. `RAPIDQUILT_WRITE_BUFFER_SIZE`
+sets the write buffer size in bytes.
+
+On a hunk failure, bquilt exits with status 1. Successful patches stay
+applied, `.pc/applied-patches` records progress, and `.rej` files show
+what failed. bquilt skips a reject if its parent directory does not yet
+exist. Correct the patch and repeat the push to resume.
 
 By default, rapid mode only saves backups on failure, for up to 100
 patches. `-b always --backup-count all` keeps backups on success too.

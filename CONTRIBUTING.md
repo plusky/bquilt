@@ -67,7 +67,7 @@ the original tools.
 4. The tag workflow verifies the tag, rebuilds, checks the complete asset
    set and signs the provenance with GitHub Actions. Check the published
    tag notes, `sha256sum -c SHA256SUMS` and `gh attestation verify` as
-   shown in the [installation instructions](README.md#install).
+   shown in the [installation instructions](docs/install.md#verify-the-download).
 5. Review the next patch version on `release/bump-X.Y.Z`. With a
    `RELEASE_BUMP_TOKEN` scoped to contents and pull requests (write),
    CI opens the PR. Without one, download the `version-bump` artifact,

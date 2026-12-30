@@ -3,7 +3,23 @@
 [`package.blood`](../package.blood) defines one Linux executable,
 `bquilt.main`. All source files share the `bquilt` namespace. The
 directories group related code; tests live beside it in `*_tests.blood`.
-See the [push diagram](../README.md#architecture) for an overview.
+
+Both `push` workflows share a byte-oriented patch parser, hunk matcher
+and filesystem operations. They differ in how they schedule work and
+keep backups.
+
+```mermaid
+flowchart TD
+    cli["push: select workflow"]
+    cli -->|Quilt| stack["Read the next patch"]
+    cli -->|Rapid| series["Read unapplied patches in batches"]
+    stack --> stage["Stage one patch in memory"]
+    series --> groups["Apply independent path groups in parallel"]
+    stage --> quilt["Back up originals and save the patch"]
+    groups --> rapid["Save through the last successful patch"]
+    quilt --> log["Update .pc/applied-patches"]
+    rapid --> log
+```
 
 ## From command line to patch
 
@@ -79,10 +95,12 @@ taskset -c 0-7 bquilt --rapid push -a -F0 --threads 8 --dry-run
 ```
 
 `taskset` sets the calling thread's affinity before `exec`. The workers
-inherit the mask. Linux can move any of them between CPUs 0–7. bquilt
-doesn't bind individual workers to cores, reserve those CPUs or set a
-NUMA memory policy. Check the allowed CPUs and sibling pairs on your
-machine before copying a mask.
+inherit the mask. Linux can move any of them between CPUs 0–7 during
+parsing and application. The dry run skips saving. During a large
+[Btrfs save](#placing-btrfs-writers), bquilt can temporarily narrow the
+writers' masks to CPUs sharing an L3 cache. It never assigns one CPU
+per writer, reserves CPUs or sets a NUMA memory policy. Check the
+allowed CPUs and sibling pairs on your machine before copying a mask.
 
 [`rapid`](../src/main.blood) takes the requested count from `--threads`,
 then `RAPIDQUILT_THREADS`, then `Tasks.width()`. An explicit zero in the
@@ -150,20 +168,22 @@ in `write`, `renameat2` and `unlinkat`. Compare system CPU time as well.
 ### Memory and replay
 
 `stream_series` assigns edits to groups in series order. It waits for the
-workers to finish a batch before dropping its patch data. The next batch
-size depends on the number of file edits and input bytes in the previous
-one. It targets at most 256 MiB of patch data and caps the batch at
-32,768 patches. This is an estimate: a single large patch or a sudden
-increase in patch sizes can still take more memory.
-Each group retains file contents, modes and any requested backups across
-batches.
-
+workers to finish a batch before dropping its patch data. Each group
+retains file contents, modes and any requested backups across batches.
 Readers can look up unchanged path names in the map from the previous
 batch. The scheduler resolves new paths and renames in series order.
 
+With one requested worker, a batch holds up to 16 patches. With several,
+the first batch holds up to 256 patches, or 8,192 if at least 4,096
+patches were selected. `next_window` estimates the next batch from the
+file edits and input bytes in the last parallel batch. It targets 4,096
+edits (49,152 for the larger series) and 256 MiB of patch data, taking
+the smaller estimate and clamping it to 16–32,768 patches. A single
+large patch or a sudden increase in patch sizes can still take more memory.
+
 A `ReadBlock` owns a byte buffer for up to 16 patches. A parallel reader
-initially reserves 2 KiB per patch in the block, up to 64 MiB of capacity
-across a 32,768-patch batch. The buffers grow as needed.
+in scan mode initially reserves 2 KiB per patch in the block, up to 64 MiB
+of capacity across a 32,768-patch batch. The buffers grow as needed.
 [`parse_patch`](../src/patch/unified.blood) validates text hunks and
 records their byte ranges. The reader can grow the buffer without invalidating
 those offsets. `expand_hunks` builds line tables on the worker applying the
@@ -184,13 +204,19 @@ When the index is still valid and the replacement lines have the same
 byte lengths, `fixed_edits` checks all hunks before updating bytes in
 memory. A missing newline on either side invalidates the index.
 
-With one worker, copying a long file after every edit can dominate the
-run. For text edits on files of at least 8 KiB, `defer_edits` keeps
-ranges of the original bytes and a buffer of inserted text. It replaces
-the list of ranges only after every hunk matches. An exact match can
-span ranges. If a boundary could hide a better match, bquilt assembles
-the file and retries. Renames and requested backups also need the full
-file. A successful dry run can discard the ranges.
+To avoid copying a long file after every edit, `defer_edits` can keep
+ranges of the original bytes and a buffer of inserted text. This path
+handles text edits to a single existing file of at least 8 KiB. It
+replaces the list of ranges only after every hunk matches. An exact
+match can span ranges. If a boundary could hide a better match, bquilt
+assembles the file and retries. Renames, multiapply analysis and
+requested backups also need the full file.
+
+With `--threads 1`, ranges can survive across batches. A successful dry
+run can discard them. With more than one requested worker, `apply_batch`
+enables this optimization only for a group with several actions in the
+batch. The same worker assembles the result before the next batch can
+hand the group to another worker.
 
 For at least 256 selected patches and 32 requested workers on Linux,
 `rapid` calls `fcntl(root, F_DUPFD_CLOEXEC, 192)` and immediately closes
@@ -262,17 +288,17 @@ the operations on `foo.c` and its temporary sibling.
 `save_group` first adds `RESOLVE_NO_XDEV` to the lookup. Success lets it
 reuse the root's filesystem type. A mount crossing, including a bind
 mount, returns `EXDEV`. The general `save` path resolves the parent
-without `NO_XDEV`
-and probes the resulting directory. For example, on a Btrfs root with
-`drivers/net` on tmpfs, the four-writer cap still applies but `foo.c`
-uses `renameat`. In the opposite layout the file can use exchange.
+without `NO_XDEV` and probes the resulting directory. For example, on a
+Btrfs root with `drivers/net` on tmpfs, the four-writer cap still applies
+but `foo.c` uses `renameat`. In the opposite layout the file can use exchange.
 
 If `openat2` is unavailable or a parent is missing, `parent_dir` walks
 one component at a time with `O_NOFOLLOW`. It creates missing directories
 only when requested. A symlink at the leaf is data: `append_leaf` uses
 `AT_SYMLINK_NOFOLLOW` and reads the link target with `readlinkat`.
-Keep the tree stable during a push. There is no tree-wide lock, and the
-regular-file reader can stop once it has read the size reported by `fstat`.
+Keep the series, patches and working files stable while a command runs.
+There is no tree-wide lock, and the regular-file reader can stop once
+it has read the size reported by `fstat`.
 
 ### Why Btrfs uses `RENAME_EXCHANGE`
 
@@ -322,7 +348,7 @@ cut the number of writes from 30,651 to 24,924 and won 8 of 16 pairs.
 
 [`save_index`](../src/rapid/push.blood) interleaves contiguous ranges
 of groups, called strips, to spread neighboring files across the save
-order. For `n > 0` groups and a writer limit `w`, there are
+order. For `n > 0` groups and a root writer limit `w`, there are
 `s = min(n, 8*w)` strips, or one when `w = 1`. The first `n % s` strips
 have one extra group. For zero-based rank `k`:
 
@@ -332,27 +358,97 @@ start = strip * (n / s) + min(strip, n % s)    # integer division
 group = start + k / s
 ```
 
-Blood's `for_n_bounded` workers claim work dynamically. XFS and tmpfs
-use one group per claim. On a Btrfs root, after a successful apply with
-multiple writers and `n > s`, `btrfs_runs` batches up to eight neighboring
-single-file groups in one strip with the same parent directory. A group
-tracking several paths forms a run of its own. A partial save after a
-failed apply uses individual groups.
+`save_workers` can reduce the writer count to one after bquilt computes
+the strips. Single-writer saves and roots other than Btrfs use Blood's
+`for_n_bounded` to claim one rank at a time. The loop returns results in
+rank order. In either schedule the group index supplies the temporary
+file slot, so a change in worker assignment leaves the slot unchanged.
+
+Parallel saves on a Btrfs root use two more steps:
+
+1. **Runs.** After a successful apply with `n > s`, `btrfs_runs` batches
+   up to eight adjacent single-file groups in one strip with the same
+   parent directory. A group tracking several paths forms a run of its
+   own. A partial save after a failed apply uses single-group runs.
+2. **Lanes.** `save_owners` joins runs that touch the same parent path,
+   even across strips. A rename from `a/` to `b/` ties those directories
+   together. A second rename from `b/` to `c/` puts all three in one lane.
+   `save_lanes` collects the runs in each lane in order of starting rank.
+   One writer handles the entire lane. This can serialize a whole push.
+   Parent names are compared as bytes, so aliases through bind mounts
+   can escape detection. If the parent map cannot get a random seed,
+   all runs share one lane.
+
+`for_n_bounded` starts up to `min(writers, lanes.len())` writer tasks.
+Each repeatedly claims a lane with a relaxed atomic fetch-add. The
+counter only has to give each claim a distinct index. The tasks read
+immutable states, runs and lanes, keep their own lowest-ranked errors
+and return them through the task join. A writer can claim another lane
+as soon as it finishes its current one.
+
 The [writer-count trials](benchmarks-0.1.2.md#why-keep-four-btrfs-writers)
 explain the cap: a fifth writer raised median system CPU time during
 saving from 4.16 to 5.03 seconds in the profiles and beat the four-writer
-control in 9 of 12 separately timed runs.
+control in 9 of 12 separately timed runs. The
+[directory scheduling and edit trials](benchmarks-0.1.2.md#combining-the-directory-scheduler-and-worker-edits)
+also tested the two changes together.
 
 The rank of offset `j` in a run starting at `k` is `k + j*s`.
 With 33 groups and two writers, the 16 strips start at groups
 `0, 3, 5, …, 31`. A run starting at group 0 can save groups 0, 1 and 2
 at ranks 0, 16 and 32. Group 3 has rank 1. If group 1 fails with `EINVAL`
 and group 3 with `ENOENT`, bquilt reports `ENOENT` even if it saw
-`EINVAL` first. The writers attempt the remaining groups before returning
-the lowest-ranked error. Run the
+`EINVAL` first. The writers attempt the remaining groups before
+`save_states` returns the lowest-ranked error across all writers.
+Only after the group writes succeed does it clean up empty directories
+and save requested backups. Run the
 [save-error test](../src/rapid/push_tests.blood)
 [on Btrfs and another filesystem](../CONTRIBUTING.md#contributing)
 to exercise both schedules.
+
+### Placing Btrfs writers
+
+This experimental optimization runs automatically on eligible saves.
+[`writer_cpus`](../src/rapid/placement.blood) runs once before dispatch
+when `save_workers` returns four, `Tasks.width()` is at least four and
+the scheduler has at least four lanes and 4,096 groups on a Btrfs root.
+`--threads 3` skips placement even with a larger pool. Setting
+`BLOOD_THREADS` to 1, 2 or 3 also skips placement with `--threads 8`.
+One patch can touch 4,096 groups. A partial save counts all scheduled
+groups, including any with no edits in the successful prefix.
+
+`sched_getcpu` reports the dispatching thread's current CPU. Under
+`/sys/devices/system/cpu/cpuN/`, bquilt checks that `cache/index3/level`
+is `3` and `cache/index3/type` is `Unified`. It intersects that cache's
+`shared_cpu_map` with the thread's `sched_getaffinity` mask. The
+intersection must contain the sampled CPU. If it already covers all
+allowed CPUs, no change is needed.
+Otherwise it counts distinct cores in the intersection by skipping
+siblings listed in `topology/core_cpus` for each core already counted.
+`cpu_map` reads [hexadecimal groups](../src/rapid/placement_tests.blood)
+from the right, with CPU 0 in the low bit. Missing or malformed values,
+a mask wider than 1,024 bits or fewer than four available cores in this
+cache disable the hint. bquilt does not search other caches.
+
+With CPUs `0-7` on the EPYC host, a dispatch on CPU 2
+selects `0-3`, and a dispatch on CPU 6 selects `4-7`. With
+`0-7,64-71`, the first cache contributes `0-3,64-67`. Its eight logical
+CPUs count as four cores. The proposed mask includes both SMT siblings
+where allowed, and Linux chooses where each writer runs within it.
+
+At the start of each writer task, `place_writer` reads the executing
+thread's own mask and checks that it includes the whole proposed mask.
+Only then does it call `sched_setaffinity(0, ...)` for that thread.
+The placement covers the lane loop. On exit, including after a write
+error, `restore_writer` tries to restore the saved mask if the thread's
+current mask still matches the hint. Checking and setting affinity are
+separate system calls, so avoid changing a writer's affinity mid-save.
+Affinity errors leave the save result alone. Restoration is best effort.
+
+The [L3 placement experiment](benchmarks-0.1.2.md#placing-btrfs-writers-on-one-l3-cache)
+used an external observer to change the affinity of every thread from
+the start of saving until process exit. In bquilt, only threads executing
+writer tasks request a change.
 
 ### Failure and recovery
 
@@ -363,9 +459,9 @@ to exercise both schedules.
   rollback removes the new `b`. Immediately before changing each existing
   path except the last, `save_renames` calls `keep_path` to hard-link the
   original to a `.bquilt.keep.*` name. Failure to create a link or save
-  a file starts rollback in reverse order. `release_paths` restores the original
-  inodes on failure and drops the links on success. Quilt `refresh`
-  uses the same helpers.
+  a file starts rollback in reverse order. `release_paths` restores the
+  original inodes on failure and drops the links on success. Quilt
+  `refresh` uses the same helpers.
 - If any target component starts with `.bquilt.`, `save_workers` uses
   one writer while retaining the original ranks. A second writer could
   replace a live rollback link or try to create a directory where that
