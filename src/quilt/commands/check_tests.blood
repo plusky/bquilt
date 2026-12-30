@@ -407,6 +407,41 @@ test "check omit-next protects flat sources and reports failures and blockers" {
     }
 }
 
+test "check omit-next checks name conflicts in the remaining series" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        qput(root, "patches/a", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n")?
+        qput(root, "f", "old\n")?
+        for raw in ["a\na\n", "a\na\na\n"] {
+            qput(root, "patches/series", raw)?
+            let q = Q {}
+            qload(root, mut q, "check")?
+            let result = check_capture(root, q, [b"--omit-next", b"--strict", b"--json"])?
+            let doc = std.json.Cursor.new(result.out)
+            assert doc.field("omitted")?.field("index")?.as_u64()? == 1
+            let patches = doc.field("patches")?
+            assert patches.index(0)?.field("index")?.as_u64()? == 2
+            assert patches.index(0)?.field("status")?.as_str()? == "passed"
+            if q.names.len() == 2 { assert result.code == 0 }
+            else {
+                assert result.code == 1
+                assert patches.index(1)?.field("error")?.as_str()? == "Duplicate patch name"
+            }
+            assert std.bytes.eq(load(root, "patches/series", false)?.data, raw)
+            assert load(root, "f", false)?.data == b"old\n" && !qexists(root, ".pc")
+        }
+        qput(root, "patches/series", "a\na/b\n")?
+        let q = Q {}
+        qload(root, mut q, "check")?
+        let nested = check_capture(root, q, [b"--omit-next", b"--json"])?
+        let entry = std.json.Cursor.new(nested.out).field("patches")?.index(0)?
+        assert nested.code == 1 && entry.field("error")?.as_str()?.starts_with("Cannot resolve patch")
+    }
+}
+
 test "check omit-next handles the last entry and refuses missing or invalid omissions" {
     provide { std.sys.Host, std.os.Libc, Posix } {
         let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
@@ -424,12 +459,13 @@ test "check omit-next handles the last entry and refuses missing or invalid omis
         assert doc.field("summary")?.field("remaining")?.as_u64()? == 0
         qput(root, ".pc/.version", "2\n")?
         qput(root, ".pc/applied-patches", "last\n")?
-        let invalid: Vec<Vec<u8>> = [b"last", b"last\nlast", b"last\nmissing\xff"]
-        for raw in invalid {
+        let invalid: Vec<(Vec<u8>, str)> = [(b"last", "No unapplied patch to omit"),
+            (b"last\nlast", "Duplicate patch name"), (b"last\nmissing\xff", "Missing patch")]
+        for (raw, message) in invalid {
             qput(root, "patches/series", raw)?
             qload(root, mut q, "check")?
             let bad = check_capture(root, q, [b"--json", b"--omit-next"])?
-            assert bad.code == 1 && !std.json.Cursor.new(bad.out).field("error")?.as_str()?.is_empty()
+            assert bad.code == 1 && std.json.Cursor.new(bad.out).field("error")?.as_str()? == message
             assert load(root, "patches/series", false)?.data == raw
         }
         assert load(root, ".pc/applied-patches", false)?.data == b"last\n"

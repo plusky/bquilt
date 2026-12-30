@@ -709,15 +709,21 @@ priv fn check_scan(root: std.os.DirFd, q: Q, opt: CheckOptions, mut plan: CheckP
                            planning: opt.prefix || plan.reorder, reorder: plan.reorder, dpkg_source: opt.dpkg_source }
     let names = std.SecureMap.new<Vec<u8>, u64>()?
     for i in 0..q.names.len() {
-        if !names.contains(q.names[i]) { names.insert(q.names[i].clone(), i) }
         if q.patches == b"." { tree.sources.insert(q.names[i].clone(), true) }
+        if opt.omit_next && i == start {
+            // Validate against the applied prefix and protect the source, but free its name for replay.
+            let omitted = check_source(base, q, i, names) catch {
+                Problem { message, .. } => return check_omit_error(opt.json, message, q.names[i])?,
+            }
+            if q.linked_patches.is_empty() { tree.sources.insert(move omitted.path, true) }
+            continue
+        }
+        if !names.contains(q.names[i]) { names.insert(q.names[i].clone(), i) }
     }
     let inputs: Vec<Result<QioTarget, Problem>> = []
     for i in 0..q.names.len() {
+        if opt.omit_next && i == start { continue }
         let source = try check_source(base, q, i, names)
-        if opt.omit_next && i == start && source is .Err(problem) {
-            return check_omit_error(opt.json, problem.message, q.names[i])?
-        }
         if plan.reorder {
             match source {
                 .Ok(target) => {
@@ -729,7 +735,7 @@ priv fn check_scan(root: std.os.DirFd, q: Q, opt: CheckOptions, mut plan: CheckP
             }
         }
         if q.linked_patches.is_empty() && source is .Ok(target) { tree.sources.insert(target.path.clone(), true) }
-        if i >= start { inputs.push(move source) }
+        if i >= first { inputs.push(move source) }
         else if first < q.names.len() {
             for path in qfiles(root, q, q.names[i])? {
                 let id = check_id(mut tree, path)
@@ -758,7 +764,7 @@ priv fn check_scan(root: std.os.DirFd, q: Q, opt: CheckOptions, mut plan: CheckP
         let report = if refresh {
             CheckPatch { blocked: true, error: Problem { message: "Topmost patch needs refresh", path: q.applied[start - 1].clone() } }
         } else {
-            check_one(root, base, mut tree, i, inputs[i - start], mut entry, mut push) catch {
+            check_one(root, base, mut tree, i, inputs[i - first], mut entry, mut push) catch {
                 Problem { message, path } => CheckPatch { failed: true, error: Problem { message: move message, path: move path } },
             }
         }

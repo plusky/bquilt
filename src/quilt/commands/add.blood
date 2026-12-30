@@ -7,26 +7,36 @@ priv struct AddInput {
 }
 
 priv fn add_input(root: std.os.DirFd, q: Q, arg: [u8], directory: [u8], mut used: std.SecureMap<Vec<u8>, bool>) -> AddInput
-    needs { std.os.Libc, Posix } fails { Problem, std.os.Errno }
+    needs { std.os.Libc, Posix } fails { Problem }
 {
     // Validate directories cancelled by ".." before normalizing the operand.
     let path = qio_relative(root, q.subdir, arg) ?? { fail Problem { message: "Unsafe path", path: bytes(arg) } }
+    if path.is_empty() { fail Problem { message: "Invalid filename", path: bytes(arg) } }
     qtarget(q, path)?
     qcheck_directory(directory, path)?
-    if path.is_empty() || used.contains(path) { fail Problem { message: "Overlapping path", path: move path } }
+    if used.contains(path) { fail Problem { message: "Overlapping path", path: move path } }
     used.insert(path.clone(), true)
     for name in q.applied {
-        if stack_mode(root, qbackup(q, name, path))? != 0 {
+        let backup = qbackup(q, name, path)
+        let mode = stack_mode(root, backup) catch {
+            std.os.Errno { code } => fail Problem { message: "Cannot inspect backup (errno $code)", path: move backup },
+        }
+        if mode != 0 {
             let tracked = qcat(qd_quote(path, false), " is already tracked by ", qdisplay(q, name))
             fail Problem { message: "", path: qcat(tracked, "; save your edits separately before quilt remove, then re-add with the right baseline", "") }
         }
     }
-    let .Some(st) = edit_stat(root, path)? else { fail Problem { message: "File not found", path: move path } }
+    let stat = edit_stat(root, path) catch {
+        std.os.Errno { code } => fail Problem { message: "Cannot inspect file (errno $code)", path: move path },
+    }
+    let .Some(st) = stat else { fail Problem { message: "File not found", path: move path } }
     // Another link could be a patch source or a saved original.
     if (std.sys.stat_mode(st) & 0o170000) != 0o100000 || std.sys.stat_nlink(st) != 1 {
         fail Problem { message: "Expected a regular file without other hard links", path: move path }
     }
-    let image = read_image(root, path, false)?
+    let image = read_image(root, path, false) catch {
+        std.os.Errno { code } => fail Problem { message: "Cannot read file (errno $code)", path: move path },
+    }
     if (image.mode & 0o170000) != 0o100000 || image.data.is_empty() || image.data.contains(0) {
         fail Problem { message: "Expected a nonempty text file", path: move path }
     }
@@ -57,10 +67,12 @@ priv fn add_preview(original: AddInput, edited: AddInput, file: [u8], modes: boo
     defer std.os.close_quiet(move fd)
     std.os.write_all(fd, original.image.data)?
     let old = if original.image.exists { move a } else { bytes("/dev/null") }
-    let diff = qexec([b"/usr/bin/diff", b"-u", b"--label", move old, b"--label", move b,
-                      b"--", setup_fd(fd.borrow().raw_fd()), b"-"], edited.image.data)?
+    let diff = qexec([b"/usr/bin/env", b"LC_ALL=C", b"diff", b"-u", b"--label", move old, b"--label", move b,
+                      b"--", setup_fd(fd.borrow().raw_fd()), b"-"], edited.image.data) ?? {
+        fail Problem { message: "Cannot run diff", path: edited.path.clone() }
+    }
     if diff.code != 1 || !std.bytes.starts_with(diff.out, "--- ") {
-        fail Problem { message: "Cannot preview changes", path: edited.path.clone() }
+        fail Problem { message: "Cannot preview changes with diff", path: edited.path.clone() }
     }
     qout(diff.out)?
 }
@@ -88,12 +100,21 @@ priv fn late_add(root: std.os.DirFd, q: Q, patch: [u8], directory: [u8], opt: Ed
     needs { std.os.Libc, Posix, std.sys.Process, std.sys.Stdio, std.sys.Random }
     fails { Problem, std.os.Errno, std.sys.IoError }
 {
-    if !stack_source(q, patch) || !q.linked_patches.is_empty() {
+    if !q.linked_patches.is_empty() {
+        fail Problem { message: "add --new and --from require a local patch directory (found symlink)", path: q.patches.clone() }
+    }
+    if !stack_source(q, patch) {
         fail Problem { message: "Unsafe patch location", path: bytes(patch) }
     }
     let used = std.SecureMap.new<Vec<u8>, bool>()?
+    let linked_top = false
     for name in q.names {
-        let source = qio_resolve(root, qpatch(q, name), .Read)?
+        let path = qpatch(q, name)
+        let source = qio_resolve(root, path, .Read) catch {
+            std.os.Errno { code } => fail Problem { message: "Cannot resolve patch (errno $code)", path: move path },
+            _ => ?,
+        }
+        if source.path != path && std.bytes.eq(name, patch) { linked_top = true }
         used.insert(move source.path, true)
     }
     let original = if opt.original.is_empty() { AddInput {} } else { add_input(root, q, opt.original, "", mut used)? }
@@ -103,11 +124,22 @@ priv fn late_add(root: std.os.DirFd, q: Q, patch: [u8], directory: [u8], opt: Ed
     if !opt.apply { qout(qcat("Preview only: use --apply to add to patch ", name, "\n"))? }
     for arg in opt.files {
         let edited = add_input(root, q, arg, directory, mut used)?
-        let modes = ((original.image.mode ^ edited.image.mode) & 0o111) != 0
+        let before = original.image.mode
+        let after = edited.image.mode
+        let exec_change = (before == 0o100644 && after == 0o100755) || (before == 0o100755 && after == 0o100644)
+        let modes = if original.image.exists { exec_change && !linked_top } else { (after & 0o111) != 0 }
         if !original.image.exists {
             report.err.push_bytes(qcat("Warning: after refresh, pop will remove ", qd_quote(edited.path, false), "\n"))
         } else if modes {
             report.err.push_str("Use refresh --record-exec to keep the executable bit change.\n")
+        } else if before != after {
+            if original.image.data == edited.image.data {
+                if exec_change && linked_top {
+                    fail Problem { message: "Cannot record a mode change through a patch symlink", path: qpatch(q, patch) }
+                }
+                fail Problem { message: "--from only supports mode changes between 0644 and 0755", path: edited.path.clone() }
+            }
+            report.err.push_bytes(qcat("Warning: refresh will omit the unsupported mode change for ", qd_quote(edited.path, false), "\n"))
         } else if original.image.data == edited.image.data {
             fail Problem { message: "No changes from original", path: edited.path.clone() }
         }

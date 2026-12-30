@@ -1,5 +1,16 @@
 namespace bquilt
 
+priv fn add_refused(root: std.os.DirFd, q: Q, args: [Vec<u8>], reason: str, expected: [u8]) -> bool
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random }
+    fails { std.os.Errno, std.sys.IoError }
+{
+    let _ = q_edit(root, q, "add", args) catch {
+        Problem { message, path } => { return message.starts_with(reason) && std.bytes.eq(path, expected) },
+        _ => ?,
+    }
+    false
+}
+
 test "late add previews creations and edits before recording baselines for refresh, pop and push" {
     provide { PopTest, std.os.Libc, Posix } {
         let root = std.os.DirFd.open_dir_bytes(".")?
@@ -112,6 +123,10 @@ test "late add refuses unsafe, ambiguous and already tracked inputs before regis
         save(root, ".pc/p/trap", Image { exists: true, mode: 0o120000, data: b"../../dir" }, true, 4096, 0)?
         qput(root, "trap/file", "safe\n")?
         root.link_at_bytes("b", root, "other", 0)?
+        assert add_refused(root, q, [b"--new", b"."], "Invalid filename", ".")?
+        assert add_refused(root, q, [b"--from=dir/..", b"plain"], "Invalid filename", "dir/..")?
+        assert add_refused(root, q, [b"--new", b"link/a"], "Cannot inspect file", "link/a")?
+        assert add_refused(root, q, [b"--new", b"trap/file"], "Cannot inspect backup", ".pc/p/trap/file")?
         let invalid: Vec<Vec<u8>> = [
             b"missing", b"empty", b"binary", b"dir", b"alias", b"link/a", b"link/../plain", b"trap/file",
             b"../b", b"/etc/passwd", b".pc/applied-patches", b".timestamp", b"patches/series", b"source",
@@ -128,11 +143,34 @@ test "late add refuses unsafe, ambiguous and already tracked inputs before regis
         assert qread(root, "dir/a")? == b"edit\n" && qread(root, "tracked")? == b"unsaved\n"
         assert qread(root, ".pc/prev/tracked")? == b"first\n" && qread(root, ".pc/p/tracked")? == b"prior\n"
         assert qread(root, ".pc/applied-patches")? == b"prev\np\n" && qread(root, "source")? == b"header\n"
+        qunlink(root, "source")?
+        assert add_refused(root, q, [b"--new", b"--apply", b"dir/a"], "Cannot resolve patch", "patches/p")?
+        assert !qexists(root, ".pc/p/dir")
+        qput(root, "source", "header\n")?
         q.raw = b"prev\np -d dir\n"
         assert (q_edit(root, q, "add", [b"--new", b"--apply", b"dir/a", b"plain"]) ?? 1) != 0
         assert !qexists(root, ".pc/p/dir") && !qexists(root, ".pc/p/plain")
         assert q_edit(root, q, "add", [b"--new", b"--apply", b"dir/a"])? == 0
         assert qread(root, ".pc/p/dir/a")?.is_empty() && qexists(root, ".pc/p/dir/a")
+    }
+}
+
+test "late add explains the local patch directory requirement in setup trees" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-add-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = Q {}
+        qput(root, "series", "p\n")?
+        qdb(root, q)?
+        qlog(root, q, [b"p"])?
+        save(root, "patches", Image { exists: true, mode: 0o120000, data: b".." }, true, 4096, 0)?
+        qload(root, mut q, "add")?
+        qput(root, "f", "text\n")?
+        assert add_refused(root, q, [b"--new", b"--apply", b"f"], "add --new and --from require a local patch directory", "patches")?
+        assert !qexists(root, ".pc/p/f")
+        assert q_edit(root, q, "add", [b"f"])? == 0
     }
 }
 
@@ -145,12 +183,51 @@ test "late add preserves the original mode and previews executable-only changes"
         let q = pop_test_stack(root, [b"p"])?
         save(root, "old", Image { exists: true, mode: 0o100644, data: b"same\n" }, true, 4096, 0)?
         save(root, "f", Image { exists: true, mode: 0o100755, data: b"same\n" }, true, 4096, 0)?
+        qput(root, "source", "header\n")?
+        save(root, "patches/p", Image { exists: true, mode: 0o120000, data: b"../source" }, true, 4096, 0)?
+        assert add_refused(root, q, [b"--from=old", b"--apply", b"f"], "Cannot record a mode change through a patch symlink", "patches/p")?
+        assert !qexists(root, ".pc/p/f")
+        qunlink(root, "patches/p")?
+        assert q_edit(root, q, "add", [b"--from=f", b"old"])? == 0
+        assert std.bytes.ends_with(std.sys.Stdio.CaptureControl.stdout_bytes(), "old mode 100755\nnew mode 100644\n")
         assert q_edit(root, q, "add", [b"--from=old", b"f"])? == 0
         assert std.bytes.ends_with(std.sys.Stdio.CaptureControl.stdout_bytes(), "old mode 100644\nnew mode 100755\n")
+        assert std.bytes.starts_with(std.sys.Stdio.CaptureControl.stderr_bytes(), "Use refresh --record-exec")
         assert !qexists(root, ".pc/p/f")
         assert q_edit(root, q, "add", [b"--apply", b"--from=old", b"f"])? == 0
         assert read_image(root, ".pc/p/f", false)?.mode == 0o100644
         assert read_image(root, "f", false)?.mode == 0o100755
+    }
+}
+
+test "late add rejects unsupported mode-only changes and warns on text edits" {
+    provide { PopTest, std.os.Libc, Posix } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-add-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let q = pop_test_stack(root, [b"p"])?
+        let reason = "--from only supports mode changes between 0644 and 0755"
+        for (before, after) in [(0o100700u32, 0o100755u32), (0o100644u32, 0o100640u32)] {
+            save(root, "old", Image { exists: true, mode: before, data: b"same\n" }, true, 4096, 0)?
+            save(root, "f", Image { exists: true, mode: after, data: b"same\n" }, true, 4096, 0)?
+            assert add_refused(root, q, [b"--from=old", b"f"], reason, "f")?
+            assert add_refused(root, q, [b"--from=old", b"--apply", b"f"], reason, "f")?
+            assert !qexists(root, ".pc/p/f")
+        }
+        save(root, "f", Image { exists: true, mode: 0o100755, data: b"changed\n" }, true, 4096, 0)?
+        save(root, "old", Image { exists: true, mode: 0o100700, data: b"same\n" }, true, 4096, 0)?
+        provide { std.sys.Process.Test } {
+            assert add_refused(root, q, [b"--from=old", b"f"], "Cannot run diff", "f")?
+        }
+        assert q_edit(root, q, "add", [b"--from=old", b"f"])? == 0
+        let out = std.sys.Stdio.CaptureControl.stdout_bytes()
+        assert std.bytes.ends_with(out, "-same\n+changed\n") && std.bytes.find(out, 0, out.len(), "old mode") == out.len()
+        assert q_edit(root, q, "add", [b"--from=old", b"--apply", b"f"])? == 0
+        let err = std.sys.Stdio.CaptureControl.stderr_bytes()
+        assert std.bytes.find(err, 0, err.len(), "unsupported mode change") < err.len()
+        assert std.bytes.find(err, 0, err.len(), "--record-exec") == err.len()
+        assert read_image(root, ".pc/p/f", false)?.mode == 0o100700
     }
 }
 
