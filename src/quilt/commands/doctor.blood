@@ -411,7 +411,7 @@ priv fn q_doctor(root: std.os.DirFd, q: Q, args: [Vec<u8>]) -> u8
 {
     let json = qindex(args, "--json") < args.len()
     if json && args.len() != 1 { return doctor_json_error("usage", "Usage: bquilt doctor [--json]", "")? }
-    if !json && args.len() != 0 { qerr("Usage: bquilt doctor\n")?; return 1 }
+    if !json && args.len() != 0 { qerr("Usage: bquilt doctor [--json]\n")?; return 1 }
     let mode = stack_mode(root, q.pc) catch {
         std.os.Errno { code } => {
             let message = "cannot inspect metadata directory (errno $code)"

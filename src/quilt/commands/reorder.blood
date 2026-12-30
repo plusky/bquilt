@@ -51,11 +51,19 @@ priv fn reorder_result(tree: CheckTree, report: CheckPatch, status: str) -> Vec<
     bytes(std.crypto.sha256(out.view_of()))
 }
 
+priv fn reorder_problem(problem: Problem, name: [u8]) -> Problem {
+    if !problem.path.is_empty() { return problem.clone() }
+    Problem { message: problem.message.clone(), path: bytes(name) }
+}
+
 priv fn check_plan(mut plan: CheckPlan, mut tree: CheckTree, report: CheckPatch, i: u64,
                    status: str, strict: bool, name: [u8]) fails { Problem }
 {
-    if !report.error.message.is_empty() {
-        if plan.reorder { fail Problem { message: report.error.message.clone(), path: bytes(name) } }
+    if !tree.plan_error.message.is_empty() || !report.error.message.is_empty() {
+        if plan.reorder {
+            if !tree.plan_error.message.is_empty() { fail reorder_problem(tree.plan_error, name) }
+            fail reorder_problem(report.error, name)
+        }
         plan.unknown = true
     }
     if plan.reorder { plan.results.push(reorder_result(tree, report, status)) }
@@ -135,8 +143,11 @@ priv fn reorder_series(q: Q, first: u64, order: [u64]) -> Q fails { Problem } {
 
 priv fn reorder_validate(root: std.os.DirFd, q: Q) needs { std.os.Libc } fails { Problem, std.os.Errno } {
     let .Some(st) = edit_stat(root, q.series)? else { fail Problem { message: "Missing series" } }
-    if !q.linked_patches.is_empty() || std.sys.stat_nlink(st) != 1 || (std.sys.stat_mode(st) & 0o177000) != 0o100000 {
+    if !q.linked_patches.is_empty() || std.sys.stat_nlink(st) != 1 || (std.sys.stat_mode(st) & 0o170000) != 0o100000 {
         fail Problem { message: "Reorder requires an unlinked regular series and local patches", path: q.series.clone() }
+    }
+    if (std.sys.stat_mode(st) & 0o7000) != 0 {
+        fail Problem { message: "Cannot preserve special permission bits on the series", path: q.series.clone() }
     }
     for i in q.applied.len()..q.names.len() {
         let backup = join_path(q.pc, q.names[i])
@@ -180,8 +191,11 @@ priv fn q_reorder(root: std.os.DirFd, q: Q, args: [Vec<u8>]) -> u8
         check_quote(mut out, next.names[i])
         out.push('\n')
     }
-    qout(out)?
-    if !apply { qout("Preview only. Review dependencies across files before using reorder --apply.\n")?; return 0 }
+    if !apply {
+        out.push_str("Preview only. Review dependencies across files before using reorder --apply.\n")
+        qout(out)?
+        return 0
+    }
     let current = q.clone()
     qload(root, mut current, "check")?
     if current.series != q.series || current.raw != q.raw || current.applied != q.applied || current.patches != q.patches {
@@ -189,6 +203,7 @@ priv fn q_reorder(root: std.os.DirFd, q: Q, args: [Vec<u8>]) -> u8
     }
     reorder_validate(root, current)?
     qput(root, q.series, next.raw)?
-    qout("Series reordered. No patches applied.\n")?
+    out.push_str("Series reordered. No patches applied.\n")
+    qout(out)?
     0
 }

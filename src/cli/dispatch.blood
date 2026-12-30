@@ -184,14 +184,14 @@ priv fn run() -> u8
     if std.bytes.eq(cmd, "man") { qout(man_page(words)?)?; return 0 }
     if std.bytes.eq(cmd, "completions") { qout(completions(words)?)?; return 0 }
     let json = cmd == b"doctor" && qindex(words, "--json") < words.len()
-    run_stack(cmd, move words, rc, trace) catch {
+    run_stack(cmd, move words, rc, trace, mut json) catch {
         Problem { message, path } if json => doctor_json_error("inspection_error", message, path)?,
         std.os.Errno { code } if json => doctor_json_error("inspection_error", "cannot open stack (errno $code)", "")?,
         _ => ?,
     }
 }
 
-priv fn run_stack(cmd: Vec<u8>, move words: Vec<Vec<u8>>, rc: [u8], trace: bool) -> u8
+priv fn run_stack(cmd: Vec<u8>, move words: Vec<Vec<u8>>, rc: [u8], trace: bool, mut json: bool) -> u8
     needs { std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Process, std.os.Libc, Posix, std.tasks.Tasks }
     fails { Problem, std.os.Errno, std.sys.IoError }
 {
@@ -200,6 +200,7 @@ priv fn run_stack(cmd: Vec<u8>, move words: Vec<Vec<u8>>, rc: [u8], trace: bool)
     let reorder = cmd == b"reorder"
     // Defaults must never turn a preview into a write.
     let args = if reorder || preview { move words } else { qargs(cmd, words) }
+    if cmd == b"doctor" { json = qindex(args, "--json") < args.len() }
     let q = Q {}
     qprepare(mut q)?
     let root = if std.bytes.eq(cmd, "setup") { setup_root(mut q, args)? } else { qroot(mut q)? }

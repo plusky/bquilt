@@ -65,6 +65,7 @@ priv struct CheckTree {
     ids: std.SecureMap<Vec<u8>, u64>,
     files: Vec<CheckPath> = [],
     planning: bool = false,
+    plan_error: Problem = Problem { message: "" },
     reorder: bool = false,
 }
 
@@ -314,7 +315,9 @@ priv fn check_run(root: std.os.DirFd, mut tree: CheckTree, patch: Patch, reverse
         let detail = CheckFile { binary: !file.binary.is_empty() }
         check_file(root, mut tree, mut report.touched, file, reverse, opt, probe, mut detail) catch {
             Problem { message, path } => {
-                if tree.planning && !probe { report.error = Problem { message: message.clone(), path: path.clone() } }
+                if tree.planning && !probe && tree.plan_error.message.is_empty() {
+                    tree.plan_error = Problem { message: message.clone(), path: path.clone() }
+                }
                 detail.error = move message
                 if detail.path.is_empty() { detail.path = move path }
             },
@@ -605,7 +608,7 @@ priv fn check_scan(root: std.os.DirFd, q: Q, opt: CheckOptions, mut plan: CheckP
                         fail Problem { message: "Cannot reorder linked patches", path: q.names[i].clone() }
                     }
                 },
-                .Err(problem) => fail Problem { message: problem.message.clone(), path: q.names[i].clone() },
+                .Err(problem) => fail reorder_problem(problem, q.names[i]),
             }
         }
         if q.linked_patches.is_empty() && source is .Ok(target) { tree.sources.insert(target.path.clone(), true) }

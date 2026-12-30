@@ -168,6 +168,13 @@ test "doctor checks fresh, new and popped stacks without initializing or refresh
         defer std.os.DirFd.close_quiet(move root)
         let q = Q {}
         assert q_doctor(root, q, [b"-f"])? == 1
+        assert std.bytes.eq(std.sys.Stdio.CaptureControl.stderr_bytes(), "Usage: bquilt doctor [--json]\n")
+        provide { std.sys.Stdio.Capture } {
+            assert q_doctor(root, q, [b"--json", b"-f"])? == 1
+            let doc = std.json.Cursor.new(std.sys.Stdio.CaptureControl.stdout_bytes())
+            assert doc.field("findings")?.index(0)?.field("kind")?.as_str()? == "usage"
+            assert std.sys.Stdio.CaptureControl.stderr_bytes().is_empty()
+        }
         assert doctor_expect(root, q, 1, [b"series"])?
         qput(root, q.series, "# stack\n")?
         assert doctor_expect(root, q, 0, [b"OK"])?

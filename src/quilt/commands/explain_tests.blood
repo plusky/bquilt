@@ -132,6 +132,19 @@ test "explain distinguishes missing inputs, EOF and missing line endings and cli
     }
 }
 
+test "explain distinguishes a full comparison from truncated context at the byte limit" {
+    let limit: u64 = 256 * 1024
+    for n in [limit, limit + 1] {
+        let line = Vec.filled<u8>(n - 1, 'x')
+        line.push('\n')
+        let patch = qparse(qcat("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-", line, "+new\n"), 1)?
+        let h = patch.files[0].hunks[0]
+        let out: Vec<u8> = []
+        explain_context(mut out, h, h.before, line, line_offsets(line), 1, 0, false)
+        assert std.bytes.rfind(out, "Byte comparison limit reached").is_some() == (n > limit)
+    }
+}
+
 test "explain identifies a creation conflict and a deletion with unmatched content" {
     provide { std.sys.Host, std.os.Libc, Posix } {
         let tmp = std.r#test.TempDir.with_prefix("bquilt-")?

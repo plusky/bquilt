@@ -133,7 +133,10 @@ priv fn explain_context(mut out: Vec<u8>, h: Hunk, before: [Line], data: [u8], l
         let wanted = content(h, before[i])
         let actual = if j < n { data[lines[j]..lines[j + 1]] } else { data[data.len()..] }
         let (a, b) = explain_difference(wanted[..std.num.min(room, wanted.len())], actual[..std.num.min(room, actual.len())], loose)
-        if a == room || b == room { out.push_str("        Byte comparison limit reached.\n"); return }
+        if (a == room && wanted.len() > room) || (b == room && actual.len() > room) {
+            out.push_str("        Byte comparison limit reached.\n")
+            return
+        }
         if j < n && a == wanted.len() && b == actual.len() {
             room -= std.num.max(a, b)
             continue

@@ -172,6 +172,7 @@ priv fn fish_flags(mut out: str, cmd: str, condition: str) {
         if cmd == "check" {
             if pair.0 == "--explain PATCH" {
                 when.push(r#"; and not string match -qr -- "^--(prefix|report|json)\$" (commandline -opc)"#)
+                when.push("; and not contains -- --explain (commandline -opc)[1..-2]")
             }
             else if pair.0 == "--report" || pair.0 == "--json" || pair.0 == "--prefix" {
                 when.push("; and not contains -- --explain (commandline -opc)")
@@ -210,6 +211,12 @@ priv fn fish_completion() -> str {
     set -l cmd .
     set -l skip
     for word in (commandline -opc)[2..-1]
+        if test "$cmd" = push
+            if test "$word" = --until-failure
+                set cmd preview
+            end
+            break
+        end
         if set -q skip[1]
             set skip
             continue
@@ -224,19 +231,15 @@ priv fn fish_completion() -> str {
             case '-*'
             case '*'
                 set cmd $word
-                break
+                test "$cmd" = push; or break
         end
-    end
-    if test "$cmd" = push; and contains -- --until-failure (commandline -opc)
-        return 1
     end
     contains -- $cmd $argv; or contains -- $mode:$cmd $argv
 end
 complete -c bquilt -s h -l help -d 'Show usage'
 complete -c bquilt -n '__bquilt_at rapid:.' -f -a push
 complete -c bquilt -n '__bquilt_at rapid:.' -l version
-complete -c bquilt -n '__bquilt_at check doctor recover reorder' -f
-complete -c bquilt -n 'contains -- --until-failure (commandline -opc)' -f
+complete -c bquilt -n '__bquilt_at check doctor recover reorder preview' -f
 complete -c bquilt -n '__bquilt_at completions' -f -a 'bash zsh fish'
 "#
     fish_flags(mut out, "", "__bquilt_at auto:. quilt:.")

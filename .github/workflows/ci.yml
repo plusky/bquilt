@@ -119,6 +119,7 @@ jobs:
           fish --no-config -c 'source fish/vendor_completions.d/bquilt.fish; complete -C "bquilt check --fu"' \
             | grep '^--fuzz='
       - name: Test the packaged binary
+        shell: bash
         run: |
           work=$(mktemp -d)
           tar -xzf bquilt-*.tar.gz --strip-components=1 -C "$work"
@@ -179,6 +180,8 @@ jobs:
           printf 'updated\n' | cmp - file
           ../bquilt doctor
           ../bquilt doctor --json | python3 -m json.tool > /dev/null
+          if QUILT_DOCTOR_ARGS=--json QUILT_PC=../bad ../bquilt doctor > finding; then exit 1; fi
+          grep -F '"kind":"inspection_error"' finding
           ../quilt pop -a
           printf 'bad.patch\n' >> patches/series
           printf '%s\n' '--- a/file' '+++ b/file' '@@ -1 +1 @@' '-missing' '+oops' > patches/bad.patch
@@ -192,8 +195,11 @@ jobs:
           printf 'updated\n' | cmp - file
           printf 'other.patch\n' >> patches/series
           printf '%s\n' '--- /dev/null' '+++ b/other' '@@ -0,0 +1 @@' '+new' > patches/other.patch
-          if ../bquilt check --explain bad.patch; then exit 1; fi
+          if ../bquilt check --explain bad.patch > explanation; then exit 1; fi
+          grep -F 'Hunk #1: expected line 1; FAILED' explanation
           if ../bquilt check --prefix > prefix; then exit 1; fi
+          grep -F 'Stop before #3 "bad.patch" (failed)' prefix
+          grep -F 'Independent exact passes after stop: 1' prefix
           if ../quilt push --until-failure > preview; then exit 1; fi
           cmp prefix preview
           ../bquilt reorder

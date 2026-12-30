@@ -174,9 +174,10 @@ from moving forward.
 Check for dependencies across files, such as a caller that needs a new
 function. The simulation cannot infer those.
 
-Reordering requires a regular series with one hard link and local,
-readable patch sources. It refuses linked patch sources, malformed input
-and unexpected backups for unapplied patches. `--apply` must be explicit;
+Reordering requires a regular series with one hard link and no special
+permission bits. Patch sources must be local and readable. It refuses
+linked sources, malformed input and unexpected backups for unapplied
+patches. `--apply` must be explicit;
 `QUILT_REORDER_ARGS` is ignored. Leave other tools idle while it runs.
 Only the series changes. Options and inline comments travel with each
 entry. Standalone comments, blank lines and line endings stay in place.
