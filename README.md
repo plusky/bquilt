@@ -275,6 +275,10 @@ there, bquilt won 10 of 12 rounds, with a 2.7% lower median. In an
 on those eight cores, bquilt took 1.603 seconds on Btrfs and rapidquilt
 took 1.589.
 
+In [19 further sets on those eight cores](docs/benchmarks-0.1.2.md#limiting-affinity-to-the-writers),
+the published 0.1.2 binary had a lower median than rapidquilt in every
+set and won **208/228 pairs**. Its largest loss was 161 ms.
+
 In 22 separate kernel comparisons, **median peak RSS was 34–59% lower**
 with bquilt (0.84–1.36 vs 1.77–2.33 GiB). On ARM64 tmpfs, bquilt had up
 to 3.1 times as many minor faults with one worker and 3.9% more voluntary

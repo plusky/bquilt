@@ -948,7 +948,7 @@ the host's `pswpin` counter rose by two pages during a 0.1.1 run and
 two during a prior-preview run, plus 14 between runs. We kept every
 sample. There were no swap-outs.
 
-Published 0.1.2 won 10/12 and 9/12 against rapidquilt. Across all
+Published 0.1.2 won 10/12 and 9/12 against rapidquilt. Across the first
 17 six-program sets it had a lower median every time, winning **187/204**
 pairs (92/102 earlier, 95/102 later). Its largest loss was 74.2 ms.
 
@@ -991,6 +991,60 @@ the four split across two caches. The second comparison keeps core
 count constant. We did not count cache misses, so the timings alone
 cannot attribute the gain to fewer misses. All 18 output trees passed.
 These instrumented runs are separate from release timings.
+
+### Limiting affinity to the writers
+
+The [0.1.3 preview](https://github.com/plusky/bquilt/actions/runs/52721429882)
+beat rapidquilt in **24/24 paired kernel pushes**. This result covers
+one configuration: eight EPYC cores on Btrfs. The
+[40-configuration comparison](#what-we-measured) covers released 0.1.2.
+
+The preview builds on the [directory scheduler and deferred edits](#combining-the-directory-scheduler-and-worker-edits)
+with [rename recovery](#native-builds-with-rename-recovery). It keeps the
+ordinary read flags. Four writers [claim directory lanes](https://github.com/plusky/bquilt/blob/4bae2e1c26ba37b86ff7ac7f0eeec09440b03a13/src/rapid/push.blood#L512-L542)
+with a relaxed atomic fetch-add. Each writer sets affinity at most once
+before its loop and attempts to restore it on exit. The comparison with
+the prior preview includes both the loop change and CPU placement.
+
+The [L3 check](https://github.com/plusky/bquilt/blob/4bae2e1c26ba37b86ff7ac7f0eeec09440b03a13/src/rapid/placement.blood#L46-L87)
+requires four Btrfs writers, at least 4,096 file groups, at least four
+lanes and a worker pool of four or more. For the dispatching CPU,
+it intersects `cache/index3/shared_cpu_map` with the allowed CPUs and uses
+`topology/core_cpus` to check for four distinct physical cores. With
+`taskset -c 0-7` on this host, dispatch on CPU 2 selects 0–3 and dispatch
+on CPU 6 selects 4–7. With only two cores and their SMT siblings per
+cache, the mask stays unchanged. A writer skips a mask that would widen
+its own and checks that the mask still matches before restoring it.
+In eight separate 4,096-file tests, we observed all 20 narrowed threads
+return to their original masks, including on a denied save and its retry.
+
+We ran two fresh sets of [12 balanced rounds](#reading-hard-linked-kernel-trees)
+on CPUs 0–7, with eight workers and no external affinity changes. The
+[control](https://github.com/plusky/bquilt/actions/runs/52705340062) has
+the rename fixes. The [prior preview](https://github.com/plusky/bquilt/actions/runs/52705849623)
+also groups writes by directory and defers repeated edits. Times cover
+the whole push, including topology lookup. Cells give the median
+and nearest-rank p90 in milliseconds. Wins count pairs in which the new
+preview finished sooner than the named program.
+
+| Program | First, median / p90 | Preview wins | Repeat, median / p90 | Preview wins |
+|---|---:|---:|---:|---:|
+| Shared L3 preview | 1,385.0 / 1,416.3 | — | 1,406.5 / 1,451.6 | — |
+| Control | 1,517.5 / 1,603.0 | 12/12 | 1,571.7 / 1,588.1 | 12/12 |
+| Prior preview | 1,469.4 / 1,509.9 | 11/12 | 1,461.2 / 1,501.4 | 11/12 |
+| 0.1.2 | 1,514.7 / 1,614.5 | 12/12 | 1,531.7 / 1,628.3 | 11/12 |
+| 0.1.1 | 1,545.1 / 1,637.9 | 12/12 | 1,579.0 / 1,628.2 | 12/12 |
+| rapidquilt | 1,639.7 / 1,787.4 | 12/12 | 1,635.0 / 1,709.8 | 12/12 |
+
+The preview's median was 15.5% and 14.0% lower than rapidquilt's.
+It lost to 0.1.2 once by 5.5 ms and to the prior preview by 3.3 and
+112.2 ms. All 144 trees passed verification. Neither set saw swap I/O.
+
+**Published 0.1.2** won 11/12 and 10/12 against rapidquilt here. Across
+all 19 six-program sets, the same two binaries ran on the same host,
+CPUs and workload. The 0.1.2 median was 2.3–9.2% lower in each set.
+It won **208/228 pairs** (102/114 running earlier, 106/114 later).
+Its largest loss was 161.1 ms.
 
 ## Synthetic series
 
