@@ -209,20 +209,29 @@ changed in the three- and five-writer trials.
 We cross-built the trials and an unchanged 0.1.2 control with the same
 Blood settings as above, Clang 21.1.8 and Zig 0.12.0. Use this control
 to isolate each change. The published executable came from native CI.
-In each block of six rounds every program ran once in each position
-and immediately preceded each other program once within rounds.
+
+Both six-program comparisons used the same cross-built control (SHA-256
+`451ada5c960eb5563d3c223b2f48eaa45b8885ba3948c06b9ab6724b51e432d0`).
+In each block of six rounds every program ran once in each position and
+immediately preceded each other program once within rounds.
+
+We required at least 10 wins in 12 rounds, a lower median and no
+increase in the 90th percentile (p90, the 11th fastest time) against
+the control. A trial also had to beat the medians of both published
+0.1.2 and rapidquilt before advancing to independent confirmation.
 
 Times are medians (ranges) in seconds from **12 uninstrumented rounds**.
-The last two columns count wins against each reference.
+The `vs` columns count wins against each reference. We calculated
+time differences before rounding the medians for the tables.
 
-| Build | Elapsed (s) | vs control | vs rapidquilt |
-|---|---:|---:|---:|
-| Published 0.1.2 | 1.499 (1.432–1.587) | 10/12 | 12/12 |
-| Control (four writers) | 1.548 (1.438–1.664) | — | 9/12 |
-| Five writers | 1.522 (1.338–1.588) | 9/12 | 11/12 |
-| Three writers | 1.678 (1.499–1.738) | 3/12 | 4/12 |
-| Four writers, reuse the parent directory descriptor | 1.542 (1.384–1.595) | 8/12 | 11/12 |
-| rapidquilt | 1.651 (1.555–1.927) | 3/12 | — |
+| Build | Elapsed (s) | vs control | vs rapidquilt | p90 (s) |
+|---|---:|---:|---:|---:|
+| Published 0.1.2 | 1.499 (1.432–1.587) | 10/12 | 12/12 | 1.583 |
+| Control (four writers) | 1.548 (1.438–1.664) | — | 9/12 | 1.633 |
+| Five writers | 1.522 (1.338–1.588) | 9/12 | 11/12 | 1.578 |
+| Three writers | 1.678 (1.499–1.738) | 3/12 | 4/12 | 1.733 |
+| Four writers, reuse the parent directory descriptor | 1.542 (1.384–1.595) | 8/12 | 11/12 | 1.587 |
+| rapidquilt | 1.651 (1.555–1.927) | 3/12 | — | 1.694 |
 
 Five writers beat the matched control in 9/12 rounds and lowered the
 median by 26 ms. In six separate profiled rounds, adding a fifth writer
@@ -232,7 +241,7 @@ than the control's in the uninstrumented runs.
 
 The published binary had a 49 ms lower median than the unchanged
 cross-build. Five writers won only 6/12 rounds against the published
-binary. That comparison includes the build difference.
+binary and fell one win short of the threshold against the control.
 
 #### Repeating the comparison with different preparation
 
@@ -248,8 +257,8 @@ verification outside the timer.
 | `cp -al`, then hash the work tree and patches | 1.519 (1.437–1.669) | 1.631 (1.577–1.743) | 8/8 |
 
 With the usual preparation, bquilt lost three pairs by 29.5–37.0 ms.
-This later head-to-head run had different preceding workloads from
-the six-program comparison. The bquilt median rose by 82 ms and the
+This head-to-head run followed the first six-program comparison
+(three and five writers). The bquilt median rose by 82 ms and the
 rapidquilt median by 6 ms. We could not isolate the cause of the shift.
 Hashing both trees added a median 3.50 s before each launch and reread
 the inputs. This test cannot separate the effects of cache state,
@@ -279,9 +288,8 @@ each worker did during this gap.
 
 #### Testing three more ways to save files
 
-We repeated the six-program comparison on fresh hard-linked trees
-with the same controls and four writers in all three trials. Each
-trial changed one thing:
+In a separate session we repeated the six-program comparison on fresh
+hard-linked trees. We kept four writers in all three trials:
 
 - Try the first file's temporary names for each regular file in a
   batch. Keep exclusive creation and fall back to the file's own
@@ -291,11 +299,7 @@ trial changed one thing:
 - Free completed file buffers and trim the heap while the last
   quarter of runs save their files.
 
-The table gives medians (ranges) and the 11th fastest time (p90) from
-12 uninstrumented rounds. We required at least 10 wins, a lower median
-and no increase in p90 against the unchanged cross-build, plus a lower
-median than both published 0.1.2 and rapidquilt, before advancing a
-trial to independent confirmation.
+The table gives medians (ranges) and p90 from 12 uninstrumented rounds.
 
 | Build | Elapsed (s) | p90 (s) | vs control | vs 0.1.2 | vs rapidquilt |
 |---|---:|---:|---:|---:|---:|
@@ -310,6 +314,11 @@ Published 0.1.2 lost round 10 by 60.5 ms. Its second slowest push
 coincided with rapidquilt's fastest. Two trials beat rapidquilt in every
 round, but neither beat the matched control more than half the time.
 
+The published binary's median was now just 0.45 ms lower than the
+cross-build's, and it won 5/12 rounds against that control, down from
+10/12. Both binaries were unchanged. We cannot attribute the earlier
+49 ms gap to the build alone.
+
 We traced the control and the two directory changes in all six orders.
 With 9,820 reuses of a temporary name per push, median creation time
 summed across writers fell from 878 to 797 ms. We also counted how often
@@ -317,8 +326,9 @@ a writer saved its next file in the same directory. Grouping nearby
 files raised the median count per push from 9,844 to 11,167. Neither
 change reduced median elapsed time in the uninstrumented runs.
 
-Reusing names also changed error handling. On both architectures we
-occupied all 128 temporary names for the second file in a batch.
+Reusing names also changed error handling. On both architectures a
+test wrapper used its own process ID to occupy all 128 temporary names
+for the second file in a batch, then executed the binary with that ID.
 Published 0.1.2 returned `EEXIST` and kept the applied list unchanged.
 The trial used the first file's slot and recorded success.
 
