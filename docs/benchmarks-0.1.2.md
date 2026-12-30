@@ -828,6 +828,49 @@ build took 929.6 ms against rapidquilt's 933.2 ms; with 32 directories,
 747.8 ms against 748.9 ms. It won only **3/6** pairs in each layout.
 These small files exercise scheduling without triggering deferred edits.
 
+### Native builds with rename recovery
+
+We repeated the six-program comparison on the [dual EPYC 9354 host](#hosts-and-cpu-placement)
+using generic x86_64 CI builds, `--threads 8`, CPUs 0–7 and fresh
+hard-linked Btrfs trees. We ran two sets of 12 balanced rounds with the
+[first preview](https://github.com/plusky/bquilt/actions/runs/52703471789)
+and its [control](https://github.com/plusky/bquilt/actions/runs/52702710228).
+Both preserved the source inode on a failed rename.
+
+In a separate ARM64 test, a patch created `.bquilt.keep.<pid>.0.0.0/x`
+while another writer held a temporary rollback link at the parent path.
+With eight workers, both builds failed with `ENOTDIR` in 8 of 10 attempts
+each (five on Btrfs, five on tmpfs). Both passed all ten with one worker.
+We discarded the first preview and ran a fresh kernel comparison with
+the [corrected preview](https://github.com/plusky/bquilt/actions/runs/52705849623)
+and [corrected control](https://github.com/plusky/bquilt/actions/runs/52705340062).
+
+Each cell gives the median / nearest-rank p90 in milliseconds. The
+combined cross-build from the previous experiment is diagnostic only.
+
+| Set | Preview | Control | Combined cross-build | 0.1.2 | 0.1.1 | rapidquilt |
+|---|---:|---:|---:|---:|---:|---:|
+| First | 1,460.1 / 1,551.1 | 1,550.1 / 1,615.3 | 1,502.4 / 1,535.6 | 1,564.6 / 1,604.7 | 1,621.7 / 1,707.5 | 1,647.2 / 1,775.1 |
+| First, repeat | 1,495.9 / 1,524.3 | 1,567.6 / 1,640.7 | 1,462.4 / 1,547.5 | 1,599.8 / 1,649.2 | 1,564.9 / 1,662.7 | 1,637.7 / 1,742.9 |
+| Corrected | 1,496.4 / 1,553.1 | 1,548.8 / 1,586.8 | 1,457.2 / 1,524.8 | 1,527.2 / 1,618.7 | 1,630.4 / 1,724.2 | 1,670.8 / 1,757.9 |
+
+| Set | Preview vs control | vs cross-build | vs 0.1.2 | vs 0.1.1 | vs rapidquilt | 0.1.2 vs rapidquilt |
+|---|---:|---:|---:|---:|---:|---:|
+| First | 10/12 | 7/12 | 9/12 | 10/12 | 12/12 | 11/12 |
+| First, repeat | 11/12 | 5/12 | 10/12 | 10/12 | 12/12 | 9/12 |
+| Corrected | 9/12 | 5/12 | 8/12 | 12/12 | 12/12 | 12/12 |
+
+Published 0.1.2 beat rapidquilt in 32 of these 36 rounds, bringing
+its record across the first 15 six-program comparisons to **168/180**.
+All 216 kernel pushes in the three new sets passed the output checks.
+
+The first preview passed both timing checks. The corrected preview cut
+the control median by 52.3 ms and beat rapidquilt in every round.
+It won all six pairs in which it ran before the control and three of
+six when it ran later. That fell short of the required 10/12, so we
+stopped before confirmation and the release matrix. The earlier
+preview's results cannot qualify a different executable.
+
 ## Synthetic series
 
 This [2,000-patch series](benchmarks.md#generating-the-synthetic-series)

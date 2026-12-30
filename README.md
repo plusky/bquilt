@@ -214,14 +214,17 @@ while another applies both edits to `a.c`. A rename connects the two
 paths. If it joins groups already processed independently, bquilt replays
 the series before saving. `--dry-run` skips all writes.
 
-On Btrfs, bquilt limits parallel push to four concurrent writers. It can
-swap a nonempty regular file with its replacement using `RENAME_EXCHANGE`
-to avoid starting writeback under the directory lock. Other filesystems
-use atomic rename. Both methods leave other hard links to the original
-file intact.
+The [filesystem policy](docs/architecture.md#shared-file-operations)
+separates CPU work from writes. A rapid push with `--threads 16` can
+apply edits on 16 workers but saves with at most four writers on a
+Btrfs root. XFS and tmpfs can use all 16. The destination mount
+determines how each file is replaced, even across a bind mount.
 
-The [architecture guide](docs/architecture.md) maps these steps to the
-source and explains memory use and failure recovery.
+The [architecture guide](docs/architecture.md) covers
+[CPU pinning and SMT](docs/architecture.md#cpu-pinning-and-worker-counts),
+[memory use](docs/architecture.md#memory-and-replay),
+[Btrfs writeback](docs/architecture.md#why-btrfs-uses-rename_exchange)
+and [recovery after a failed save](docs/architecture.md#failure-and-recovery).
 
 ## Build
 
