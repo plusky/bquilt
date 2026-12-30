@@ -674,6 +674,97 @@ unchanged build in 7/12 pairs and the four-permit build in 7/12.
 Both the trial (median 221 ms) and published 0.1.2 (214 ms) beat
 rapidquilt (262 ms) in 12/12 pairs.
 
+### Combining repeated edits before saving
+
+**The trial beat rapidquilt in all 24 full pushes but missed the
+confirmation threshold.** It beat the unchanged build in 11/12 rounds
+on the first run and 8/12 on the repeat. We required at least 10 wins
+in each set. We kept the existing implementation.
+
+In each of the eight six-program Btrfs comparisons, we ran six
+different orders twice each. For every round where published 0.1.2
+lost to rapidquilt, we found a win in the same comparison with the
+same program order. Comparing each loss with its matched win,
+rapidquilt ran faster in all six (median change −105.3 ms).
+0.1.2 ran slower in five (median change +109.6 ms). In four pairs,
+changing either program's time alone would have left 0.1.2 ahead.
+
+The absolute change in the gap between the programs had a median of
+223.7 ms in those six pairs and 75.4 ms in the other 42, where 0.1.2
+won both rounds. Selecting pairs where the winner changed favors
+large swings. Matching the order still left 278–464 seconds between
+starts of the same program. Host writeback and CPU counters include
+other activity, and the timed pushes had no phase instrumentation.
+We cannot attribute the losses to one phase.
+
+We looked for work we could remove before saving. In 12 earlier
+profiled pairs, 0.1.2 used a median 1,346 ms of user CPU between the
+`Applying` and `Saving` messages, against 984 ms for rapidquilt. This
+includes reading and parsing patches. When a worker applies several
+patches to one large file, it can build a new copy after every patch.
+We tried keeping the changes as slices of original and added text.
+The same worker assembled the result at the end of its batch or
+earlier if the next edit needed the full file.
+
+We counted full-file results in two separate ARM64 kernel pushes.
+Of 127,509 file edits, the trial deferred 80,287 and assembled the
+pending changes 18,819 times. The summed lengths of full-file results
+fell from 7.39 GB to 2.60 GB. These figures measure logical file sizes.
+They exclude temporary fragments and do not measure memory traffic
+or disk writes. Both pushes produced the expected trees.
+
+On ARM64 Btrfs we then ran the kernel series with `--dry-run` and
+eight workers. With saving disabled, the trial beat all five other
+builds in every round. Its median was 1.115 s, against 1.185 s for the
+unchanged build, 1.181 s for the [directory scheduler](#one-active-save-run-per-directory),
+1.187 s for 0.1.2, 1.174 s for 0.1.1 and 1.616 s for rapidquilt. All 36 runs
+left the 85,538 input paths unchanged.
+
+On x86_64 we profiled the trial, the unchanged control and the earlier
+directory scheduler in all six orders. The trial reached `Saving` sooner
+after `Applying` than the control in 5/6 rounds (medians 385.6 ms
+and 403.4 ms). Whole-process user instructions fell from a median
+7.08 billion to 6.73 billion and peak RSS from 1,080 to 1,061 MiB.
+In all six pairs the trial had more user-space branch misses over
+the whole push and more voluntary context switches during application.
+We excluded these 18 profiles from the timing comparison.
+
+For the full eight-worker pushes on x86_64 Btrfs, we also required
+a lower median and no higher p90 against the unchanged cross-build,
+plus lower medians than both releases and rapidquilt. The two sets
+used different balanced orders. The earlier directory scheduler was
+included for comparison only. Elapsed times are medians (min–max).
+Each win count compares the row with the named column in the same
+round.
+
+| Session | Build | Elapsed (s) | p90 (s) | vs control | vs directory scheduler | vs 0.1.2 | vs 0.1.1 | vs rapidquilt |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| First | Published 0.1.2 | 1.562 (1.397–1.680) | 1.590 | 7/12 | 3/12 | — | 8/12 | 11/12 |
+| First | Published 0.1.1 | 1.670 (1.519–1.740) | 1.722 | 4/12 | 1/12 | 4/12 | — | 7/12 |
+| First | Unchanged cross-build | 1.578 (1.523–1.663) | 1.624 | — | 3/12 | 5/12 | 8/12 | 10/12 |
+| First | One writer per directory | 1.524 (1.438–1.582) | 1.572 | 9/12 | — | 9/12 | 11/12 | 12/12 |
+| First | Combined edits | 1.543 (1.487–1.586) | 1.579 | 11/12 | 6/12 | 9/12 | 10/12 | 12/12 |
+| First | rapidquilt | 1.662 (1.575–1.906) | 1.761 | 2/12 | 0/12 | 1/12 | 5/12 | — |
+| Repeat | Published 0.1.2 | 1.576 (1.461–1.745) | 1.715 | 5/12 | 3/12 | — | 8/12 | 12/12 |
+| Repeat | Published 0.1.1 | 1.652 (1.432–1.730) | 1.717 | 4/12 | 3/12 | 4/12 | — | 12/12 |
+| Repeat | Unchanged cross-build | 1.552 (1.494–1.655) | 1.648 | — | 3/12 | 7/12 | 8/12 | 12/12 |
+| Repeat | One writer per directory | 1.544 (1.446–1.594) | 1.585 | 9/12 | — | 9/12 | 9/12 | 12/12 |
+| Repeat | Combined edits | 1.539 (1.446–1.616) | 1.595 | 8/12 | 5/12 | 9/12 | 10/12 | 12/12 |
+| Repeat | rapidquilt | 1.701 (1.650–1.891) | 1.862 | 0/12 | 0/12 | 0/12 | 0/12 | — |
+
+The trial met the median and p90 requirements both times. On the
+repeat, its median was 12.3 ms lower than the control's and its p90
+was 53.1 ms lower. The four losses to the control cost 72.6, 7.2, 5.3
+and 68.7 ms in rounds 5, 10, 11 and 12. All 144 timed pushes and
+18 profiles passed the output checks.
+
+Published 0.1.2 lost to rapidquilt by 24.1 ms in round 11 of the
+first set. Against round 1, with the same order, 0.1.2 took 116.4 ms
+longer and rapidquilt ran 250.1 ms faster. Neither change alone would
+have erased the 342.4 ms lead in round 1. Across all ten six-program
+comparisons on eight-worker Btrfs, 0.1.2 beat rapidquilt in **113/120**
+rounds. These comparisons are separate from the release matrix.
+
 ## Synthetic series
 
 This [2,000-patch series](benchmarks.md#generating-the-synthetic-series)
