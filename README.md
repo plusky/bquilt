@@ -10,6 +10,22 @@ commands and [rapidquilt](https://github.com/openSUSE/rapidquilt)'s parallel
 `push` in one [Blood](https://github.com/anomalyco/blood) executable.
 Neither tool needs to be installed.
 
+## What bquilt adds
+
+| Task | Command | What happens |
+|---|---|---|
+| [Check a series in CI](#check-a-stack-before-pushing) | `bquilt check --strict --json` | Simulates unapplied patches and fails on warnings or errors. |
+| [Explain a failed hunk](#work-past-a-failed-patch) | `bquilt check --explain fix.patch` | Shows the expected location, nearby lines and earlier edits. |
+| [Find the first failure](#work-past-a-failed-patch) | `bquilt check --prefix` | Lists how far a push would get and which later patches could move ahead. |
+| [Reorder automatically](docs/cli.md#reorder-the-remaining-series) | `bquilt reorder` | Previews the order. Add `--apply` to verify it and rewrite only the series file. |
+| [Keep parallel pushes reversible](#choose-how-to-apply-an-editable-series) | `bquilt --quilt push -a --threads 8` | Stages independent patches in parallel and keeps each step reversible with `pop`. |
+| [Roll back a failed push](docs/cli.md#recover-an-interrupted-push) | `bquilt --quilt push -a --transactional` | Journals a serial push and attempts to undo it on failure. |
+| [Inspect a stack](docs/cli.md#inspect-stack-health) | `bquilt doctor --json` | Reports broken metadata, missing backups and interrupted operations. |
+| [Undo an interrupted transaction](docs/cli.md#recover-an-interrupted-push) | `bquilt recover` | Restores files and stack metadata from the journal. Use the build that started the push. |
+
+`check`, `doctor` and the default `reorder` are read-only. Before applying
+a proposed order, review dependencies across files that bquilt cannot infer.
+
 ## Install
 
 Download a [Linux release](https://github.com/plusky/bquilt/releases/latest)
@@ -21,8 +37,16 @@ glibc 2.36 or a distribution backport of `DT_RELR`.
 - **Tar archive:** use this to keep the original tools installed or to
   install without root.
 
-See the [installation guide](docs/install.md) for verification, package
-commands, manuals and Bash, Zsh and Fish completions.
+See the [installation guide](docs/install.md) for verification and package
+commands. Each build includes **38 man pages** and
+[Bash, Zsh and Fish completions](docs/install.md#manuals-and-shell-completions).
+The executable can generate them even outside a patch tree:
+
+```sh
+bquilt man --list             # List the 37 command pages
+bquilt man check | man -l -   # Read one without installing it
+bquilt completions bash       # Print the script; also accepts zsh or fish
+```
 
 ## Usage
 
@@ -41,12 +65,15 @@ bquilt pop                   # Undo the patch
 bquilt push                  # Reapply it
 ```
 
+For a patch relative to a [subdirectory](docs/cli.md#patches-in-a-subdirectory),
+put `fix.patch -p1 -d src` in `patches/series`. Both `push` and `refresh`
+use the recorded directory.
+
 ### Check a stack before pushing
 
-Version 0.1.4 adds stack checks, reordering, parallel quilt push and
-transaction recovery. `check` simulates the remaining series in memory.
-Inspect offsets, fuzz, ambiguous matches and possible dependencies.
-A reverse match can flag a change that is already upstream.
+Run `check` on a quilt or rapid stack to inspect offsets, fuzz, ambiguous
+matches and possible dependencies. A reverse match can flag a change
+that is already upstream.
 
 ```sh
 bquilt check --strict --report
@@ -54,8 +81,9 @@ bquilt check --strict --json > ../stack-report.json   # For CI
 bquilt doctor --json > ../stack-health.json          # Metadata and backups
 ```
 
-`--strict` makes warnings fail the check. The [report](docs/cli.md#check-a-series-before-pushing)
-distinguishes a failed patch from later patches blocked by it.
+The [report](docs/cli.md#check-a-series-before-pushing) distinguishes a
+failed patch from later patches blocked by it. Use `--fuzz=0` to require
+all context lines to match. Add `--strict` to fail on offsets too.
 
 ### Work past a failed patch
 
@@ -78,7 +106,7 @@ to update just the series. The failing patch still needs a fix.
   parallel and saves them in series order. GNU quilt can pop each patch,
   even when several patches change the same file.
 - `bquilt --quilt push -a --transactional` applies patches serially and
-  rolls back the whole push on failure. After a process interruption,
+  attempts to roll back the whole push on failure. After a process interruption,
   run `bquilt doctor` to inspect the stack and
   [`bquilt recover`](docs/cli.md#recover-an-interrupted-push) to undo
   the journaled push. Recovery stops on unexpected edits. Keep separate
@@ -90,8 +118,11 @@ With a `series` file in the working directory and patches in `patches/`:
 
 ```sh
 bquilt --rapid push -a --dry-run
-bquilt --rapid push -a --threads 8
+bquilt --rapid push -a --threads 8 --stats
 ```
+
+Add `-A multiapply` to report hunks with more than one possible match.
+`--stats` prints the number and total size of files loaded.
 
 Rapid mode records progress in `.pc/applied-patches`. By default it
 keeps backups only on failure, for up to 100 patches. Add

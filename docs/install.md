@@ -29,8 +29,8 @@ the package manager's prompt, verify the release provenance with
 for your download:
 
 ```sh
-gh attestation verify bquilt-0.1.3-1.aarch64.rpm -R plusky/bquilt \
-  --source-ref refs/tags/v0.1.3 --signer-workflow plusky/bquilt/.github/workflows/ci.yml
+gh attestation verify bquilt-0.1.4-1.aarch64.rpm -R plusky/bquilt \
+  --source-ref refs/tags/v0.1.4 --signer-workflow plusky/bquilt/.github/workflows/ci.yml
 ```
 
 The same check works for a DEB or tar archive. Each release includes
@@ -72,12 +72,14 @@ Keep `$HOME/.local/bin` on your `PATH` in future shells.
 
 ## Manuals and shell completions
 
-Use `man bquilt` for an overview or `man bquilt-push` for the two push
-workflows. The binary can also generate the pages without installing them:
+Use `man bquilt` for an overview and `man bquilt-push` for both push
+workflows. Each command has its own page, including `bquilt-check`,
+`bquilt-reorder`, `bquilt-doctor` and `bquilt-recover`. The binary can
+also generate the pages without installing them:
 
 ```sh
 bquilt man | man -l -
-bquilt man refresh | man -l -
+bquilt man check | man -l -
 bquilt man --list
 ```
 

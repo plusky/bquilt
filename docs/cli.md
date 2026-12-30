@@ -46,7 +46,7 @@ PATH="$aliases:$PATH" rapidquilt --version
 
 ## Commands
 
-| Task | Quilt commands |
+| Task | Commands |
 |---|---|
 | Inspect the stack | `series`, `applied`, `unapplied`, `top`, `next`, `previous`, `files`, `patches` |
 | Manage patches | `new`, `push`, `pop`, `delete`, `rename`, `fork`, `import`, `fold`, `refresh` |
@@ -54,12 +54,15 @@ PATH="$aliases:$PATH" rapidquilt --version
 | Review and share | `diff`, `header`, `annotate`, `graph`, `grep`, `mail` |
 | Prepare a tree | `setup`, `upgrade` |
 | Analyse and recover (bquilt extensions) | `check`, `reorder`, `doctor`, `recover` |
+| [Generate documentation](#generate-documentation) | `man`, `completions` |
 
 Quilt reads settings from the environment and configuration files.
 `--quiltrc FILE` selects a file, and `--quiltrc -` disables configuration
 files. Settings include `QUILT_PC`, `QUILT_PATCHES`, `QUILT_SERIES`
-and `QUILT_<COMMAND>_ARGS`. Stored patch and series paths take priority
-when reopening a stack.
+and `QUILT_<COMMAND>_ARGS`. To see the arguments after defaults are
+applied, put `--trace` before the command, for example
+`bquilt --quilt --trace check --report`. The trace goes to stderr.
+Stored patch and series paths take priority when reopening a stack.
 See [compatibility notes](compatibility.md#gnu-quilt-069) for the
 supported configuration and setup syntax.
 
@@ -142,12 +145,23 @@ With `--prefix`, the extra `prefix` object contains `count` (excluding
 already applied patches), `stop_index` (`null` on success) and
 `independent` (one-based series indices, in order).
 
+### Inspect stack health
+
+```sh
+bquilt doctor
+bquilt doctor --json > ../stack-health.json
+```
+
+`doctor` checks metadata and backup paths without replaying the patches.
+Use `check` to find out whether the remaining patches apply. If `doctor`
+reports a pending transaction, follow the [recovery steps](#recover-an-interrupted-push)
+before running other stack commands.
+
 `check`, `reorder` and quilt-mode `doctor` read plain, gzip and zstd patches
 in-process. On rapid stacks `doctor` reads raw patch bytes like rapid push.
 Compressed input has a 256 MiB decompressed limit. Other compression
 formats require a separate decompressor and cannot be inspected this way.
-`doctor` checks metadata and backup paths without replaying the patches.
-It refuses linked patch directories, including those from `setup`.
+`doctor` refuses linked patch directories, including those from `setup`.
 If a file in the working root looks like an interrupted write, `doctor`
 may read the whole series to see whether a patch targets that name.
 Inspect any `interrupted_operation` finding before removing a file.
@@ -240,6 +254,7 @@ contain an earlier file version.
 In quilt mode, a line such as `fix.patch -p1 -d src` in `patches/series`
 applies `a/lib.c` to `src/lib.c`. The backup is `.pc/fix.patch/src/lib.c`.
 `refresh` keeps the directory option and writes paths relative to `src`.
+It can shorten the entry to `fix.patch -d src` because `-p1` is the default.
 When adding files from the stack root, use their full paths, for example
 `bquilt add src/helper.c`.
 
@@ -266,6 +281,8 @@ and `-p`, bquilt reads `series` and `patches/` in the current directory.
 Each series entry can specify a strip count (`-p1` by default) and `-R`
 for reverse application. `-F N` allows up to N lines of fuzz (default
 zero). `-A multiapply` reports hunks that match in more than one place.
+`--stats` prints the number and total size of files loaded. `--mmap`
+maps input files into memory. Keep those files unchanged during the run.
 `--threads N` overrides `RAPIDQUILT_THREADS`. `RAPIDQUILT_WRITE_BUFFER_SIZE`
 sets the write buffer size in bytes.
 
@@ -280,12 +297,22 @@ For a stack you intend to edit and pop, start with `--quilt`.
 
 ### Generate documentation
 
-These commands work outside a patch tree. `man` writes roff to stdout.
+These commands work outside a patch tree. `bquilt man` writes the main
+page in roff to stdout. `--list` prints the 37 command names, including
+`man` and `completions`. Pass a name to read that command's page.
 
 ```sh
 bquilt man --list
+bquilt man check | man -l -
 bquilt man push | man -l -
 bquilt completions bash > bquilt.bash
 bquilt completions zsh > _bquilt
 bquilt completions fish > bquilt.fish
 ```
+
+The [installed manuals and completions](install.md#manuals-and-shell-completions)
+come from the same executable. `man bquilt-push` covers both workflows.
+For workflow-specific suggestions, type `bquilt --quilt push --` or
+`bquilt --rapid push --` and press Tab. After `bquilt check --explain`
+and a space, Tab suggests unapplied patches. Patch name completion runs with
+`--quiltrc -`, so it skips configuration files.
