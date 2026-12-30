@@ -83,7 +83,14 @@ test "a failed rename into a deleted name keeps the original inode" {
         assert error == std.os.EEXIST
         assert qexists(root, "a") && qread(root, "b")? == b"stale\n"
         assert std.sys.stat_ino(root.fstatat_bytes("a", 0)?) == std.sys.stat_ino(root.fstatat_bytes("peer", 0)?)
+        let link = bytes(".bquilt.keep.${std.os.current_pid()}.0.0.0")
+        assert !qexists(root, link)
         assert !qexists(root, ".pc/applied-patches")
+        root.unlink_at_bytes(bytes(".bquilt.${std.os.current_pid()}.0.0"), std.os.AT_REMOVEDIR)?
+        assert push(root, entries, mut log, opt)?
+        assert !qexists(root, link) && !qexists(root, "a")
+        assert qread(root, "b")? == b"edited\n" && qread(root, "peer")? == b"old\n"
+        assert qread(root, ".pc/delete/b")? == b"stale\n"
     }
 }
 
@@ -249,6 +256,34 @@ test "a later batch sees earlier edits and backs up the right version" {
             assert !load(root, ".pc/one/f", false)?.exists
             assert std.bytes.eq(read_image(root, ".pc/two/f", false)?.data, "longer\ny\n")
         }
+    }
+}
+
+test "a short final batch sees the previous worker's edits before taking a backup" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let tail: Vec<u8> = Vec.filled(8192, 'x')
+        qput(root, "f", qcat("old\n", tail, "\n"))?
+        qput(root, "patches/empty", "")?
+        qput(root, "patches/a", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+one\n")?
+        qput(root, "patches/b", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-one\n+second\n")?
+        qput(root, "patches/c", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-second\n+third\n")?
+        qput(root, "patches/d", "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-third\n+last\n")?
+        let dir = root.open_dir_at_bytes("patches")?
+        defer std.os.DirFd.close_quiet(move dir)
+        let entries = Vec.filled(256, Entry { name: b"empty" })
+        entries[0] = Entry { name: b"a" }
+        entries[255] = Entry { name: b"b" }
+        entries.push(Entry { name: b"c" })
+        entries.push(Entry { name: b"d" })
+        let opt = Options { threads: 2, quiet: true, backup: .Always, backup_count: 1 }
+        let .Some(pair) = stream_series(root, dir, entries, opt)? else { assert false; return }
+        assert pair.0.len() == 1 && pair.0[0].backups.len() == 1
+        assert pair.0[0].backups[0].original.data == qcat("third\n", tail, "\n")
+        assert pair.0[0].files[0].image.data == qcat("last\n", tail, "\n")
     }
 }
 
@@ -491,6 +526,17 @@ test "Btrfs save runs stop at eight groups, parent changes and uneven strip ends
     states[19].files.clear()
     let runs = btrfs_runs(states, 2)
     assert runs == [(0, 8), (1, 8), (16, 1), (17, 1), (18, 2), (19, 1)]
+}
+
+test "renames connect Btrfs save runs across all their parent directories" {
+    provide { std.sys.Host } {
+        let states = Vec.filled(5, State {})
+        for (i, path) in [(0u64, "A/a"), (1, "C/c"), (2, "D/d"), (3, "A/b"), (3, "B/b"), (4, "B/e"), (4, "C/e")] {
+            states[i].files.push(Tracked { path: bytes(path), existed: true, image: Image {} })
+        }
+        let lanes = save_lanes(states, 1, btrfs_runs(states, 1))
+        assert lanes.len() == 2 && lanes[0] == [0, 1, 3, 4] && lanes[1] == [2]
+    }
 }
 
 test "a save error still attempts later neighbors and reports the first interleaved error" {

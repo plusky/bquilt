@@ -108,13 +108,15 @@ When the index is still valid and the replacement lines have the same
 byte lengths, `fixed_edits` checks all hunks before updating bytes in
 memory. A missing newline on either side invalidates the index.
 
-With one worker, copying a long file after every edit can dominate the
-run. For text edits on files of at least 8 KiB, `defer_edits` keeps
+For text edits on files of at least 8 KiB, `defer_edits` keeps
 ranges of the original bytes and a buffer of inserted text. It replaces
 the list of ranges only after every hunk matches. An exact match can
 span ranges. If a boundary could hide a better match, bquilt assembles
 the file and retries. Renames and requested backups also need the full
-file. A successful dry run can discard the ranges.
+file. A single worker can carry ranges across batches and discard them
+after a successful dry run. With several workers, a worker combines
+edits only when a file has multiple actions in its batch. It assembles
+the result before the next batch can hand the file to another worker.
 
 On Linux, when at least 256 patches and 32 workers are requested, bquilt
 temporarily duplicates the working directory descriptor at a high number.
@@ -166,18 +168,23 @@ first. A simple rename can then remove the source without copying it
 for rollback. In longer chains, bquilt keeps a temporary hard link to
 each existing file it changes before the last save. If a save fails,
 it tries to undo the group's writes in reverse order, preserving the
-original inodes. If restoring a name fails, its temporary link remains.
+original inodes. A failed restore or interruption can leave a
+`.bquilt.keep.*` link in the original file's directory. Rollback removes
+new files but can leave empty directories shared with other writers.
 If a target name starts with `.bquilt.`, one writer handles the saves
 so another writer cannot replace a live temporary file.
 
 Rapid push interleaves groups during saving to spread writes across
 directories. It uses at most four concurrent writers on Btrfs and 64
 elsewhere, subject to the requested worker count. After a successful
-parallel apply on Btrfs, one writer can take up to eight neighboring
-single-file groups in the same directory. If a write fails, the writer
-still attempts the remaining files. bquilt reports the first
-error in the original interleaved order. Single-writer pushes and
-partial saves after a failed apply keep the original schedule.
+parallel apply on Btrfs, a run can contain up to eight neighboring
+single-file groups in the same directory. Partial saves use one group
+per run. Runs with the same parent path go to one writer, including
+directories connected by renames. This can serialize a whole push.
+The scheduler compares path bytes, so it cannot identify aliases
+through bind mounts. If a write fails, writers still attempt the
+remaining files. bquilt reports the first error in the original
+interleaved order.
 
 On Btrfs, exchanging a nonempty regular file with its replacement avoids
 starting writeback under the directory lock. If cleanup fails after an exchange,
