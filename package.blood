@@ -3,6 +3,8 @@ Package {
     version: "0.1.5"
     entry: "bquilt.main"
     toolchain: "0.0.28"
+    caps: [.Env, .Stdio, .Random, .Process, .Scheduler]
+    test_caps: [.Fs]
     ffi: Ffi { symbols: [
         "readlinkat", "symlinkat", "isatty", "renameat2", "fchdir", "setenv", "unsetenv", "syscall", "mallopt",
         "sched_getcpu", "sched_getaffinity", "sched_setaffinity", "ioctl",
