@@ -1,6 +1,6 @@
 Package {
     name: "bquilt"
-    version: "0.1.6"
+    version: "0.2.0"
     entry: "bquilt.main"
     toolchain: "0.0.30"
     caps: [.Env, .Stdio, .Random, .Process, .Scheduler]
