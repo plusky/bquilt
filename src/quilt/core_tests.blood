@@ -49,6 +49,23 @@ test "paths from subdirectories cannot escape or write to stack metadata" {
     qtarget(flat, "file")?
 }
 
+priv layer TestTty(move stdout: bool, move stderr: bool): std.sys.Stdio needs { std.sys.Stdio } {
+    fn is_tty(fd: i32) -> bool { (fd == 1 && stdout) || (fd == 2 && stderr) }
+    ..
+}
+
+test "quilt push and diff use only stdout for automatic colors" {
+    for (stdout, stderr) in [(false, false), (false, true), (true, false), (true, true)] {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, TestTty(stdout, stderr) } {
+            for mode in ["--color=auto", "--color=tty"] {
+                let args = [bytes(mode)]
+                assert qpush_args(args)?.color == stdout
+                assert qd_options(args, false)?.color == stdout
+            }
+        }
+    }
+}
+
 test "quilt push honors series options while preserving original whitespace outside edits" {
     provide { std.sys.Host, std.os.Libc, Posix } {
         let tmp = std.r#test.TempDir.with_prefix("bquilt-")?

@@ -4,7 +4,6 @@ namespace bquilt
 priv shareable extern service Posix {
     fn readlink(dir: i32, @ptr name: [u8], mut dst: [u8]) -> i64 fails { std.os.Errno } = "readlinkat"
     fn symlink(@ptr target: [u8], dir: i32, @ptr name: [u8]) -> i32 fails { std.os.Errno } = "symlinkat"
-    fn tty(fd: i32) -> i32 = "isatty"
     fn enter(fd: i32) -> i32 fails { std.os.Errno } = "fchdir"
     fn setenv(@ptr key: [u8], @ptr value: [u8], replace: i32) -> i32 fails { std.os.Errno } = "setenv"
     fn unsetenv(@ptr key: [u8]) -> i32 fails { std.os.Errno } = "unsetenv"

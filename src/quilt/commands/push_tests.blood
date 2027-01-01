@@ -24,7 +24,7 @@ test "a cloned undo image is independent of later writes" {
 }
 
 test "reversible push accepts explicit worker limits and protects transaction boundaries" {
-    provide { std.sys.Host, Posix } {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
         let defaults = qpush_args([])?
         assert defaults.threads == 1 && !defaults.transactional
         let parallel = qpush_args([b"--threads", b"4", b"-a"])?

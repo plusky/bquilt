@@ -33,6 +33,24 @@ test "short flags, long values, and raw directory arguments" {
     }
 }
 
+test "rapid automatic colors require terminals on both stdout and stderr" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        std.sys.Fs.write(tmp.join("series")?, [])?
+        for (stdout, stderr) in [(false, false), (false, true), (true, false), (true, true)] {
+            provide { std.sys.Env.Test, std.sys.Stdio.Capture, TestTty(stdout, stderr) } {
+                for arg in ["push", "-F1", "--color=auto", "-d", tmp.path()] {
+                    std.sys.Env.TestControl.push_arg(arg)
+                }
+                assert rapid(std.os.args_bytes())? == 0
+                let warning = if stdout && stderr { "\x1b[93mWARNING\x1b[0m:" } else { "WARNING:" }
+                assert std.bytes.starts_with(std.sys.Stdio.CaptureControl.stdout_bytes(), warning)
+            }
+        }
+    }
+}
+
 test "only analysis and verbosity can be repeated" {
     provide { std.sys.Env.Test } {
         std.sys.Env.TestControl.push_arg("push")

@@ -1,7 +1,7 @@
 namespace bquilt
 
 test "diff consumes option arguments without interpreting file names as flags" {
-    provide { std.sys.Host, Posix } {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
         let o = qd_options([b"-zRP", b"earlier", b"-p", b"ab", b"-C1", b"-U", b"0", b"--color=never",
             b"--no-index", b"--no-timestamps", b"--sort", b"--diff=viewer -s", b"--", b"-odd"], false)?
         assert o.relative && o.reverse && o.sort && !o.index && !o.timestamps && !o.color
@@ -23,7 +23,7 @@ test "diff consumes option arguments without interpreting file names as flags" {
 }
 
 test "refresh --preview refuses diffstat output redirections" {
-    provide { std.sys.Env.Test, Posix } {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
         for value in ["-kooutput", "-e errors"] {
             std.sys.Env.TestControl.set("QUILT_DIFFSTAT_OPTS", value)
             assert (try qd_options([b"--preview", b"--diffstat"], true)).is_err()

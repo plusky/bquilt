@@ -1,7 +1,7 @@
 namespace bquilt
 
 test "rejects-to requires a single destination and an unforced serial push" {
-    provide { std.sys.Host, Posix } {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
         assert qpush_args([b"--", b"--rejects-to"])?.goal == b"--rejects-to"
         assert (try qpush_args([b"--rejects-to"])).is_err()
         assert (try qpush_args([b"--rejects-to="])).is_err()

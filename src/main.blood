@@ -36,7 +36,7 @@ priv fn rapid(args: [std.bytes.Bytes]) -> u8
     needs { std.sys.Env, std.sys.Stdio, std.sys.Random, std.os.Libc, Posix, std.tasks.Tasks }
     fails { Problem, std.os.Errno, std.sys.IoError }
 {
-    let defaults = Options { color: Posix.tty(1) != 0 && Posix.tty(2) != 0, threads: 0 }
+    let defaults = Options { color: std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2), threads: 0 }
     let opt = options(args, defaults)?
     if opt.version { std.sys.Stdio.write_out("bquilt $VERSION\n")?; return 0 }
     if opt.help { usage()?; return 1 }

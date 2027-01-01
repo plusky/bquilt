@@ -42,7 +42,7 @@ priv fn qpush_color(colors: [u8], key: str, fallback: str) -> str {
     "\x1b[${code}m"
 }
 
-priv fn qpush_args(args: [Vec<u8>]) -> QPush needs { Posix, std.sys.Env } fails { Problem } {
+priv fn qpush_args(args: [Vec<u8>]) -> QPush needs { std.sys.Env, std.sys.Stdio } fails { Problem } {
     let opt = QPush {}
     let positional = false
     let i: u64 = 0
@@ -80,7 +80,7 @@ priv fn qpush_args(args: [Vec<u8>]) -> QPush needs { Posix, std.sys.Env } fails 
         else if std.bytes.eq(a, "--merge") || std.bytes.eq(a, "--merge=merge") { opt.merge = true; opt.diff3 = false }
         else if std.bytes.eq(a, "--merge=diff3") { opt.merge = true; opt.diff3 = true }
         else if std.bytes.eq(a, "--color") || std.bytes.eq(a, "--color=always") { opt.color = true }
-        else if std.bytes.eq(a, "--color=auto") || std.bytes.eq(a, "--color=tty") { opt.color = Posix.tty(1) != 0 }
+        else if std.bytes.eq(a, "--color=auto") || std.bytes.eq(a, "--color=tty") { opt.color = std.sys.Stdio.is_tty(1) }
         else if std.bytes.eq(a, "--color=never") { opt.color = false }
         else if a.starts_with("--fuzz=") || std.bytes.eq(a, "--fuzz") {
             let value = if a.len() == 6 {

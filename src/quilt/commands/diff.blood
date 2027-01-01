@@ -35,7 +35,7 @@ priv fn qd_words(mut argv: Vec<Vec<u8>>, line: [u8]) {
 }
 
 priv fn qd_options(args: [Vec<u8>], refresh: bool) -> QDiffOptions
-    needs { std.sys.Env, Posix } fails { Problem }
+    needs { std.sys.Env, std.sys.Stdio } fails { Problem }
 {
     let o = QDiffOptions {
         refresh, index: qenv("QUILT_NO_DIFF_INDEX").is_empty(),
@@ -68,7 +68,7 @@ priv fn qd_options(args: [Vec<u8>], refresh: bool) -> QDiffOptions
                 let value = arg[std.num.min(8, arg.len())..]
                 if value.len() == 0 || std.bytes.eq(value, "always") { o.color = true }
                 else if std.bytes.eq(value, "never") { o.color = false }
-                else if std.bytes.eq(value, "auto") || std.bytes.eq(value, "tty") { o.color = Posix.tty(1) != 0 }
+                else if std.bytes.eq(value, "auto") || std.bytes.eq(value, "tty") { o.color = std.sys.Stdio.is_tty(1) }
                 else { fail Problem { message: "Invalid color mode", path: bytes(value) } }
             } else {
                 let split = arg.view_of().find_byte(0, arg.len(), '=')
