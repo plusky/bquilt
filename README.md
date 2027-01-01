@@ -4,40 +4,29 @@
 [![Release](https://img.shields.io/github/v/release/plusky/bquilt)](https://github.com/plusky/bquilt/releases/latest)
 [![BloodPkg](https://bloodpkg.org/badge/plusky/bquilt.svg)](https://bloodpkg.org/pkg/plusky/bquilt/)
 
-Manage a reversible patch stack or apply thousands of patches in parallel.
-bquilt implements all 31 [GNU quilt](https://savannah.nongnu.org/projects/quilt/)
-commands and [rapidquilt](https://github.com/openSUSE/rapidquilt)'s parallel
-`push` in one [Blood](https://github.com/anomalyco/blood) executable.
-Neither tool needs to be installed.
+Use bquilt to edit a stack of patches one at a time or apply thousands
+in parallel. One Linux executable implements all 31
+[GNU quilt](https://savannah.nongnu.org/projects/quilt/) commands and
+[rapidquilt](https://github.com/openSUSE/rapidquilt)'s parallel `push`.
+You can use it without installing either tool.
 
-## What bquilt adds
+[Install](#install) · [Examples](#usage) · [Troubleshooting](#work-past-a-failed-patch) · [Benchmarks](#benchmarks) · [CLI guide](docs/cli.md)
 
-| Task | Command | What happens |
+## Choose a workflow
+
+| I want to… | Typical series file | Apply all patches |
 |---|---|---|
-| [Check a series in CI](#check-a-stack-before-pushing) | `bquilt check --strict --json` | Simulates unapplied patches and fails on warnings or errors. |
-| [Explain a failed hunk](#work-past-a-failed-patch) | `bquilt check --explain fix.patch` | Shows the expected location, nearby lines and earlier edits. |
-| [Find the first failure](#work-past-a-failed-patch) | `bquilt check --prefix` | Lists how far a push would get and which later patches could move ahead. |
-| [Reorder automatically](docs/cli.md#reorder-the-remaining-series) | `bquilt reorder` | Previews the order. Add `--apply` to verify it and rewrite only the series file. |
-| [Keep parallel pushes reversible](#choose-how-to-apply-an-editable-series) | `bquilt --quilt push -a --threads 8` | Stages independent patches in parallel and keeps each step reversible with `pop`. |
-| [Roll back a failed push](docs/cli.md#recover-an-interrupted-push) | `bquilt --quilt push -a --transactional` | Journals a serial push and attempts to undo it on failure. |
-| [Inspect a stack](docs/cli.md#inspect-stack-health) | `bquilt doctor --json` | Reports broken metadata, missing backups and interrupted operations. |
-| [Undo an interrupted transaction](docs/cli.md#recover-an-interrupted-push) | `bquilt recover` | Restores files and stack metadata from the journal. Use the build that started the push. |
+| Edit, refresh or undo individual patches | `patches/series` | `bquilt --quilt push -a` |
+| Apply a large series in parallel | `series` | `bquilt --rapid push -a` |
 
-`check`, `doctor` and the default `reorder` are read-only. Before applying
-a proposed order, review dependencies across files that bquilt cannot infer.
+**Need to undo a patch later?** Quilt mode saves a backup for each step,
+even with parallel workers. Rapid mode keeps backups only on failure by
+default, for up to 100 patches.
 
-### New in 0.1.5
-
-| Task | Start with | Next step |
-|---|---|---|
-| [Track a file after editing](docs/cli.md#track-a-file-after-editing) | `bquilt add --from original file` | Review the diff, repeat with `--apply`, then refresh. Use `--new` only for a new file: `pop` removes it. |
-| [Record a chmod](docs/cli.md#record-executable-changes) | `bquilt add script` before `chmod +x script` | Run `bquilt refresh --record-exec --preview`, then omit `--preview` to save. |
-| [Refresh selected patches](docs/cli.md#refresh-selected-patches) | `bquilt check --refresh-plan` | `bquilt push -a --refresh-only fix.patch` keeps other patches intact. |
-| [Separate this run's rejects](docs/cli.md#collect-rejects-from-one-push) | `bquilt push -a --rejects-to run-1` | Inspect the failed hunks and JSON manifest. |
-| [Combine adjacent patches](docs/cli.md#combine-adjacent-patches) | `bquilt fold --next --headers=both` | Review the combined diff and series change, then repeat with `--apply`. |
-| [Seed an empty header](docs/cli.md#start-a-patch-header) | `bquilt header -e --dep3` | Use `--template FILE` for project-specific text. |
-| [Check Debian patch assumptions](docs/cli.md#check-debian-patches) | `QUILT_PATCHES=debian/patches bquilt check --profile=dpkg-source` | Review the warnings before running the package build. |
-| [Try omitting a patch](docs/cli.md#try-omitting-the-next-patch) | `bquilt check --omit-next` | Inspect the remaining series without editing it. |
+`bquilt push` usually picks the workflow from the series file. Stack
+metadata, environment variables and options can affect
+[automatic selection](docs/cli.md#workflow-selection). In scripts, put
+`--quilt` or `--rapid` before the command to make the choice explicit.
 
 ## Install
 
@@ -45,169 +34,143 @@ Download a [Linux release](https://github.com/plusky/bquilt/releases/latest)
 for **x86_64** or **ARM64** and its `.sha256` file. The binaries require
 glibc 2.36 or a distribution backport of `DT_RELR`.
 
-- **RPM or DEB:** installs `bquilt`, `quilt` and `rapidquilt`. These
-  packages conflict with the original tools.
-- **Tar archive:** use this to keep the original tools installed or to
-  install without root.
+- **Tar archive:** choose this to keep the original tools or install without root.
+- **RPM or DEB:** installs `bquilt` and the `quilt` and `rapidquilt` aliases.
+  These packages conflict with the original tools.
 
-See the [installation guide](docs/install.md) for verification and package
-commands. Each build includes **38 man pages** and
-[Bash, Zsh and Fish completions](docs/install.md#manuals-and-shell-completions).
-The executable can generate them even outside a patch tree:
-
-```sh
-bquilt man --list             # List the 37 command pages
-bquilt man check | man -l -   # Read one without installing it
-bquilt completions bash       # Print the script; also accepts zsh or fish
-```
+Follow the [verification and installation instructions](docs/install.md),
+then run `bquilt --help`. Each build includes
+[manual pages and Bash, Zsh and Fish completions](docs/install.md#manuals-and-shell-completions).
 
 ## Usage
 
 ### Edit a patch stack
 
-Use quilt mode when you want to review, refresh or undo individual
-patches. Add each file **before** editing it.
-If you already edited a file, ordinary `add` will save the edited bytes
-as the original. Use [an explicit original](docs/cli.md#track-a-file-after-editing)
-in that case.
+Try a complete edit in a temporary directory:
 
 ```sh
-bquilt new fix-build.patch
-bquilt add Makefile
-# Edit Makefile, then:
+(
+set -e
+demo=$(mktemp -d)
+cd "$demo"
+printf 'before\n' > message.txt
+bquilt new greeting.patch
+bquilt add message.txt
+printf 'after\n' > message.txt
 bquilt diff
 bquilt refresh
-bquilt pop                   # Undo the patch
-bquilt push                  # Reapply it
+bquilt pop
+cat message.txt              # before
+bquilt push
+cat message.txt              # after
+)
 ```
 
-For a patch relative to a [subdirectory](docs/cli.md#patches-in-a-subdirectory),
-put `fix.patch -p1 -d src` in `patches/series`. Both `push` and `refresh`
-use the recorded directory.
-
-### Check a stack before pushing
-
-Run `check` on a quilt or rapid stack to inspect offsets, fuzz, ambiguous
-matches and possible dependencies. A reverse match can flag a change
-that is already upstream.
-
-```sh
-bquilt check --strict --report
-bquilt check --strict --json > ../stack-report.json   # For CI
-bquilt doctor --json > ../stack-health.json          # Metadata and backups
-```
-
-The [report](docs/cli.md#check-a-series-before-pushing) distinguishes a
-failed patch from later patches blocked by it. Use `--fuzz=0` to require
-all context lines to match. Add `--strict` to fail on any warning,
-including offsets and ambiguous matches.
-
-### Work past a failed patch
-
-```sh
-bquilt check --prefix                # How far would push get?
-bquilt check --explain fix-build.patch
-bquilt reorder                       # Preview a longer applicable prefix
-```
-
-`bquilt push --until-failure` is another spelling of `check --prefix`.
-Both are read-only. For example, if `fix-build.patch` fails on `Makefile`,
-`reorder` can move a clean documentation patch ahead of it. An edit that
-also touches `Makefile` stays behind it. Check for dependencies across
-files, then use [`bquilt reorder --apply`](docs/cli.md#reorder-the-remaining-series)
-to update just the series. The failing patch still needs a fix.
-
-### Choose how to apply an editable series
-
-- `bquilt --quilt push -a --threads 16` stages independent patches in
-  parallel and saves them in series order. GNU quilt can pop each patch,
-  even when several patches change the same file.
-- `bquilt --quilt push -a --transactional` applies patches serially and
-  attempts to roll back the whole push on failure. After an interruption or
-  incomplete rollback, run `bquilt doctor`. If a transaction is pending, run
-  [`bquilt recover`](docs/cli.md#recover-an-interrupted-push) with the same
-  build and configuration as the push. Recovery stops on unexpected edits.
-  Keep separate backups for power loss.
+**Add files before editing.** `add` saves the current contents as the
+original. If you've already edited a file, [supply the original
+explicitly](docs/cli.md#track-a-file-after-editing).
 
 ### Apply a large series in rapid mode
 
-With a `series` file in the working directory and patches in `patches/`:
+With `series` in the current directory and patches in `patches/`, try
+the series first, then apply it with eight workers:
 
 ```sh
 bquilt --rapid push -a --dry-run
 bquilt --rapid push -a --threads 8 --stats
 ```
 
-Add `-A multiapply` to report hunks with more than one possible match.
-`--stats` prints the number and total size of files loaded.
+`--stats` reports how many files bquilt loaded and their total size.
+Add `-A multiapply` to flag hunks that match in more than one place.
+To keep every backup, add `-b always --backup-count all` **when applying**.
+`bquilt series` and `bquilt unapplied` read `.pc/applied-patches` to
+show progress after a rapid push.
 
-Rapid mode records progress in `.pc/applied-patches`. By default it
-keeps backups only on failure, for up to 100 patches. Add
-`-b always --backup-count all` to keep every backup.
-Starting with 0.1.5, `bquilt series` and `bquilt unapplied` read this
-log so the shell can complete patch names after a rapid push.
+### Check a stack before pushing
 
-`bquilt push` normally selects quilt for `patches/series` and rapid
-mode for a top-level `series`. In scripts, use `--quilt` or `--rapid`
-before the command to override detection and the executable name.
-See the [CLI guide](docs/cli.md) or run `bquilt --help`.
+`check` simulates the remaining patches in either workflow.
+[`doctor`](docs/cli.md#inspect-stack-health)
+inspects stack metadata, backups and interrupted operations. Both are
+read-only.
+
+```sh
+bquilt check --report
+bquilt check --strict --json > ../stack-report.json   # For CI
+bquilt doctor --json > ../stack-health.json
+```
+
+The [report](docs/cli.md#check-a-series-before-pushing) distinguishes a
+failed patch from later patches blocked by it. `--strict` fails on
+warnings, including offsets and ambiguous matches. Use `--fuzz=0` to
+require all context lines to match.
+
+### Work past a failed patch
+
+These commands leave the stack unchanged:
+
+```sh
+bquilt check --prefix                # Find the first patch that would fail
+bquilt check --explain fix.patch     # Inspect the hunk and nearby edits
+bquilt reorder                       # Preview a different series order
+```
+
+If `fix.patch` fails on `Makefile`, `reorder` can move a clean documentation
+patch ahead of it. Another patch touching `Makefile` stays behind it.
+Review dependencies across files yourself, then use
+[`bquilt reorder --apply`](docs/cli.md#reorder-the-remaining-series)
+to update just the series file. The failing patch still needs a fix.
+
+### Choose how to apply an editable series
+
+- **Parallel:** `bquilt --quilt push -a --threads 8` prepares independent
+  patches concurrently and saves them in series order. GNU quilt can
+  `pop` each patch.
+- **Transactional:** `bquilt --quilt push -a --transactional` applies
+  patches serially and attempts to undo the whole push on failure.
+
+After an interruption or incomplete rollback, run `bquilt doctor`.
+If a transaction is pending, run [bquilt recover](docs/cli.md#recover-an-interrupted-push)
+with the **same build and configuration** as the push. Recovery stops on
+unexpected edits. Keep separate backups for power loss.
+
+## More patch tasks
+
+- **Editing:** [Track a file after editing](docs/cli.md#track-a-file-after-editing),
+  [record executable changes](docs/cli.md#record-executable-changes) or
+  [start a patch header](docs/cli.md#start-a-patch-header).
+- **Series maintenance:** [Refresh selected patches](docs/cli.md#refresh-selected-patches),
+  [combine adjacent patches](docs/cli.md#combine-adjacent-patches) or
+  [apply patches in a subdirectory](docs/cli.md#patches-in-a-subdirectory).
+- **Diagnosis:** [Collect rejects from one push](docs/cli.md#collect-rejects-from-one-push),
+  [try omitting the next patch](docs/cli.md#try-omitting-the-next-patch) or
+  [check Debian patches](docs/cli.md#check-debian-patches).
+
+Use `bquilt COMMAND -h` for syntax or `bquilt man check | man -l -`
+to read a manual page directly from the executable.
 
 ## Benchmarks
 
-### bquilt 0.1.5
+In the [0.2.0 benchmarks](docs/benchmarks-0.2.0.md), rapid push took
+**6.0–56.8% less time** by median than rapidquilt 0.7.1 across 40 kernel
+and synthetic configurations. Peak memory use was lower in all 36 kernel
+cases, though six used more CPU time.
 
-On the Linux kernel and synthetic series, rapid push finished sooner
-than rapidquilt 0.7.1 in **167/168 pairs** on x86_64 and ARM64.
-Median time was **5.3–59.8% lower** across 40 configurations. On
-the kernel series, median peak RSS was **36.6–58.8% lower**. Six
-64-worker cases on x86_64 used 22–43% more CPU under GNU time.
-Compared with bquilt 0.1.4, the eight-worker kernel push on Btrfs
-took 0.45% longer on x86_64 and 0.30% less time on ARM64.
+Compared with 0.1.5, applying 67,062 kernel patches on Btrfs with eight
+workers took **1.25% longer on x86_64** and **3.89% longer on ARM64**.
+For smaller stacks, see [when serial push or selective refresh makes
+sense](docs/benchmarks-0.2.0-stacks.md).
 
-On three clean series on ARM64, `check --refresh-plan --json` took
-2.58–3.25 times as long as `check --json`. Even with no patch files
-to rewrite, a selected refresh took 1.28–1.77 times as long as a
-transactional push with normal output. With 21,504 hunks, peak RSS
-rose from 4,130 to 98,340 KiB. See the
-[measurements and test profiles](docs/benchmarks-0.1.5.md).
-
-### bquilt 0.1.4
-
-In rapid mode, bquilt 0.1.4 finished sooner than rapidquilt 0.7.1 in
-**168/168 pairs** on x86_64 and ARM64. Median time was **2.7–56.8%
-lower** across 40 configurations. On the kernel series, median peak
-RSS was **37–59% lower**. Six 64-worker cases on x86_64 used more CPU.
-
-On eight AMD EPYC cores and Btrfs, applying 67,062 Linux 6.4 patches
-took 1.30 s with bquilt and 1.55 s with rapidquilt. A separate repeat
-showed little change from bquilt 0.1.3. See the
-[timings, resource use and reproduction instructions](docs/benchmarks-0.1.4.md).
-
-For [reversible stacks](docs/benchmarks-0.1.4.md#reversible-quilt-stacks),
-`--threads 8` cut median push time by 5–8% on 512 independent patches.
-The serial default was faster for repeated edits to the same files
-and for the series with 112 hunks per patch. `--transactional` took
-2.0–3.8 times as long as serial push.
-
-Across 714 commands in the GNU quilt test suite on ARM64, bquilt used
-6.3% less CPU than 0.1.3 and incurred 3.2% fewer minor page faults.
-Most savings came from [handling small additions and deletions in process](docs/benchmarks-0.1.4.md#diff-and-refresh).
+Earlier results: [0.1.5](docs/benchmarks-0.1.5.md) · [0.1.4](docs/benchmarks-0.1.4.md)
+([editable stacks](docs/benchmarks-0.1.4.md#reversible-quilt-stacks),
+[diff and refresh](docs/benchmarks-0.1.4.md#diff-and-refresh)).
 
 ## Architecture
 
-Suppose 20 patches each change a few lines of the same large file.
-Rapid mode can keep the unchanged parts as byte ranges, collect the
-replacement text and write the final file once. While one worker
-handles those 20 edits in order, others can work on unrelated files.
-Quilt mode saves all 20 versions in order for `pop`. With `--threads`,
-workers can prepare independent patches in parallel.
-
-The fastest way to apply patches can be a poor way to write them.
-On Btrfs, several writers renaming files in one directory compete for
-the same lock. bquilt gives that directory to one writer and uses up
-to four across directories. XFS and tmpfs can use up to 64.
-See [where push saves work](docs/architecture.md#where-push-saves-work)
-for the matching, memory and scheduling decisions behind these limits.
+When 20 patches edit the same file, rapid mode can apply the changes
+in order and write the final file once. Other workers handle unrelated
+files. Quilt mode saves each intermediate version for `pop`.
+See [how push works](docs/architecture.md#where-push-saves-work) for
+details on matching, memory use and filesystem-specific scheduling.
 
 ## Compatibility notes
 
@@ -223,11 +186,9 @@ bquilt honors mode-only Git patches that create empty files. It writes
 a new rename destination before removing the source. Renames that reuse
 existing paths may need temporary hard links for rollback.
 
-### Reference tests
-
-On both architectures bquilt passed **87/87 rapidquilt fixtures** and
-**1,367/1,371 GNU quilt checks**. All four differences follow from the
-same failed `delete`. See [test results and compatibility details](docs/compatibility.md).
+Both 0.2.0 builds passed 87/87 rapidquilt fixtures and 1,367/1,371
+GNU quilt checks. The four differences come from the `delete` retry
+described above. See [reference tests and compatibility details](docs/compatibility.md#reference-tests).
 
 ## Build
 
