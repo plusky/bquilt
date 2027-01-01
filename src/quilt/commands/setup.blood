@@ -700,7 +700,7 @@ priv fn setup_fd(fd: i32) -> Vec<u8> { bytes("/proc/${std.os.current_pid()}/fd/$
 
 // GNU tar can traverse an archive's own symlinks. Only use it on plain file trees.
 priv fn setup_plain_tar(file: [u8]) -> bool
-    needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError }
+    needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError }
 {
     let listing = qexec([b"/usr/bin/env", b"-i", b"LC_ALL=C", b"PATH=/usr/bin:/bin", b"tar",
         b"--numeric-owner", b"--quoting-style=escape", b"-tvf", bytes(file)], "")?
@@ -731,7 +731,7 @@ priv fn setup_raw_names(err: [u8]) -> bool {
 // Pin both endpoints. No archive-supplied bytes reach the extractor's argument list.
 priv fn setup_unpack(root: std.os.DirFd, stage: std.os.DirFd, opt: SetupOptions, source: [u8],
     archive: SetupArchive, generated: bool) -> bool
-    needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { Problem, std.os.Errno, std.sys.IoError }
+    needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Problem, std.os.Errno, std.sys.IoError }
 {
     let path = setup_join(source, archive.name)
     let display = setup_join(opt.source, archive.name)
@@ -811,7 +811,7 @@ priv fn setup_tree(stage: std.os.DirFd, output: std.os.DirFd) -> Vec<Vec<u8>>
 
 priv fn setup_extract(root: std.os.DirFd, output: std.os.DirFd, opt: SetupOptions, plan: SetupPlan,
     source: [u8], pc: [u8]) -> bool
-    needs { std.os.Libc, Posix, std.sys.Process, std.sys.Stdio, std.sys.Random }
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Random }
     fails { Problem, std.os.Errno, std.sys.IoError }
 {
     if plan.archives.is_empty() && plan.directories.is_empty() { return true }
@@ -868,7 +868,7 @@ priv fn setup_root(mut q: Q, args: [Vec<u8>]) -> std.os.DirFd
 }
 
 priv fn q_setup(root: std.os.DirFd, q: Q, cmd: [u8], args: [Vec<u8>]) -> u8
-    needs { std.os.Libc, Posix, std.sys.Stdio, std.sys.Process, std.sys.Random }
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random }
     fails { Problem, std.os.Errno, std.sys.IoError }
 {
     let opt = setup_options(args)?

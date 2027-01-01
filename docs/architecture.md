@@ -84,6 +84,12 @@ executable name and current directory. See the [selection order](cli.md#workflow
 `man` and `completions` run before loading configuration or opening a
 stack. Both draw on the command syntax and descriptions used for help.
 
+[`qconfig`](../src/quilt/config.blood) builds a byte-preserving environment
+overlay for one quilt command. Editors and filters see the same settings
+through [`RawCommand.env`](../src/quilt/io.blood). The process environment
+stays unchanged, including when a command fails. Overriding a key replaces
+all its entries; unrelated duplicates retain their order.
+
 ## Reversible stacks
 
 [`quilt/tree.blood`](../src/quilt/tree.blood) discovers the working root

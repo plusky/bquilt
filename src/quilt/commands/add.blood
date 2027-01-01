@@ -44,7 +44,7 @@ priv fn add_input(root: std.os.DirFd, q: Q, arg: [u8], directory: [u8], mut used
 }
 
 priv fn add_preview(original: AddInput, edited: AddInput, file: [u8], modes: bool)
-    needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { Problem, std.os.Errno, std.sys.IoError }
+    needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Problem, std.os.Errno, std.sys.IoError }
 {
     let a = qd_quote(join_path("a", file), false)
     let b = qd_quote(join_path("b", file), false)
@@ -97,7 +97,7 @@ priv fn add_record(root: std.os.DirFd, backups: [Vec<u8>], original: AddInput, r
 }
 
 priv fn late_add(root: std.os.DirFd, q: Q, patch: [u8], directory: [u8], opt: EditArgs) -> u8
-    needs { std.os.Libc, Posix, std.sys.Process, std.sys.Stdio, std.sys.Random }
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Random }
     fails { Problem, std.os.Errno, std.sys.IoError }
 {
     if !q.linked_patches.is_empty() {

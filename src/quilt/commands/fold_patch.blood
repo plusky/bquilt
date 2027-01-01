@@ -1,7 +1,7 @@
 namespace bquilt
 
 priv fn fold_decode(name: [u8], data: [u8]) -> Vec<u8>
-    needs { std.os.Libc, std.sys.Process } fails { Problem, std.sys.IoError }
+    needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { Problem, std.sys.IoError }
 {
     let tool = qio_tool(name)
     if tool.is_empty() { return bytes(data) }
@@ -51,7 +51,7 @@ priv fn fold_supported(image: Image) -> bool {
 }
 
 priv fn fold_diff(mut out: Vec<u8>, path: [u8], strip: u64, old: Image, new: Image)
-    needs { std.os.Libc, std.sys.Process } fails { Problem, std.os.Errno, std.sys.IoError }
+    needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { Problem, std.os.Errno, std.sys.IoError }
 {
     let before = fold_mode(old)
     let after = fold_mode(new)
@@ -124,7 +124,7 @@ priv fn fold_verify(q: Q, entry: Entry, opt: QPush, files: [FoldFile], data: [u8
 }
 
 priv fn fold_patch(q: Q, entry: Entry, opt: QPush, files: [FoldFile], headers: u8, old: [u8], new: [u8])
-    -> Vec<u8> needs { std.os.Libc, std.sys.Process, std.sys.Random } fails { Problem, std.os.Errno, std.sys.IoError }
+    -> Vec<u8> needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Random } fails { Problem, std.os.Errno, std.sys.IoError }
 {
     let data: Vec<u8> = []
     if headers != 'n' { data.push_bytes(old) }

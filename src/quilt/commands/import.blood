@@ -376,7 +376,7 @@ priv fn qimport_header(root: std.os.DirFd, q: Q, opt: QImportOptions) -> u8
 }
 
 priv fn qimport_conflict(root: std.os.DirFd, old: [u8], incoming: [u8])
-    needs { std.os.Libc, std.sys.Random, std.sys.Process, std.sys.Stdio }
+    needs { std.os.Libc, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Stdio }
     fails { std.os.Errno, std.sys.IoError }
 {
     let name = qimport_temp(root, old, 0o600)?
@@ -390,7 +390,7 @@ priv fn qimport_conflict(root: std.os.DirFd, old: [u8], incoming: [u8])
 }
 
 priv fn qimport_merge(root: std.os.DirFd, old: [u8], move incoming: Vec<u8>, keep: u8) -> Option<Vec<u8>>
-    needs { std.os.Libc, std.sys.Random, std.sys.Process, std.sys.Stdio }
+    needs { std.os.Libc, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Stdio }
     fails { std.os.Errno, std.sys.IoError }
 {
     let out = qimport_filter(old[..qimport_split(old).head], true, false)
@@ -465,7 +465,7 @@ priv fn qimport_copy(root: std.os.DirFd, fd: std.os.Fd, source: [u8], path: [u8]
 }
 
 priv fn qimport_one(root: std.os.DirFd, q: Q, opt: QImportOptions, original: [u8], name: [u8], listed: bool) -> bool
-    needs { std.os.Libc, Posix, std.sys.Stdio, std.sys.Process, std.sys.Random }
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random }
     fails { Problem, std.os.Errno, std.sys.IoError }
 {
     let source = if original.starts_with("/") { bytes(original) } else { qcat(q.subdir, original, "") }

@@ -185,36 +185,40 @@ priv fn run() -> u8
     }
     if std.bytes.eq(cmd, "man") { qout(man_page(words)?)?; return 0 }
     if std.bytes.eq(cmd, "completions") { qout(completions(words)?)?; return 0 }
-    let json = cmd == b"doctor" && qindex(words, "--json") < words.len()
-    run_stack(cmd, move words, rc, trace, mut json) catch {
+    let json = false
+    try {
+        let config = qconfig(rc) catch {
+            e => {
+                if cmd == b"doctor" { json = qargs(cmd, words).contains(b"--json") }
+                fail e
+            },
+        }
+        provide { std.sys.Env.Overlay(move config) } {
+            run_stack(cmd, move words, trace, mut json)?
+        }
+    } catch {
         Problem { message, path } if json => doctor_json_error("inspection_error", message, path)?,
         std.os.Errno { code } if json => doctor_json_error("inspection_error", "cannot open stack (errno $code)", "")?,
         _ => ?,
     }
 }
 
-priv fn run_stack(cmd: Vec<u8>, move words: Vec<Vec<u8>>, rc: [u8], trace: bool, mut json: bool) -> u8
+priv fn run_stack(cmd: Vec<u8>, move words: Vec<Vec<u8>>, trace: bool, mut json: bool) -> u8
     needs { std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Process, std.os.Libc, Posix, std.tasks.Tasks }
     fails { Problem, std.os.Errno, std.sys.IoError }
 {
-    errdefer {
-        if cmd == b"doctor" && !json {
-            let defaults = qargs(cmd, [])
-            json = qindex(defaults, "--json") < defaults.len()
-        }
-    }
-    qconfig(rc)?
     let preview = cmd == b"push" && push_preview(words)?
     let reorder = cmd == b"reorder"
     // Defaults must never turn a preview into a write.
     let args = if reorder || preview { move words } else { qargs(cmd, words) }
+    let doctor = cmd == b"doctor"
+    if doctor { json = args.contains(b"--json") }
     qguard_refresh(cmd, args)?
     let q = Q {}
     qprepare(mut q)?
     let root = if std.bytes.eq(cmd, "setup") { setup_root(mut q, args)? } else { qroot(mut q)? }
     defer std.os.DirFd.close_quiet(move root)
     let recover = cmd == b"recover"
-    let doctor = cmd == b"doctor"
     let exclusive = recover || (reorder && args.len() == 1 && args[0] == b"--apply")
     if cmd == b"push" { exclusive = qhas_option(args, ["--transactional", "--refresh-only", "--rejects-to"]) }
     if cmd == b"add" || cmd == b"fold" { exclusive = qhas_option(args, ["--apply"]) }

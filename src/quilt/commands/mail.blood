@@ -444,7 +444,7 @@ priv struct MailStamp {
 }
 
 priv fn mail_stamp(sender: [u8], date: [u8]) -> MailStamp
-    needs { std.os.Libc, std.sys.Process, std.sys.Random } fails { std.sys.IoError, std.os.Errno, Problem }
+    needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Random } fails { std.sys.IoError, std.os.Errno, Problem }
 {
     let cmd: Vec<Vec<u8>> = [b"env", b"LC_ALL=C", b"date",
         b"+%s%n%a, %d %b %Y %H:%M:%S %z%n%a %b %e %H:%M:%S %Y%n%Y%m%d%H%M%S"]
@@ -583,7 +583,7 @@ priv fn mail_transport(sender: [u8]) -> Vec<Vec<u8>> needs { std.sys.Env } {
 }
 
 priv fn mail_send(command: [Vec<u8>], mail: MailMessage) -> u8
-    needs { std.os.Libc, std.sys.Stdio, std.sys.Process } fails { Problem, std.sys.IoError }
+    needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { Problem, std.sys.IoError }
 {
     if mail.recipients.is_empty() { fail Problem { message: "No mail recipients" } }
     let argv: Vec<Vec<u8>> = []

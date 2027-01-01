@@ -1,13 +1,22 @@
 namespace bquilt
 
-priv fn qio_command(argv: [Vec<u8>]) -> std.sys.RawCommand fails { std.sys.IoError } {
+priv fn qio_env() -> Option<std.sys.EnvMap> needs { std.sys.Env } {
+    let env = std.sys.Env.snapshot()
+    provide { std.sys.SystemEnv } {
+        if env == std.sys.Env.snapshot() { return .None }
+    }
+    // Explicit envp bypasses Blood's filter for the parent's profiling channel.
+    .Some(env.unset("BLOOD_PROFILE_STATS_FD").unset("BLOOD_PROFILE_ALLOC_SITES").unset("BLOOD_PROFILE_STATS_PPID"))
+}
+
+priv fn qio_command(argv: [Vec<u8>]) -> std.sys.RawCommand needs { std.sys.Env } fails { std.sys.IoError } {
     if argv.len() == 0 || argv[0].is_empty() { fail std.sys.io(.Invalid, "") }
     let words: Vec<std.bytes.Bytes> = Vec.with_capacity(argv.len())
     for arg in argv {
         if arg.contains(0) { fail std.sys.io(.Invalid, "") }
         words.push(std.bytes.Bytes.from_vec(arg.clone()))
     }
-    std.sys.RawCommand.new(move words)
+    std.sys.RawCommand { argv: move words, cwd: "", env: qio_env() }
 }
 
 priv fn qio_code(status: std.sys.Exit) -> u8 {
@@ -19,7 +28,7 @@ priv fn qio_code(status: std.sys.Exit) -> u8 {
 }
 
 priv fn qspawn(argv: [Vec<u8>]) -> u8
-    needs { std.sys.Process } fails { std.sys.IoError }
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError }
 {
     let options = std.sys.SpawnOptions {
         stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
@@ -37,7 +46,7 @@ priv fn qio_capture() -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } 
 }
 
 priv fn qexec(argv: [Vec<u8>], input: [u8]) -> QResult
-    needs { std.os.Libc, std.sys.Process } fails { std.sys.IoError }
+    needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { std.sys.IoError }
 {
     let cmd = qio_command(argv)?
     try {
@@ -75,7 +84,7 @@ priv fn qio_tool(path: [u8]) -> str {
 }
 
 priv fn qio_lzip(data: [u8], decode: bool) -> QResult
-    needs { std.os.Libc, std.sys.Process } fails { std.sys.IoError }
+    needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { std.sys.IoError }
 {
     if decode { return qexec([b"xz", b"--format=lzip", b"-cd"], data)? }
     // xz only decodes lzip. Wrap a raw LZMA1 stream in a v1 member with a 2^23 dictionary.
@@ -91,7 +100,7 @@ priv fn qio_lzip(data: [u8], decode: bool) -> QResult
 }
 
 priv fn qio_filter(tool: str, path: [u8], data: [u8], decode: bool) -> Vec<u8>
-    needs { std.os.Libc, std.sys.Process } fails { Problem, std.sys.IoError }
+    needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { Problem, std.sys.IoError }
 {
     let args = [bytes(tool), if decode { b"-cd" } else { b"-c" }]
     let result = qexec(args, data) catch {
@@ -223,7 +232,7 @@ priv fn qsource_parent(root: std.os.DirFd, link: [u8], target: [u8]) -> std.os.D
 }
 
 priv fn qread_patch(root: std.os.DirFd, q: Q, path: [u8]) -> Vec<u8>
-    needs { std.os.Libc, Posix, std.sys.Process } fails { Problem, std.os.Errno, std.sys.IoError }
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Process } fails { Problem, std.os.Errno, std.sys.IoError }
 {
     if q.linked_patches.is_empty() { return qread(root, path)? }
     if !path.starts_with(qcat(q.patches, "/", "")) { fail Problem { message: "Invalid patch path", path: bytes(path) } }
@@ -233,7 +242,7 @@ priv fn qread_patch(root: std.os.DirFd, q: Q, path: [u8]) -> Vec<u8>
 }
 
 priv fn qread(root: std.os.DirFd, path: [u8]) -> Vec<u8>
-    needs { std.os.Libc, Posix, std.sys.Process } fails { Problem, std.os.Errno, std.sys.IoError }
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Process } fails { Problem, std.os.Errno, std.sys.IoError }
 {
     let target = qio_resolve(root, path, .Read)?
     if target.mode == 0 { return [] }
@@ -292,7 +301,7 @@ priv fn qio_protect_sources(root: std.os.DirFd, q: Q, path: [u8], backup: [u8])
 }
 
 priv fn qwrite(root: std.os.DirFd, path: [u8], data: [u8])
-    needs { std.os.Libc, Posix, std.sys.Process } fails { Problem, std.os.Errno, std.sys.IoError }
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Process } fails { Problem, std.os.Errno, std.sys.IoError }
 {
     let target = qio_resolve(root, path, .Write)?
     let tool = qio_tool(path)

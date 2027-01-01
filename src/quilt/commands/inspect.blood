@@ -154,7 +154,7 @@ priv fn inspect_ranges(data: [u8], graph: bool) -> Vec<InspectChange> {
 }
 
 priv fn inspect_changes(root: std.os.DirFd, before: [u8], after: [u8], context: Option<u64>) -> Vec<InspectChange>
-    needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { Problem, std.os.Errno, std.sys.IoError }
+    needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Problem, std.os.Errno, std.sys.IoError }
 {
     let argv: Vec<Vec<u8>> = [b"diff", b"--no-dereference", b"--label=a", b"--label=b"]
     if context is .Some(n) { argv.push(bytes("-U$n")) }
@@ -213,7 +213,7 @@ priv fn inspect_listing(q: Q, data: [u8], marks: [u64], patches: [u64]) -> Vec<u
 }
 
 priv fn inspect_annotate(root: std.os.DirFd, q: Q, args: InspectArgs) -> u8
-    needs { std.os.Libc, Posix, std.sys.Process, std.sys.Stdio } fails { Problem, std.os.Errno, std.sys.IoError }
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Problem, std.os.Errno, std.sys.IoError }
 {
     if args.operands.len() != 1 { return inspect_usage("annotate")? }
     let name = if args.flags.is_empty() { bytes("") } else { args.flags[args.flags.len() - 1].value.clone() }
@@ -348,7 +348,7 @@ priv fn inspect_edge_order(a: InspectEdge, b: InspectEdge) -> Ordering {
 }
 
 priv fn inspect_edges(root: std.os.DirFd, q: Q, graph: InspectGraph, context: Option<u64>) -> Vec<InspectEdge>
-    needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { Problem, std.os.Errno, std.sys.IoError }
+    needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Problem, std.os.Errno, std.sys.IoError }
 {
     let edges: Vec<InspectEdge> = []
     for id in 0..graph.histories.len() {
@@ -589,7 +589,7 @@ priv fn inspect_inputs(root: std.os.DirFd, q: Q, paths: [Vec<u8>]) -> Vec<Vec<u8
 }
 
 priv fn inspect_grep(root: std.os.DirFd, q: Q, args: InspectArgs) -> u8
-    needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { Problem, std.os.Errno, std.sys.IoError }
+    needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Problem, std.os.Errno, std.sys.IoError }
 {
     let .Some(search) = inspect_grep_args(args) else { return inspect_usage("grep")? }
     let files = inspect_inputs(root, q, args.operands[search.first_path..])?

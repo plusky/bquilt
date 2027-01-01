@@ -68,29 +68,75 @@ test "quiltrc defaults trust the home directory and require opt-in for project f
     }
 }
 
-test "quiltrc selection and publication reach the live environment and child processes" {
+test "quiltrc settings stay local when doctor fails before loading the stack" {
+    provide { std.sys.Host, std.os.Libc, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bquilt-config-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let file = tmp.join("doctor rc")?
+        let parent = std.sys.Env.snapshot()
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("QUILTRC", file)
+            std.sys.Env.Test.push_arg("doctor")
+            std.sys.write_text(file, "QUILT_DOCTOR_ARGS=--json\nQUILT_PC=../bad\n")?
+            assert run()? == 1
+            let early = std.sys.Stdio.Capture.stdout_bytes()
+            assert std.bytes.find(early, 0, early.len(), "\"kind\":\"inspection_error\"") < early.len()
+            assert std.sys.Env.var_bytes("QUILT_DOCTOR_ARGS").is_none()
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Env.Test.set("QUILT_DOCTOR_ARGS", "--json")
+            std.sys.write_text(file, "unset QUILT_DOCTOR_ARGS\nunsupported statement\n")?
+            assert run()? == 1
+            let malformed = std.sys.Stdio.Capture.stdout_bytes()
+            assert std.bytes.find(malformed, 0, malformed.len(), "Unsupported statement in quiltrc") < malformed.len()
+        }
+        assert std.sys.Env.snapshot() == parent
+    }
+}
+
+test "nested quiltrc selections scope byte settings to commands and their children" {
     provide { std.sys.Host, std.os.Libc, Posix } {
         let tmp = std.r#test.TempDir.with_prefix("bquilt-config-")?
         defer std.r#test.TempDir.close(move tmp)?
-        let file = tmp.join("explicit rc")?
+        let root = std.os.DirFd.open_dir_bytes(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let file = qcat(tmp.path(), "/", b"\xff rc")
         let other = tmp.join("env rc")?
-        std.sys.write_text(file, "QUILT_ADD_ARGS='-P explicit'\n")?
+        qput(root, b"\xff rc", b"export QUILT_ADD_ARGS='-P explicit'\nQUILT_PATCHES=$BASE/p\nunset LESS\nEDITOR=''\nexport BASE=private\n")?
         std.sys.write_text(other, "QUILT_ADD_ARGS='-P environment'\n")?
-        let orig_rc = qconfig_var(QConfigVars {}, "QUILTRC")
-        let orig_args = qconfig_var(QConfigVars {}, "QUILT_ADD_ARGS")
-        defer qconfig_publish("QUILTRC", move orig_rc)?
-        defer qconfig_publish("QUILT_ADD_ARGS", move orig_args)?
-        qconfig_publish("QUILTRC", .Some(bytes(other)))?
-        qconfig([])?
-        assert std.bytes.eq(qenv("QUILT_ADD_ARGS"), "-P environment")
-        qconfig(file)?
-        assert std.bytes.eq(qenv("QUILT_ADD_ARGS"), "-P explicit")
-        let cmd = std.sys.command("/usr/bin/printenv")
-        cmd.args.push("QUILT_ADD_ARGS")
-        assert std.sys.Process.run(cmd)?.stdout == "-P explicit\n"
-        qconfig_publish("QUILTRC", .Some(bytes(other)))?
-        qconfig("-")?
-        assert std.bytes.eq(qenv("QUILT_ADD_ARGS"), "-P explicit")
+        let parent = std.sys.Env.snapshot()
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("QUILTRC", other)
+            std.sys.Env.Test.set_bytes("BASE", b"\xfe=x")?
+            std.sys.Env.Test.set("LESS", "remove")
+            std.sys.Env.Test.set("less", "retain")
+            std.sys.Env.Test.push_arg_bytes(b"\x80")
+            let defaults = qconfig([])?
+            provide { std.sys.Env.Overlay(move defaults) } {
+                assert qenv("QUILT_ADD_ARGS") == b"-P environment"
+                let explicit = qconfig(file)?
+                provide { std.sys.Env.Overlay(move explicit) } {
+                    assert qenv("QUILTRC") == file && qenv("QUILT_PATCHES") == b"\xfe=x/p"
+                    assert std.bytes.eq(std.os.args_bytes()[0], b"\x80")
+                    assert std.sys.Env.var_bytes("LESS").is_none()
+                    assert std.sys.Env.var_bytes("EDITOR").is_some()
+                    let child = qexec([b"/usr/bin/printenv", b"QUILTRC", b"QUILT_ADD_ARGS",
+                        b"QUILT_PATCHES", b"BASE", b"less", b"EDITOR"], "")?
+                    assert child.code == 0 && child.out == qcat(file, "\n-P explicit\n", b"\xfe=x/p\n\xfe=x\nretain\n\n")
+                    assert qexec([b"/usr/bin/printenv", b"LESS"], "")?.code == 1
+                    let disabled = qconfig("-")?
+                    provide { std.sys.Env.Overlay(move disabled) } {
+                        assert std.sys.Env.var_bytes("QUILTRC").is_none()
+                        assert qexec([b"/usr/bin/printenv", b"QUILTRC"], "")?.code == 1
+                        assert qenv("QUILT_ADD_ARGS") == b"-P explicit"
+                    }
+                    assert qenv("QUILTRC") == file
+                }
+                assert qenv("QUILT_ADD_ARGS") == b"-P environment"
+                assert qenv("LESS") == b"remove"
+            }
+            assert std.sys.Env.var_bytes("QUILT_ADD_ARGS").is_none()
+        }
+        assert std.sys.Env.snapshot() == parent
     }
 }
 

@@ -173,17 +173,6 @@ priv fn qconfig_setting(key: str) -> bool {
     }
 }
 
-priv fn qconfig_publish(key: str, move value: Option<Vec<u8>>) needs { Posix } fails { std.os.Errno } {
-    let name = bytes(key)
-    name.push(0)
-    if value is .Some(raw) {
-        raw.push(0)
-        let _ = Posix.setenv(name, raw, 1)?
-    } else {
-        let _ = Posix.unsetenv(name)?
-    }
-}
-
 priv fn qconfig_file(path: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } fails { std.os.Errno } {
     let fd = std.os.open_bytes(path, std.os.O_RDONLY | std.os.O_NONBLOCK, 0) catch {
         std.os.Errno { code } if code == std.os.ENOENT => return .None,
@@ -213,19 +202,28 @@ priv fn qconfig_source(rc: [u8]) -> (Vec<u8>, Vec<u8>)
     (path, src)
 }
 
-priv fn qconfig(rc: [u8])
-    needs { std.os.Libc, Posix, std.sys.Env }
+priv fn qconfig(rc: [u8]) -> std.sys.EnvPatch
+    needs { std.os.Libc, std.sys.Env }
     fails { Problem, std.os.Errno }
 {
     let (path, src) = qconfig_source(rc)?
-    if path.is_empty() { qconfig_publish("QUILTRC", .None)?; return }
+    let patch = std.sys.EnvPatch.new()
+    if path.is_empty() { return patch.unset("QUILTRC") }
     let vars = QConfigVars {}
     vars.values.insert("QUILTRC", .Some(path.clone()))
     qconfig_parse(src, mut vars)?
-    qconfig_publish("QUILTRC", .Some(move path))?
-    for key in vars.values.keys_view() {
-        if qconfig_setting(key) { qconfig_publish(key, vars.values.lookup(key) ?? .None)? }
+    let bad = Problem { message: "Invalid environment setting in quiltrc" }
+    patch = patch.set_bytes("QUILTRC", path) ?? { fail bad }
+    let keys = vars.values.keys_view()
+    let values = vars.values.values_view()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if !qconfig_setting(key) { continue }
+        if values[i].view_of() is .Some(value) {
+            patch = patch.set_bytes(key, value.view_of()) ?? { fail bad }
+        } else { patch = patch.unset(key) }
     }
+    patch
 }
 
 priv fn qdefaults(key: str) -> Vec<Vec<u8>> needs { std.sys.Env } {

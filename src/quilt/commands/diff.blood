@@ -288,7 +288,7 @@ priv fn qd_record_exec(root: std.os.DirFd, mut pairs: Vec<QDiffPair>)
 }
 
 priv fn qd_pairs(root: std.os.DirFd, q: Q, o: QDiffOptions, first: u64, last: u64, parts: [QDiffPart]) -> Vec<QDiffPair>
-    needs { std.os.Libc, Posix, std.sys.Process, std.sys.Random }
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Process, std.sys.Random }
     fails { Problem, std.os.Errno, std.sys.IoError }
 {
     let wanted: Vec<Vec<u8>> = []
@@ -476,7 +476,7 @@ priv fn qd_quote(label: [u8], index: bool) -> Vec<u8> {
 }
 
 priv fn qd_label(label: [u8], path: [u8], timestamps: bool) -> Vec<u8>
-    needs { std.os.Libc, std.sys.Process } fails { Problem, std.sys.IoError }
+    needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { Problem, std.sys.IoError }
 {
     if std.bytes.eq(path, "/dev/null") {
         let out = bytes("/dev/null")
@@ -493,7 +493,7 @@ priv fn qd_label(label: [u8], path: [u8], timestamps: bool) -> Vec<u8>
     out
 }
 
-priv fn qd_base() -> Vec<u8> needs { std.os.Libc, std.sys.Process } fails { Problem, std.sys.IoError } {
+priv fn qd_base() -> Vec<u8> needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { Problem, std.sys.IoError } {
     let pwd = qexec([b"pwd", b"-P"], "")?
     if pwd.code != 0 || pwd.out.is_empty() { fail Problem { message: "Cannot determine working directory" } }
     let path = pwd.out[..pwd.out.len() - 1]
@@ -821,7 +821,7 @@ priv fn qd_series(q: Q, name: [u8], fork: [u8], zero: bool) -> Vec<u8> fails { P
 
 priv fn qd_install(root: std.os.DirFd, q: Q, o: QDiffOptions, name: [u8], stage: [u8],
                    data: [u8], changed: bool, series_data: [u8], warnings: [QDiffWhitespace]) -> bool
-    needs { std.os.Libc, Posix, std.sys.Stdio, std.sys.Process }
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Stdio, std.sys.Process }
     fails { Problem, std.os.Errno, std.sys.IoError }
 {
     let path = qpatch(q, name)

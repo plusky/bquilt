@@ -1,7 +1,7 @@
 namespace bquilt
 
 priv fn setup_test_tar(root: std.os.DirFd, archive: [u8], name: [u8])
-    needs { std.os.Libc, Posix, std.sys.Process } fails { std.os.Errno, std.sys.IoError }
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Process } fails { std.os.Errno, std.sys.IoError }
 {
     let src = setup_dir(root, "fixture", false)?
     defer std.os.DirFd.close_quiet(move src)

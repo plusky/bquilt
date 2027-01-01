@@ -6,7 +6,7 @@ Package {
     caps: [.Env, .Stdio, .Random, .Process, .Scheduler]
     test_caps: [.Fs]
     ffi: Ffi { symbols: [
-        "readlinkat", "symlinkat", "renameat2", "fchdir", "setenv", "unsetenv", "syscall", "mallopt",
+        "readlinkat", "symlinkat", "renameat2", "fchdir", "syscall", "mallopt",
         "sched_getcpu", "sched_getaffinity", "sched_setaffinity", "ioctl",
     ] }
 }

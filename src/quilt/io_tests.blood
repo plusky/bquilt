@@ -28,6 +28,45 @@ test "qspawn preserves status and both process helpers reject malformed commands
     }
 }
 
+test "raw commands inherit unchanged environments and keep byte keys when configured" {
+    provide { std.sys.Host, std.os.Libc } {
+        assert qio_command([b"true"])?.env.is_none()
+        let env = std.sys.EnvMap.empty().set_bytes(b"K\xff", b"V\xfe=raw")?
+        env = env.set("BLOOD_PROFILE_STATS_FD", "9")?.set("BLOOD_PROFILE_ALLOC_SITES", "1")?
+        env = env.set("BLOOD_PROFILE_STATS_PPID", "2")?
+        provide { std.sys.Env.Fixed(move env) } {
+            let config = qconfig("/dev/null")?
+            provide { std.sys.Env.Overlay(move config) } {
+                let result = qexec([b"/usr/bin/printenv", b"K\xff", b"QUILTRC", b"BLOOD_PROFILE_STATS_FD",
+                    b"BLOOD_PROFILE_ALLOC_SITES", b"BLOOD_PROFILE_STATS_PPID"], "")?
+                assert result.code == 1 && result.out == b"V\xfe=raw\n/dev/null\n"
+                assert qspawn([b"/usr/bin/printenv", b"PATH"])? == 1
+            }
+        }
+    }
+}
+
+test "a quiltrc override replaces duplicate entries but keeps unrelated duplicates in order" {
+    provide { std.sys.Host, std.os.Libc } {
+        let entries: Vec<std.sys.EnvEntryBytes> = []
+        for key in ["KEEP", "QUILTRC"] {
+            for value in ["first", "second"] {
+                entries.push(std.sys.EnvEntryBytes {
+                    key: std.bytes.Bytes.from_vec(bytes(key)), value: std.bytes.Bytes.from_vec(bytes(value)),
+                })
+            }
+        }
+        let env = std.sys.EnvMap.from_entries_in(std.sys.EnvCase.host(), move entries)?
+        provide { std.sys.Env.Fixed(move env) } {
+            let config = qconfig("/dev/null")?
+            provide { std.sys.Env.Overlay(move config) } {
+                let result = qexec([b"/usr/bin/printenv"], "")?
+                assert result.code == 0 && result.out == b"KEEP=first\nKEEP=second\nQUILTRC=/dev/null\n"
+            }
+        }
+    }
+}
+
 test "patch filters round trip byte paths, contents and empty files" {
     provide { std.sys.Host, std.os.Libc, Posix } {
         let tmp = std.r#test.TempDir.with_prefix("bquilt-")?
@@ -164,7 +203,7 @@ test "compressed patch links use the patch suffix and back up raw bytes and targ
 }
 
 priv fn qio_rejected(root: std.os.DirFd, path: [u8]) -> bool
-    needs { std.os.Libc, Posix, std.sys.Process } fails { std.sys.IoError }
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Process } fails { std.sys.IoError }
 {
     let unreadable = try { let _ = qread(root, path)?; false } catch {
         Problem { .. } | std.os.Errno { .. } => true,

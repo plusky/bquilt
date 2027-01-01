@@ -266,7 +266,7 @@ priv fn query_status(root: std.os.DirFd, q: Q, name: [u8], file: [u8]) -> u8 nee
 }
 
 priv fn query_files(root: std.os.DirFd, q: Q, opt: QueryArgs, range: QueryRange)
-    needs { std.os.Libc, Posix, std.sys.Process, std.sys.Stdio }
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Process, std.sys.Stdio }
     fails { Problem, std.os.Errno, std.sys.IoError }
 {
     let out: Vec<u8> = []
@@ -318,7 +318,7 @@ priv fn query_contains(files: [Vec<u8>], file: [u8]) -> bool {
 }
 
 priv fn query_match(root: std.os.DirFd, q: Q, i: u64, files: [Vec<u8>], paths: [Vec<u8>], mut cursor: u64) -> bool
-    needs { std.os.Libc, Posix, std.sys.Process }
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Process }
     fails { Problem, std.os.Errno, std.sys.IoError }
 {
     let name = q.names[i].view_of()

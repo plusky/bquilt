@@ -260,7 +260,7 @@ priv fn fold_recheck(root: std.os.DirFd, q: Q, plan: FoldPlan)
 }
 
 priv fn fold_commit(root: std.os.DirFd, q: Q, move plan: FoldPlan)
-    needs { std.os.Libc, Posix, std.sys.Process, std.sys.Stdio }
+    needs { std.os.Libc, Posix, std.sys.Env, std.sys.Process, std.sys.Stdio }
     fails { Problem, std.os.Errno, std.sys.IoError }
 {
     let name = q.applied[q.applied.len() - 1]
