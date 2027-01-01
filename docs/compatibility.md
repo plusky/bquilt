@@ -114,8 +114,8 @@ The disabled `basedir.no-test` is outside those totals. Both bquilt
 0.2.0 executables passed 14/14 checks. We last ran this test with
 GNU quilt in the 0.1.3 comparison, when it passed 13/14.
 
-On each architecture we retried two operations after correcting file
-permissions. We interrupted
+On each architecture we tested two mixed GNU quilt and bquilt stacks,
+retrying `delete` after correcting file permissions. We also interrupted
 `push --transactional`, verified that recovery refused to overwrite a
 subsequent edit, recovered the original prefix and popped it with GNU
 quilt.
@@ -147,7 +147,7 @@ On each architecture we also ran 2,100 generated push/pop cases and
 after `reorder --apply` and popped it with GNU quilt.
 
 On each packaged executable, 697 commands exercised the eight
-[0.1.5 extensions](../README.md#more-patch-tasks), including plain and gzip
+[0.1.5 extensions](https://github.com/plusky/bquilt/blob/v0.1.5/README.md#new-in-015), including plain and gzip
 patches, editor cancellation, retries and GNU quilt replay. We checked
 all 38 manual pages and tested completions in Bash, Zsh and Fish.
 

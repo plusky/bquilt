@@ -23,6 +23,10 @@ Of 36 kernel cases, bquilt used less peak memory in 36 and less CPU time in 30. 
 
 ## Comparison with 0.1.5
 
+We reran 0.1.5 alongside 0.2.0. Use these same-session measurements
+to compare releases. Host load varies between sessions, so comparing
+the primary medians from different release reports can be misleading.
+
 Each pair shows **0.2.0 / 0.1.5**. Changes use unrounded elapsed medians. The kernel comparison used a separate set of runs with eight workers on Btrfs and hard links. Synthetic workers could use any CPU.
 
 | Host | Series | Workers | Elapsed (s) | Change | CPU (s) | Peak MiB |
@@ -37,6 +41,8 @@ Each pair shows **0.2.0 / 0.1.5**. Changes use unrounded elapsed medians. The ke
 On x86_64, 0.2.0 finished ahead of 0.1.5 in 4/12 kernel rounds; the median paired difference was +16.3 ms.
 
 On ARM64, 0.2.0 finished ahead of 0.1.5 in 3/8 kernel rounds; the median paired difference was +77.9 ms.
+Median [minor page faults](benchmarks-0.2.0-tables.md#release-comparisons)
+rose from 22,882 to 28,164 on ARM64, a 23% increase.
 
 The x86_64 host swapped in 100 pages during rounds 3, 4 and 7. The ARM64 guest swapped in 61 pages during round 5. Excluding those rounds changes the median slowdown to 1.00% and 7.71%, respectively. We kept all rounds. With only eight ARM64 rounds, the size of the slowdown is uncertain.
 
@@ -49,7 +55,12 @@ on a hard-linked tree.
 
 We tested the native Linux binaries from [CI run 53124151796](https://github.com/plusky/bquilt/actions/runs/53124151796) on a dual EPYC 9354 host with other VMs and a 128-vCPU ThunderX2 guest. We left caches and host settings alone. The x86_64 Btrfs and XFS volumes use different storage.
 
-Each kernel run applied or simulated 67,062 patches to Linux 6.4 with `push -a -F0`. The synthetic series applied 2,000 patches to 200 files (seed 12345). We timed startup through exit on fresh trees with warm inputs, excluding setup, verification and cleanup. Each kernel case used four pairs; each synthetic case used six. Each program ran first equally often.
+Each kernel run applied or simulated 67,062 patches to Linux 6.4 with `push -a -F0`. The synthetic series applied 2,000 patches to 200 files (seed 12345). We timed startup through exit on fresh trees with warm inputs, excluding setup, verification and cleanup.
+
+The primary comparison with rapidquilt used four pairs per kernel case
+and six per synthetic case. Each program ran first equally often.
+The separate release comparison used 12 kernel rounds on x86_64 and
+eight on ARM64, plus six pairs per synthetic case on each host.
 
 The four-way kernel repeat rotated 0.2.0, 0.1.5, 0.1.4 and rapidquilt through every position in each four-round block. Separate GNU time runs with `--stats` measured user plus system CPU and peak RSS: two runs per kernel case and program, four for the four-way comparison and six for each synthetic comparison.
 

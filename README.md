@@ -151,12 +151,15 @@ to read a manual page directly from the executable.
 ## Benchmarks
 
 In the [0.2.0 benchmarks](docs/benchmarks-0.2.0.md), rapid push took
-**6.0–56.8% less time** by median than rapidquilt 0.7.1 across 40 kernel
+**5.99–56.84% less time** by median than rapidquilt 0.7.1 across 40 kernel
 and synthetic configurations. Peak memory use was lower in all 36 kernel
 cases, though six used more CPU time.
 
-Compared with 0.1.5, applying 67,062 kernel patches on Btrfs with eight
-workers took **1.25% longer on x86_64** and **3.89% longer on ARM64**.
+In a separate comparison with 0.1.5, applying 67,062 kernel patches on
+Btrfs with eight workers took **1.25% longer on x86_64** and **3.89%
+longer on ARM64**. One of eight ARM64 rounds included
+[swap activity](docs/benchmarks-0.2.0-rapid.md#comparison-with-015),
+so the size of that slowdown is uncertain.
 For smaller stacks, see [when serial push or selective refresh makes
 sense](docs/benchmarks-0.2.0-stacks.md).
 
@@ -185,6 +188,8 @@ never run arbitrary shell commands.
 bquilt honors mode-only Git patches that create empty files. It writes
 a new rename destination before removing the source. Renames that reuse
 existing paths may need temporary hard links for rollback.
+
+### Reference tests
 
 Both 0.2.0 builds passed 87/87 rapidquilt fixtures and 1,367/1,371
 GNU quilt checks. The four differences come from the `delete` retry

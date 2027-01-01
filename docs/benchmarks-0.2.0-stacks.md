@@ -4,7 +4,10 @@ On ARM64, serial push took about 1% less time than in 0.1.5 in the
 repeat runs. The larger difference came from choosing how to push:
 [selective refresh](#cost-of-selective-refresh) took 1.27–1.79 times
 as long as transactional push with progress enabled.
-See the [main benchmarks](benchmarks-0.2.0.md) for the kernel series.
+Use `check` to test applicability and `--refresh-only` when you need
+to rewrite specific patches. We measured serial quilt pushes here.
+See the [parallel quilt comparison](benchmarks-0.1.4.md#reversible-quilt-stacks)
+and the [kernel benchmarks](benchmarks-0.2.0.md) for other workloads.
 
 ## Ordinary commands
 
@@ -92,9 +95,18 @@ versions split the 18 rounds evenly. Compared with rapidquilt,
 memory (64,542 vs 133,558 KiB) and incurring 3.68 times as many
 minor faults.
 
-Move `patches/series` to `series` and leave patch files in `patches/`.
-Run `bquilt --rapid push -a -q --threads 8 -F0 --backup=never` or
-`rapidquilt push -a -q --threads 8 -F0 --backup=never`. We used all
+For each run we moved `patches/series` to `series` in a **disposable
+copy** and left the patches in `patches/`. We discarded the copy after
+verification. The following commands disable backups, so you cannot
+undo the push with `pop`:
+
+```sh
+bquilt --rapid push -a -q --threads 8 -F0 --backup=never
+# On a separate fresh copy:
+rapidquilt push -a -q --threads 8 -F0 --backup=never
+```
+
+We used all
 six program orders once and two resource rounds. The many-hunk repeat
 used all six orders three times and six separate resource rounds.
 
@@ -127,7 +139,9 @@ transactional push. Median peak RSS rose from 3,616 to 97,288 KiB.
 Selected refresh time with progress changed by less than 1.3%
 between releases on all three stacks.
 
-We used four elapsed pairs and two separate resource pairs per
+Each run started with a fresh quilt stack using `patches/series`.
+`--refresh-only` [selects quilt mode](cli.md#workflow-selection)
+even without an explicit `--quilt`. We used four elapsed pairs and two separate resource pairs per
 command, reversing command and build order on alternate rounds.
 The first comparison used:
 
@@ -179,7 +193,8 @@ the elapsed time of a JSON check for Independent, Chains and Many hunks,
 respectively. Selected push took 1.39×, 1.27×, 1.83×
 the time of quiet transactional push. This includes printing file names.
 
-We repeated the comparison with progress enabled for both commands:
+We repeated the comparison with progress enabled for both commands,
+again using four elapsed pairs and two resource pairs per command:
 `bquilt --quilt push -a --transactional` and
 `bquilt --quilt push -a --refresh-only PATCH`. The nonblank progress
 lines matched. The corresponding ratios were
