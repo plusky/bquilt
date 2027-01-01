@@ -85,9 +85,8 @@ priv fn decimal(src: [u8], mut at: u64) -> Option<u64> {
 }
 
 priv fn number(src: [u8]) -> Option<u64> {
-    let at: u64 = 0
-    let n = decimal(src, mut at)
-    if at == src.len() { n } else { .None }
+    if src.starts_with("+") { return .None }
+    (try std.num.parse_u64_bytes(src)).ok()
 }
 
 priv fn quoted(src: [u8], mut at: u64) -> Option<Vec<u8>> {

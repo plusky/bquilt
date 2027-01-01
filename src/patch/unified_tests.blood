@@ -5,6 +5,15 @@ test "canonical form keeps content bytes and unquotes paths" {
     assert std.bytes.eq(canonical(patch), b"mail\ndiff --git x\xff x\xff\n--- x\xff\n+++ x\xff\n@@ -1,1 +1,1 @@ f\n-\xff\r\n+y\n\\ No newline at end of file\n")
 }
 
+test "whole decimal fields accept only digits within u64 range" {
+    assert (number("0007") ?? 0) == 7
+    assert (number("00018446744073709551615") ?? 0) == std.u64.MAX
+    assert number(b"1\xff").is_none()
+    for bad in ["", "+1", "-1", " 1", "1 ", "18446744073709551616"] {
+        assert number(bad).is_none()
+    }
+}
+
 test "malformed hunks return errors without trusting counts" {
     assert (try parse("--- a\n@@ -1 +1 @@\n-hello\n", 0)).is_err()
     assert (try parse("--- a\n@@ -1,18446744073709551616 +1 @@\n", 0)).is_err()

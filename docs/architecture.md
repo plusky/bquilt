@@ -256,7 +256,7 @@ allowed CPUs and sibling pairs on your machine before copying a mask.
 
 [`rapid`](../src/main.blood) takes the requested count from `--threads`,
 then `RAPIDQUILT_THREADS`, then `Tasks.width()`. An explicit zero in the
-first two selects one worker. Blood 0.0.28 derives the pool target from
+first two selects one worker. Blood 0.0.30 derives the pool target from
 the available CPUs and can reduce it for a Linux CPU quota. The runtime
 can temporarily lend a worker slot when a CPU task runs past its time
 slice. Setting `BLOOD_THREADS` overrides the pool default and disables
@@ -328,7 +328,7 @@ Readers can look up unchanged path names in the map from the previous
 batch. The scheduler resolves new paths and renames in series order.
 
 The path index starts with room for `min(selected patches, 32768)`
-entries. Blood 0.0.28's `std.SecureMap.capacity_bytes<Vec<u8>, u64>`
+entries. Blood 0.0.30's `std.SecureMap.capacity_bytes<Vec<u8>, u64>`
 reports 1,900,560 bytes (1.81 MiB) for that upper starting capacity.
 Reserving one entry for each of the 67,062 patches in the kernel series
 would request 3,862,144 bytes (3.68 MiB). Repeated edits reuse an entry,

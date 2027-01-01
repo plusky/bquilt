@@ -231,8 +231,9 @@ same failed `delete`. See [test results and compatibility details](docs/compatib
 
 ## Build
 
-Use [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28),
-Clang 16 or newer and Linux with glibc 2.28 or newer.
+Use [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30)
+on Linux with glibc 2.28 or newer. The minimum Clang version is 18 on
+ARM64 and 16 on x86_64.
 
 ```sh
 export BLOOD_CPU=generic

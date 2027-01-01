@@ -1,6 +1,7 @@
 # Contributing
 
-Use the Blood version pinned in `package.blood` and Clang 16 or newer.
+Use the Blood version pinned in `package.blood` and Clang 18+ on ARM64
+or Clang 16+ on x86_64.
 The tests also use GNU coreutils, diffutils, grep, tar, gzip, bzip2, xz
 and zstd. They run without quilt or rapidquilt.
 See [architecture](docs/architecture.md) for the source layout. Run

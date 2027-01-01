@@ -2,7 +2,7 @@ Package {
     name: "bquilt"
     version: "0.1.6"
     entry: "bquilt.main"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     caps: [.Env, .Stdio, .Random, .Process, .Scheduler]
     test_caps: [.Fs]
     ffi: Ffi { symbols: [
