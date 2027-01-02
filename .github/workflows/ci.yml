@@ -90,7 +90,7 @@ jobs:
           ./bquilt completions bash > share/bash-completion/completions/bquilt
           ./bquilt completions zsh > share/zsh/site-functions/_bquilt
           ./bquilt completions fish > share/fish/vendor_completions.d/bquilt.fish
-      - uses: geckonia/shared-ci-actions/release-package@a7424b4f38157a68e557bfd982ba442940e747ff # v3.2.0
+      - uses: geckonia/shared-ci-actions/release-package@9ce6c5a0d8d8fa15b961e4dd05f2f1540d71ce8b # v3.4.0
         id: archive
         with:
           name: bquilt
